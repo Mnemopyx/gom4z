@@ -115,10 +115,10 @@ pub const Info = struct {
     /// Whether a value of it can hold a reference (`Ref`, or an ID noted
     /// as naming an object), directly or inside: walks skip it if not.
     holds_refs: bool = false,
-    kind: Kind,
+    type: Type,
 };
 
-pub const Kind = union(enum) {
+pub const Type = union(enum) {
     void,
     bool,
     int: Int,
@@ -227,7 +227,7 @@ pub const Registry = struct {
 
     pub fn deinit(r: *Registry, al: Allocator) void {
         for (r.infos.items) |inf| {
-            switch (inf.kind) {
+            switch (inf.type) {
                 .@"struct" => |s| al.free(s.fields),
                 .@"union" => |u| al.free(u.fields),
                 else => {},
@@ -300,7 +300,7 @@ pub const Registry = struct {
 
     /// A namespace for names only (an extension's), in `scope`.
     pub fn namespace(r: *Registry, al: Allocator, scope: TypeId, name: []const u8) Error!TypeId {
-        const t = try r.add(al, .{ .name = name, .scope = scope, .size = 0, .alignment = .@"1", .kind = .namespace });
+        const t = try r.add(al, .{ .name = name, .scope = scope, .size = 0, .alignment = .@"1", .type = .namespace });
         try r.enterName(al, scope, name, t);
         return t;
     }
@@ -329,9 +329,9 @@ pub const Registry = struct {
         const size: u32 = if (comptime hasSize(T)) @sizeOf(T) else 0;
         const alignment: Alignment = if (comptime hasSize(T)) .of(T) else .@"1";
         // Its place first, so a type reached again through a pointer finds it.
-        const t = try r.add(al, .{ .name = shortName(T), .size = size, .alignment = alignment, .kind = .@"opaque" });
+        const t = try r.add(al, .{ .name = shortName(T), .size = size, .alignment = alignment, .type = .@"opaque" });
         try r.zig.put(al, zigKey(T), t);
-        const kind: Kind = switch (info) {
+        const ty: Type = switch (info) {
             .void => .void,
             .bool => .bool,
             .int => |i| .{ .int = .{ .signedness = i.signedness, .bits = i.bits } },
@@ -369,13 +369,13 @@ pub const Registry = struct {
             } },
             else => .@"opaque",
         };
-        r.infos.items[t.index()].kind = kind;
-        r.infos.items[t.index()].holds_refs = r.holdsRefs(kind);
+        r.infos.items[t.index()].type = ty;
+        r.infos.items[t.index()].holds_refs = r.holdsRefs(ty);
         return t;
     }
 
-    fn holdsRefs(r: *const Registry, kind: Kind) bool {
-        return switch (kind) {
+    fn holdsRefs(r: *const Registry, ty: Type) bool {
+        return switch (ty) {
             .ref => true,
             .@"struct" => |s| for (s.fields) |f| {
                 if (f.notes.id_of != .none or r.get(f.type).?.holds_refs) break true;
@@ -414,7 +414,7 @@ pub const Registry = struct {
         const parent: TypeId = if (comptime @hasField(@TypeOf(tag), "extends")) try r.class(al, tag.extends) else .none;
         const name: []const u8 = if (comptime @hasField(@TypeOf(tag), "name")) tag.name else comptime shortName(T);
         // The part: T as a plain struct, described but not named.
-        const part_t = try r.add(al, .{ .name = name, .size = @sizeOf(T), .alignment = .of(T), .kind = .@"opaque" });
+        const part_t = try r.add(al, .{ .name = name, .size = @sizeOf(T), .alignment = .of(T), .type = .@"opaque" });
         const t = try r.placeClass(al, name, .none, parent, part_t, @sizeOf(T), .of(T));
         try r.zig.put(al, zigKey(T), t);
         const s = @typeInfo(T).@"struct";
@@ -422,10 +422,10 @@ pub const Registry = struct {
         inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
             fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
         }
-        const pk: Kind = .{ .@"struct" = .{ .fields = fields } };
-        r.infos.items[part_t.index()].kind = pk;
+        const pk: Type = .{ .@"struct" = .{ .fields = fields } };
+        r.infos.items[part_t.index()].type = pk;
         r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
-        r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].kind);
+        r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);
         return t;
     }
 
@@ -433,15 +433,15 @@ pub const Registry = struct {
     /// (`.none`: a root), its own part `fields` (offsets within the part)
     /// of `part_size` bytes aligned to `part_align`, named in `scope`.
     pub fn defineClass(r: *Registry, al: Allocator, name: []const u8, scope: TypeId, parent: TypeId, fields: []const FieldDef, part_size: usize, part_align: Alignment) Error!TypeId {
-        if (parent != .none and (r.get(parent) orelse return error.NoSuchType).kind != .class) return error.NotAClass;
+        if (parent != .none and (r.get(parent) orelse return error.NoSuchType).type != .class) return error.NotAClass;
         for (fields) |f| if (r.get(f.type) == null or f.offset + r.get(f.type).?.size > part_size) return error.NoSuchType;
         const owned = try al.dupe(Field, fields);
         errdefer al.free(owned);
-        const pk: Kind = .{ .@"struct" = .{ .fields = owned } };
-        const part_t = try r.add(al, .{ .name = name, .size = std.math.cast(u32, part_size) orelse return error.TooLarge, .alignment = part_align, .kind = pk });
+        const pk: Type = .{ .@"struct" = .{ .fields = owned } };
+        const part_t = try r.add(al, .{ .name = name, .size = std.math.cast(u32, part_size) orelse return error.TooLarge, .alignment = part_align, .type = pk });
         r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
         const t = try r.placeClass(al, name, scope, parent, part_t, part_size, part_align);
-        r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].kind);
+        r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);
         return t;
     }
 
@@ -453,7 +453,7 @@ pub const Registry = struct {
             const p = r.get(parent).?;
             base_end = p.size;
             alignment = p.alignment;
-            depth = p.kind.class.depth + 1;
+            depth = p.type.class.depth + 1;
         }
         const offset = part_align.forward(base_end);
         alignment = alignment.max(part_align);
@@ -464,7 +464,7 @@ pub const Registry = struct {
             .scope = scope,
             .size = @intCast(size),
             .alignment = alignment,
-            .kind = .{ .class = .{ .parent = parent, .depth = depth, .part = part_t, .part_offset = @intCast(offset) } },
+            .type = .{ .class = .{ .parent = parent, .depth = depth, .part = part_t, .part_offset = @intCast(offset) } },
         });
         try r.enterName(al, scope, name, t);
         return t;
@@ -474,13 +474,13 @@ pub const Registry = struct {
 
     /// Whether `t` is `ancestor` or extends it.
     pub fn isA(r: *const Registry, t: TypeId, ancestor: TypeId) bool {
-        const want = switch ((r.get(ancestor) orelse return false).kind) {
+        const want = switch ((r.get(ancestor) orelse return false).type) {
             .class => |c| c.depth,
             else => return false,
         };
         var at = t;
         while (r.get(at)) |inf| {
-            const c = switch (inf.kind) {
+            const c = switch (inf.type) {
                 .class => |c| c,
                 else => return false,
             };
@@ -495,7 +495,7 @@ pub const Registry = struct {
     /// class sets its own).
     pub fn create(r: *Registry, al: Allocator, t: TypeId) Error!*Header {
         const inf = r.get(t) orelse return error.NoSuchType;
-        if (inf.kind != .class) return error.NotAClass;
+        if (inf.type != .class) return error.NotAClass;
         const p = al.rawAlloc(inf.size, inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
         @memset(p[0..inf.size], 0);
         const h: *Header = @ptrCast(@alignCast(p));
@@ -518,7 +518,7 @@ pub const Registry = struct {
     /// Class `level`'s part of `obj` as bytes, if `obj` is one.
     pub fn part(r: *const Registry, obj: *Header, level: TypeId) ?[]u8 {
         if (!r.isA(obj.type, level)) return null;
-        const c = r.get(level).?.kind.class;
+        const c = r.get(level).?.type.class;
         const p: [*]u8 = @ptrCast(obj);
         return p[c.part_offset..][0..r.get(c.part).?.size];
     }
@@ -532,7 +532,7 @@ pub const Registry = struct {
 
     /// The chain from the root to class `t`, into `out` (root first).
     pub fn chain(r: *const Registry, t: TypeId, out: []TypeId) []TypeId {
-        const c = switch ((r.get(t) orelse return out[0..0]).kind) {
+        const c = switch ((r.get(t) orelse return out[0..0]).type) {
             .class => |c| c,
             else => return out[0..0],
         };
@@ -542,7 +542,7 @@ pub const Registry = struct {
         while (i > 0) {
             i -= 1;
             if (i < n) out[i] = at;
-            at = r.get(at).?.kind.class.parent;
+            at = r.get(at).?.type.class.parent;
         }
         return out[0..n];
     }
@@ -568,7 +568,7 @@ pub const Registry = struct {
     pub fn walk(r: *const Registry, obj: *Header, ctx: anytype, comptime f: fn (@TypeOf(ctx), Visit) bool) void {
         var buf: [32]TypeId = undefined;
         for (r.chain(obj.type, &buf)) |lv| {
-            const c = r.get(lv).?.kind.class;
+            const c = r.get(lv).?.type.class;
             const p: [*]u8 = @ptrCast(obj);
             const v: Visit = .{ .name = r.get(lv).?.name, .type = c.part, .ptr = @ptrCast(p + c.part_offset), .depth = 0 };
             if (f(ctx, v)) r.walkInside(v, ctx, f);
@@ -580,7 +580,7 @@ pub const Registry = struct {
         const inf = r.get(v.type) orelse return;
         const base: [*]u8 = @ptrCast(v.ptr);
         const d = v.depth + 1;
-        switch (inf.kind) {
+        switch (inf.type) {
             .@"struct" => |s| for (s.fields) |fd| {
                 const x: Visit = .{ .name = fd.name, .type = fd.type, .ptr = @ptrCast(base + fd.offset), .depth = d, .notes = fd.notes };
                 if (f(ctx, x)) r.walkInside(x, ctx, f);
@@ -624,7 +624,7 @@ pub const Registry = struct {
             inner: @TypeOf(ctx),
             fn visit(c: *const @This(), v: Visit) bool {
                 const inf = c.r.get(v.type).?;
-                if (inf.kind == .ref) {
+                if (inf.type == .ref) {
                     const p: *const ?*Header = @ptrCast(@alignCast(v.ptr));
                     if (p.*) |t| f(c.inner, t);
                     return false;
@@ -706,7 +706,7 @@ pub const Registry = struct {
     /// references, slices of bytes); null for what has fields.
     pub fn format(r: *const Registry, v: Visit, w: *std.Io.Writer) std.Io.Writer.Error!bool {
         const inf = r.get(v.type) orelse return false;
-        switch (inf.kind) {
+        switch (inf.type) {
             .void => try w.writeAll("{}"),
             .bool => try w.print("{}", .{@as(*const bool, @ptrCast(v.ptr)).*}),
             .int => |i| {
@@ -720,7 +720,7 @@ pub const Registry = struct {
             },
             .@"enum" => |e| {
                 const tag = r.get(e.tag).?;
-                const n: i64 = @truncate(readInt(v.ptr, tag.kind.int, tag.size));
+                const n: i64 = @truncate(readInt(v.ptr, tag.type.int, tag.size));
                 if (e.nameOf(n)) |name| try w.print(".{s}", .{name}) else try w.print("@{d}", .{n});
             },
             .ref => |c| {
@@ -729,7 +729,7 @@ pub const Registry = struct {
                 if (p.*) |t| try w.print("-> {s}", .{r.qualifiedName(t.type, &b)}) else try w.print("-> null ({s})", .{r.qualifiedName(c, &b)});
             },
             .pointer => |p| {
-                if (p.size == .slice and p.child != .none and r.get(p.child).?.kind == .int and r.get(p.child).?.size == 1) {
+                if (p.size == .slice and p.child != .none and r.get(p.child).?.type == .int and r.get(p.child).?.size == 1) {
                     const sl: *const []const u8 = @ptrCast(@alignCast(v.ptr));
                     try w.print("\"{s}\"", .{sl.*});
                 } else if (p.size == .slice) {
@@ -963,15 +963,15 @@ test "tagged Zig structs become classes; parts follow one another" {
     try std.testing.expectEqual(frame, r.lookup(.none, "WorkArea").?);
     try std.testing.expectEqual(canvas, r.lookup(.none, "Canvas").?);
     // Size and offsets per type, from Zig's own layout.
-    const fc = r.get(frame).?.kind.class;
-    const cc = r.get(canvas).?.kind.class;
+    const fc = r.get(frame).?.type.class;
+    const cc = r.get(canvas).?.type.class;
     try std.testing.expect(fc.part_offset >= cc.part_offset + @sizeOf(Canvas));
     try std.testing.expectEqual(@as(u32, @sizeOf(Frame)), r.get(fc.part).?.size);
-    const fields = r.get(fc.part).?.kind.@"struct".fields;
+    const fields = r.get(fc.part).?.type.@"struct".fields;
     try std.testing.expectEqualStrings("home", fields[1].name);
     try std.testing.expectEqual(@as(u32, @offsetOf(Frame, "home")), fields[1].offset);
     try std.testing.expectEqual(space, fields[1].notes.id_of);
-    try std.testing.expect(r.get(r.idOf(Space).?).?.kind.class.part != .none);
+    try std.testing.expect(r.get(r.idOf(Space).?).?.type.class.part != .none);
     try std.testing.expect(r.get(frame).?.holds_refs and !r.get(sketch).?.holds_refs);
 
     const a = try r.create(al, frame);
@@ -1075,7 +1075,7 @@ test "objects are structs: static, on the stack, by an allocator" {
     // The same layout as the registry's.
     const L = comptime layoutOf(Frame);
     try std.testing.expectEqual(@as(usize, r.get(frame).?.size), L.size);
-    try std.testing.expectEqual(@as(usize, r.get(frame).?.kind.class.part_offset), L.offsets[2]);
+    try std.testing.expectEqual(@as(usize, r.get(frame).?.type.class.part_offset), L.offsets[2]);
     // On the stack.
     var local: Instance(Frame) = .init(.{ Space{ .id = 1, .name = "OnStack" }, Canvas{ .units = .in }, Frame{} });
     try local.bind(&r, al, .stack);

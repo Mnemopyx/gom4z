@@ -55,9 +55,9 @@ A `Registry` (the type table) holds one `Info` per `TypeId`; a `TypeId` is an in
 - its name, and its scope (a namespace or class, or the root);
 - its size and alignment, per type;
 - `holds_refs`, whether a value of it can hold a reference directly or inside it. This serves as the pointer map: walks skip anything that can’t.
-- its kind.
+- its `type`, a `Type`: what the type is, one of the cases below. (Mnemopyx, 19 Dec: “We’re building an object system”, so it is called type, never kind. In Zig, `type` is fine as a field name; `Type` is the union.)
 
-| Kind | Holds |
+| Type | Holds |
 | --- | --- |
 | void, bool | nothing more |
 | int | signedness, bits |
@@ -196,7 +196,7 @@ An interface is a named set of operations, and a class declares the interfaces i
 
 This is design only; none of it is built. It serves the [purpose](#purpose) above. Three things carry it: signatures in the type table, dispatch tables that work the same whatever implements them, and imports checked twice, for permission and for type.
 
-**Signatures in the type table.** The table gains two new kinds:
+**Signatures in the type table.** The table gains two new cases of `Type`:
 
 - `function`: parameter types, a result type and an error set, each as a `TypeId`. Errors cross a boundary as values, never as traps or unwinding.
 - `interface`: an ordered list of named operations, each with a signature.
@@ -230,7 +230,7 @@ A class also lists its **virtual operations**. Because inheritance is single, a 
 
 **Scripts see everything.** A live scripting language is a user of the GOM, like actions, and is built on the same things.
 
-- **Reflection:** every type by name or ID, with its scope, kind, parts, fields, notes, signatures, vtable, interfaces and type hash.
+- **Reflection:** every type by name or ID, with its scope, `Type`, parts, fields, notes, signatures, vtable, interfaces and type hash.
 - **Objects:** walking from any root at a safepoint, reading any field by name, and following references. Where the identity layer is in use, a script can also find an object by its stable ID.
 - **Calls:** a script calls an operation by name. The name is resolved once through the type table to a slot, and the call then uses the same tables as Zig, so it reaches native, Wasm and script implementations alike.
 - **Definitions:** a script can define classes and implement interfaces at run time (`defineClass`). Its implementations fill the tables with interpreter trampolines, so Zig can call script objects through `Dyn(I)` as well.
@@ -274,7 +274,7 @@ The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the de
 - the identity layer (its ID table and the saving of IDs);
 - compile-time extension of value types;
 - interfaces and their dispatch;
-- function and interface kinds, signatures and type hashes;
+- function and interface cases of `Type`, signatures and type hashes;
 - vtables, interface tables and `Dyn(I)`;
 - Wasm trampolines, handle tables and per-class field imports;
 - typed exports and imports, checked for scope and type at instantiation;
