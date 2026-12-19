@@ -24,6 +24,10 @@ pub const Identity = identity.Identity;
 /// The reverse index: what uses this object.
 pub const uses = @import("uses.zig");
 pub const Uses = uses.Uses;
+/// The transaction layer: the propagation boundary, the only place
+/// structure changes.
+pub const txn = @import("txn.zig");
+pub const Txns = txn.Txns;
 pub const Segment = model.Segment;
 pub const segmentOf = model.segmentOf;
 pub const layoutOf = model.layoutOf;
@@ -38,4 +42,5 @@ test {
     _ = serial;
     _ = identity;
     _ = uses;
+    _ = txn;
 }

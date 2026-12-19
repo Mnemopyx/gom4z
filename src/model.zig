@@ -273,6 +273,15 @@ pub const Registry = struct {
     pending: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
     /// The static type table it was made with (`Static`), 0 for none.
     static_key: usize = 0,
+    /// Debug builds: asked by `create` and `destroy` whether a structural
+    /// change may happen now (the transaction layer, `txn.zig`, sets it:
+    /// only inside a transaction, through it). Null: always.
+    structure_guard: ?Guard = null,
+
+    pub const Guard = struct {
+        ctx: *const anyopaque,
+        allows: *const fn (ctx: *const anyopaque) bool,
+    };
 
     pub fn deinit(r: *Registry, al: Allocator) void {
         for (r.infos.items) |inf| {
@@ -671,6 +680,7 @@ pub const Registry = struct {
     pub fn create(r: *Registry, al: Allocator, t: TypeId) Error!*Header {
         const inf = r.get(t) orelse return error.NoSuchType;
         if (inf.type != .class) return error.NotAClass;
+        if (checks) if (r.structure_guard) |g| if (!g.allows(g.ctx)) @panic("gom4z: object created outside a transaction (use Txns.create)");
         const p = al.rawAlloc(inf.size, inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
         @memset(p[0..inf.size], 0);
         var at = t;
@@ -695,6 +705,7 @@ pub const Registry = struct {
     /// Frees an instance: its size and alignment from its type.
     pub fn destroy(r: *Registry, al: Allocator, obj: *Header) void {
         const inf = r.get(obj.type).?;
+        if (checks) if (r.structure_guard) |g| if (!g.allows(g.ctx)) @panic("gom4z: object destroyed outside a transaction (use Txns.destroy)");
         if (checks) r.leaving(obj);
         const p: [*]u8 = @ptrCast(obj);
         al.rawFree(p[0..inf.size], inf.alignment, @returnAddress());

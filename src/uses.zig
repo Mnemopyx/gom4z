@@ -83,6 +83,20 @@ pub const Uses = struct {
         l.clearRetainingCapacity();
     }
 
+    /// `obj` gone for good (destroyed): its entries dropped and freed.
+    /// What referred to it should have been cleared first.
+    pub fn forget(u: *Uses, al: Allocator, obj: *Header) void {
+        u.remove(obj);
+        if (u.in.fetchRemove(obj)) |kv| {
+            var l = kv.value;
+            l.deinit(al);
+        }
+        if (u.out.fetchRemove(obj)) |kv| {
+            var l = kv.value;
+            l.deinit(al);
+        }
+    }
+
     /// Every slot referring to `old` made to refer to `new` (`old` moved
     /// to `new`, or was replaced by it), the index with them. `new` takes
     /// over what `old` referred to when `old`'s own slots moved with it:
