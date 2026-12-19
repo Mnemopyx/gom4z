@@ -218,7 +218,9 @@ pub const Ctx = struct {
     /// after this one (effects never write state).
     pub fn dispatch(c: *Ctx, job: txn.Job) anyerror!void {
         if (!c.is_effect) return error.NotWritable;
-        try c.rt.txns.dispatch(job);
+        var j = job;
+        if (j.origin == 0) j.origin = @truncate(std.hash.Wyhash.hash(0, std.mem.asBytes(&c.key.?)));
+        try c.rt.txns.dispatch(j);
     }
 
     /// The object being computed for.

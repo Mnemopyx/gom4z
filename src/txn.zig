@@ -18,7 +18,13 @@
 //! - `dispatch` queues follow-up work (an effect cannot write state: it
 //!   asks for a new transaction). The queue is drained after the outermost
 //!   `end`, each job in a transaction of its own, linked to its cause;
-//!   a chain deeper than `max_chain` is stopped and counted.
+//!   loops are caught (Mnemopyx, 2026-12-19: dependency loops are a real
+//!   issue, make a decent attempt to catch them): a job that brings the
+//!   fields it writes back to values it already gave them in the same
+//!   chain is going round (oscillating), and one that keeps running
+//!   without the chain ending (`max_repeats`) is not settling; either is
+//!   stopped and recorded in `loops`. `max_chain` is a last-resort cap on
+//!   any chain's length.
 //!
 //! No revert, no undo log and no action names (Mnemopyx, 2026-12-19: not
 //! comfortable using revert as undo yet). Undo and named actions are the
@@ -65,9 +71,39 @@ pub const Job = struct {
     run: *const fn (ctx: ?*anyopaque, t: *Txns) anyerror!void,
     /// Frees `ctx` when the job has run or was dropped.
     free: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// Who asked (the reactive layer gives the effect's node), for loop
+    /// detection and reports; 0: not known.
+    origin: usize = 0,
     /// Set by `dispatch`.
     cause: u64 = 0,
-    chain: u8 = 0,
+    chain: u16 = 0,
+
+    fn key(j: Job) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&j.origin));
+        h.update(std.mem.asBytes(&@intFromPtr(j.run)));
+        h.update(std.mem.asBytes(&@intFromPtr(j.ctx)));
+        return h.final();
+    }
+};
+
+/// A loop through follow-up jobs, caught and stopped.
+pub const Loop = struct {
+    pub const Kind = enum {
+        /// The job set the same fields to values it had already given them
+        /// in this chain: it was going round.
+        repeats,
+        /// The job kept running (`max_repeats`) with the chain not ending.
+        not_settling,
+        /// The chain passed `max_chain`.
+        too_long,
+    };
+    kind: Kind,
+    /// The transaction the chain began with.
+    cause: u64,
+    origin: usize,
+    /// How many follow-ups deep it was caught.
+    chain: u16,
 };
 
 /// Called at each outermost `begin` and `end`.
@@ -82,13 +118,15 @@ pub const Txns = struct {
     al: Allocator,
     /// The reverse index to keep at each safepoint, if any.
     uses: ?*uses_mod.Uses = null,
-    /// Follow-up chains deeper than this are stopped (`stopped`).
-    max_chain: u8 = 8,
+    /// A job run more often than this in one chain is not settling.
+    max_repeats: u16 = 100,
+    /// The last-resort cap on a chain's length (Svelte's is about 1000).
+    max_chain: u16 = 1000,
 
     depth: u32 = 0,
     serial: u64 = 0,
     cause: u64 = 0,
-    chain: u8 = 0,
+    chain: u16 = 0,
     writes: std.ArrayList(Write) = .empty,
     changes: std.ArrayList(Change) = .empty,
     queue: std.ArrayList(Job) = .empty,
@@ -96,8 +134,10 @@ pub const Txns = struct {
     /// Inside `create`/`destroy` here (the registry's guard asks).
     in_call: bool = false,
     draining: bool = false,
-    /// Follow-up jobs dropped for going past `max_chain`.
+    /// Follow-up jobs dropped as loops.
     stopped: usize = 0,
+    /// The loops caught (cleared by the host when reported).
+    loops: std.ArrayList(Loop) = .empty,
     /// The last error a hook or a follow-up job returned.
     last_error: ?anyerror = null,
 
@@ -115,6 +155,7 @@ pub const Txns = struct {
         t.changes.deinit(t.al);
         t.queue.deinit(t.al);
         t.hooks.deinit(t.al);
+        t.loops.deinit(t.al);
     }
 
     fn allows(ctx: *const anyopaque) bool {
@@ -247,15 +288,57 @@ pub const Txns = struct {
         t.changes.clearRetainingCapacity();
     }
 
+    /// The values of the fields the open transaction wrote, as one hash.
+    fn writtenState(t: *const Txns) u64 {
+        var h = std.hash.Wyhash.init(1);
+        for (t.writes.items) |w| {
+            const part = t.r.part(w.obj, w.class) orelse continue;
+            h.update(std.mem.asBytes(&w.obj));
+            h.update(std.mem.asBytes(&w.offset));
+            h.update(part[w.offset..][0..w.size]);
+        }
+        return h.final();
+    }
+
+    fn caught(t: *Txns, kind: Loop.Kind, j: Job) void {
+        t.stopped += 1;
+        t.loops.append(t.al, .{ .kind = kind, .cause = j.cause, .origin = j.origin, .chain = j.chain }) catch {};
+        // The rest of what this job's origin asked for goes too.
+        var i: usize = 0;
+        while (i < t.queue.items.len) {
+            const q = t.queue.items[i];
+            if (q.key() == j.key()) {
+                _ = t.queue.orderedRemove(i);
+                if (q.free) |f| f(q.ctx);
+                t.stopped += 1;
+            } else i += 1;
+        }
+    }
+
     fn drain(t: *Txns) void {
         t.draining = true;
         defer t.draining = false;
+        // Per job, what it left the fields it wrote as, and how often it ran.
+        var states: std.AutoHashMapUnmanaged(struct { u64, u64 }, void) = .empty;
+        defer states.deinit(t.al);
+        var runs: std.AutoHashMapUnmanaged(u64, u16) = .empty;
+        defer runs.deinit(t.al);
         while (t.queue.items.len > 0) {
             const j = t.queue.orderedRemove(0);
             defer if (j.free) |f| f(j.ctx);
             if (j.chain > t.max_chain) {
-                t.stopped += 1;
+                t.caught(.too_long, j);
                 continue;
+            }
+            const k = j.key();
+            const g = runs.getOrPut(t.al, k) catch null;
+            if (g) |e| {
+                if (!e.found_existing) e.value_ptr.* = 0;
+                e.value_ptr.* += 1;
+                if (e.value_ptr.* > t.max_repeats) {
+                    t.caught(.not_settling, j);
+                    continue;
+                }
             }
             t.cause = j.cause;
             t.chain = j.chain;
@@ -263,6 +346,18 @@ pub const Txns = struct {
             j.run(j.ctx, t) catch |e| {
                 t.last_error = e;
             };
+            // Going round: the same job leaving the same values again.
+            const seen = if (t.writes.items.len > 0)
+                (states.fetchPut(t.al, .{ k, t.writtenState() }, {}) catch null) != null
+            else
+                false;
+            if (seen) {
+                // Its writes stand (the transaction ends as usual), but
+                // nothing it asks for afterwards runs.
+                t.end();
+                t.caught(.repeats, j);
+                continue;
+            }
             t.end();
         }
         t.cause = 0;
@@ -334,13 +429,13 @@ test "transactions: structure only inside one, writes logged, the reverse index 
     try std.testing.expect(!u.isUsed(a));
 }
 
-test "transactions: follow-up jobs run after, each in its own, chains stopped" {
+test "transactions: follow-up jobs run after, each in its own; one that never settles is stopped" {
     const al = std.testing.allocator;
     const S = model.Static(.{Space});
     var r: Registry = .{};
     defer r.deinit(al);
     try S.register(&r, al);
-    var t: Txns = .{ .r = &r, .al = al, .max_chain = 3 };
+    var t: Txns = .{ .r = &r, .al = al, .max_repeats = 3 };
     t.attach();
     defer t.deinit();
 
@@ -368,9 +463,48 @@ test "transactions: follow-up jobs run after, each in its own, chains stopped" {
     t.end();
     try std.testing.expectEqual(@as(usize, 3), c.runs);
     try std.testing.expectEqual(@as(usize, 1), t.stopped);
+    try std.testing.expectEqual(Loop.Kind.not_settling, t.loops.items[0].kind);
     try std.testing.expectEqual(first, c.causes[0]);
     try std.testing.expectEqual(first + 1, c.causes[1]);
     try std.testing.expectEqual(@as(u32, 3), r.partAs(Space, a).?.size);
+    t.begin();
+    try t.destroy(a);
+    t.end();
+}
+
+test "transactions: a follow-up loop going round is caught when it repeats a state" {
+    const al = std.testing.allocator;
+    const S = model.Static(.{Space});
+    var r: Registry = .{};
+    defer r.deinit(al);
+    try S.register(&r, al);
+    var t: Txns = .{ .r = &r, .al = al };
+    t.attach();
+    defer t.deinit();
+
+    // Two rules fighting: odd sizes go up, even ones go down (1, 2, 1, …).
+    const Ctx = struct {
+        obj: *Header,
+        runs: usize = 0,
+        fn run(p: ?*anyopaque, tx: *Txns) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(p.?));
+            c.runs += 1;
+            const s = tx.r.partAs(Space, c.obj).?.size;
+            try tx.set(c.obj, Space, "size", if (s % 2 == 1) s + 1 else s - 1);
+            try tx.dispatch(.{ .ctx = c, .run = run, .origin = 7 });
+        }
+    };
+    t.begin();
+    const a = try t.createAs(Space);
+    try t.set(a, Space, "size", 1);
+    var c: Ctx = .{ .obj = a };
+    try t.dispatch(.{ .ctx = &c, .run = Ctx.run, .origin = 7 });
+    t.end();
+    try std.testing.expectEqual(@as(usize, 1), t.loops.items.len);
+    try std.testing.expectEqual(Loop.Kind.repeats, t.loops.items[0].kind);
+    try std.testing.expectEqual(@as(usize, 7), t.loops.items[0].origin);
+    try std.testing.expectEqual(@as(usize, 3), c.runs); // 2, 1, then 2 again: caught
+    try std.testing.expectEqual(@as(usize, 0), t.queue.items.len);
     t.begin();
     try t.destroy(a);
     t.end();
