@@ -16,7 +16,7 @@ Everything else in this document serves three goals:
 
 [Extensions and scripting](#extensions-and-scripting-design) sets out how.
 
-**Licence: MIT** (Mnemopyx, 19 Dec), the same licence as Zig’s runtime, so that any Zig program can take the GOM in on the same terms as `std`, with nothing more to comply with. Its files carry `SPDX-License-Identifier: MIT`; the text is in `LICENSE`.
+**Licence: MIT** (Mnemopyx, 19 Dec), the same licence as Zig’s runtime, so that any Zig program can take the GOM in on the same terms as `std`, with nothing more to comply with. While it lives in Graven (`lib/core/typed`), it is the one exception to the LGPL that covers the rest of Graven’s `lib/`. Its files carry `SPDX-License-Identifier: MIT`, and Graven’s `LICENSE` names the exception (ui-dev `8dc133f`).
 
 ## Features
 
@@ -55,7 +55,7 @@ A `Registry` (the type table) holds one `Info` per `TypeId`; a `TypeId` is an in
 - its name, and its scope (a namespace or class, or the root);
 - its size and alignment, per type;
 - `holds_refs`, whether a value of it can hold a reference directly or inside it. This serves as the pointer map: walks skip anything that can’t.
-- its `type`, a `Type`: what the type is, one of the cases below. (Mnemopyx, 19 Dec: “We’re building an object system”, so it is called type, never kind. In Zig, `type` is fine as a field name; `Type` is the union.)
+- its type, a \`Type\`: one of the cases below (Mnemopyx, 19 Dec: “We’re building an object system”, so type, never kind; gom4z c559790).
 
 | Type | Holds |
 | --- | --- |
@@ -77,7 +77,7 @@ A `Registry` (the type table) holds one `Info` per `TypeId`; a `TypeId` is an in
 
 ## Layout: run-time sizeOf, checked against Zig
 
-Mnemopyx, 19 Dec: “With Zig `@sizeOf` a builtin, we can have a runtime `sizeOf()` and compare the two for native Zig types.”
+Mnemopyx, 19 Dec: “With Zig `@sizeOf` a builtin, we can have a runtime `sizeOf()` and compare the two for native Zig types.” Built in gom4z 6066bb2.
 
 - **The rules** (`src/layout.zig`). A type’s size and alignment are worked out from what it is made of, the way the Zig compiler lays it out. This covers integers, floats, enums, arrays (sentinels included), pointers and slices, optionals (a pointer or slice uses the null address; anything else gets a flag byte), structs from their field offsets, tagged unions (the tag goes before the payload when it is at least as aligned, after it otherwise), and classes (the header, then each part at its own alignment). Only the target’s constants come from the compiler: pointer size, the alignment of 64-bit and wider integers and floats, and the sizes of `f80` and `f128`.
 - **At compile time.** Every native type the registry takes in passes `layout.check(T)`, which refuses to compile if the rules and `@sizeOf` / `@alignOf` disagree. A new target or a new Zig therefore shows up as a compile error, not as wrong offsets at run time. The checks pass on x86-64, aarch64, 32-bit x86 (where `u64` and `f64` align to 4), 32-bit ARM, RISC-V, PowerPC, Windows and wasm32.
@@ -118,9 +118,9 @@ pub const WorkArea = struct {
 ```
 
 - `class(T)` describes the struct and every type it is made of, at compile time. Repeated types are described once.
-- The `_fields` declaration adds field notes. Both tags begin with an underscore to mark them as the object system's, and so they never clash with a struct's own `class` or `fields` (Mnemopyx, 19 Dec).
+- The `_fields` declaration adds field notes. Both tags begin with an underscore to mark them as the object system’s own, so they never clash with a struct’s own `class` or `fields` (Mnemopyx, 19 Dec).
 - **Build failures:** a base class that isn’t tagged, or an unknown note, fails the build. Planned: a reference to an untagged class, or a cycle in `extends`.
-- **Static type table** (built, gom4z step 1): `const S = Static(.{ Frame, Sketch, … })` lists a program’s tagged classes; it adds every class they extend, base classes first, and gives each a `TypeId` fixed at compile time (0, 1, … in `S.types` order). `S.register(&r, al)` puts them in an empty registry at those IDs; types defined later, at run time or from Zig, get the IDs after them. `S.id(T)` is a compile-time constant. `S.partAs(&r, T, obj)` reaches a part at its compile-time offset after one `isA` (a walk up the chain by index), with no hashing; it works the same on run-time classes extending a static one. `S.create(&r, al, T)` makes one. `Registry.partAs` (no static table) still does one hash lookup.
+- **Static type table** (built, gom4z e34bfb5): `const S = Static(.{ Frame, Sketch, … })` lists a program’s tagged classes; it adds every class they extend, base classes first, and gives each a `TypeId` fixed at compile time (0, 1, … in `S.types` order). `S.register(&r, al)` puts them in an empty registry at those IDs; types defined later, at run time or from Zig, get the IDs after them. `S.id(T)` is a compile-time constant. `S.partAs(&r, T, obj)` reaches a part at its compile-time offset after one `isA` (a walk up the chain by index), with no hashing; it works the same on run-time classes extending a static one. `S.create(&r, al, T)` makes one. `Registry.partAs` (no static table) still does one hash lookup.
 
 **At run time.** `defineClass` adds a class (an extension’s) from a field list, a part size and an alignment. It can derive from a Zig class or from another run-time class. A run-time class is listed, walked and saved the same way as a Zig class.
 
@@ -152,7 +152,7 @@ Base and primitive types may be extensible at compile time, before their layout 
 - Objects refer to each other by typed reference, `Ref(C)`: a direct pointer to an object of class `C` or of a class derived from it.
 - The type table knows every reference field, so pointers can do everything in memory that IDs do. Following a link is a load. Finding an object’s users goes through the reverse index. Moving an object rewrites the pointers to it at a safepoint.
 - Serialization writes each reference as the index of its target in the file, and reading rebuilds the pointers. An object needs no stored name to be saved and loaded.
-- **Built (gom4z step 2, `src/serial.zig`):** `serial.write(&r, al, roots, w)` writes the objects reachable from `roots` through `Ref`s, each once, breadth-first, as JSON: each object is its class’s qualified name and its parts by class name, each part its fields by name. Fields noted `unsaved` are left out. Values are written as follows: numbers (every integer width up to 128 bits), bools, enums by name, structs as objects, arrays and slices as lists (`u8` slices as strings), optionals, and tagged unions as `{ field: value }`. Single and many-item pointers and untagged unions are not written. `serial.read(&r, al, data, text)` makes every object first, then fills the fields, so references may point anywhere, cycles included. Slices go into the `data` allocator. Reading matches parts and fields by name: a field the file lacks keeps its class’s default, and one the class lacks is skipped. With this, `create` now starts each part at its class’s defaults when every field has one, else zeroed. To fill optionals and unions, their access functions gained setters (`set`, `activate`).
+- **Built (gom4z 951742c, `src/serial.zig`):** `serial.write(&r, al, roots, w)` writes the objects reachable from `roots` through `Ref`s, each once, breadth-first, as JSON: each object is its class’s qualified name and its parts by class name, each part its fields by name. Fields noted `unsaved` are left out. Values are written as follows: numbers (every integer width up to 128 bits), bools, enums by name, structs as objects, arrays and slices as lists (`u8` slices as strings), optionals, and tagged unions as `{ field: value }`. Single and many-item pointers and untagged unions are not written. `serial.read(&r, al, data, text)` makes every object first, then fills the fields, so references may point anywhere, cycles included. Slices go into the `data` allocator. Reading matches parts and fields by name: a field the file lacks keeps its class’s default, and one the class lacks is skipped. With this, `create` now starts each part at its class’s defaults when every field has one, else zeroed.
 
 ### Identity: a layer on top
 
@@ -168,12 +168,12 @@ Some things must name an object beyond its address, or beyond the run in which i
 - **Moves:** the table holds pointers, so it is rewritten with everything else at a safepoint, and IDs never change.
 - **Saving:** a file written with this layer records the ID of each object that has one, beside the references by index. A file without IDs is still a complete object tree.
 - **Fields that hold an ID:** a class may store an ID as a value, noted `id_of = C`. This belongs to the identity layer. A reference inside the graph should be a `Ref(C)`.
-- **Built (gom4z step 3, `src/identity.zig`):** `Id` is an `enum(u128)` (`.none` = 0) with `generate(io)`, `hex` and `parse`, the same as Graven’s `core.Id`. An `Identity` table keeps two maps, object to ID and ID to object. Its operations: `assign` (an ID an action recorded, or one read from a file; a clash is refused with `IdTaken` or `HasId`), `give` (a new ID from `io` if the object has none), `idOf`, `find`, `forget` and `moved(old, new)` for a safepoint. A class tagged `_class = .{ .identified = true }`, and every class extending it, gets an ID in `Identity.create`, and `Identity.destroy` forgets it. `eachIdRef` resolves a part’s `id_of` fields through the table. Given a table, `serial.writeWith` and `serial.readWith` save each object’s ID with it and restore it. The base model is unchanged: `Header` holds no ID, and an object without one costs nothing.
+- **Built (gom4z d3dad37, `src/identity.zig`):** `Id` is an `enum(u128)` (`.none` = 0) with `generate(io)`, `hex` and `parse`, the same as Graven’s `core.Id`. An `Identity` table keeps two maps, object to ID and ID to object. Its operations: `assign` (an ID an action recorded, or one read from a file; a clash is refused with `IdTaken` or `HasId`), `give` (a new ID from `io` if the object has none), `idOf`, `find`, `forget` and `moved(old, new)` for a safepoint. A class tagged `_class = .{ .identified = true }`, and every class extending it, gets an ID in `Identity.create`, and `Identity.destroy` forgets it. `eachIdRef` resolves a part’s `id_of` fields through the table. Given a table, `serial.writeWith` and `serial.readWith` save each object’s ID with it and restore it. The base model is unchanged: `Header` holds no ID, and an object without one costs nothing.
 
 **Pointer maps.** Each type’s `holds_refs` flag and field table tell a walk where references can be. `eachRef(obj)` visits every object that `obj` refers to, inside slices, arrays, optionals and tagged unions too. On that, a program can:
 
 - **Move objects:** compaction or a layout change rewrites every reference to a moved object, as a compacting collector does.
-- **Answer “what uses this?”:** through a reverse index (object to referrers). Built in gom4z step 4 (`src/uses.zig`), kept up to date at safepoints (decided by building it): `Uses.rebuild(objects)`, or `update(obj)` for each object whose references changed since the last safepoint. `usersOf(obj)` lists each slot referring to `obj`, with the object holding it, inside slices too. `retarget(old, new)` rewrites every such slot, so an object can move or be replaced. `remove(obj)` forgets what a departing object refers to. `check(objects)` counts the differences between the index and the objects (a debug check at a safepoint). The slots come from `Registry.eachRefSlot`. `Ref(C)` became a typed handle: `Ref(C).to(&r, obj)` is null unless `obj` is a `C`, `ref.get(&r)` returns the `C` part, and `S.deref(&r, ref)` returns it at a compile-time offset.
+- **Answer “what uses this?”:** through a reverse index (object to referrers). Built in gom4z 4f47da4 (`src/uses.zig`), kept up to date at safepoints (decided by building it): `Uses.rebuild(objects)`, or `update(obj)` for each object whose references changed since the last safepoint. `usersOf(obj)` lists each slot referring to `obj`, with the object holding it, inside slices too. `retarget(old, new)` rewrites every such slot, so an object can move or be replaced. `remove(obj)` forgets what a departing object refers to. `check(objects)` counts the differences between the index and the objects (a debug check at a safepoint). The slots come from `Registry.eachRefSlot`. `Ref(C)` became a typed handle: `Ref(C).to(&r, obj)` is null unless `obj` is a `C`, `ref.get(&r)` returns the `C` part, and `S.deref(&r, ref)` returns it at a compile-time offset.
 - **Save:** write each reference as the index of its target in the file, and rebuild the pointers on reading.
 - **Check containment:** catch cycles, such as a container that contains itself.
 
@@ -190,7 +190,7 @@ Some things must name an object beyond its address, or beyond the run in which i
 
 **Debug escape checks.** Zig doesn’t catch a pointer to a local that outlives its frame, at compile time or at run time. The GOM catches that for its own references (Mnemopyx: “The ability to do some runtime escape checking for debug.”):
 
-- In builds with runtime safety, the header also records the object’s segment, a `Segment` (static, stack, heap, or gone; `segmentOf(obj)`; Mnemopyx, 19 Dec: segment, not storage), and the registry keeps the live objects. Release builds keep the bare header and run no checks.
+- In builds with runtime safety, the header also records the object’s segment, a Segment (static, stack, heap, or gone; segmentOf(obj); Mnemopyx, 19 Dec: segment, not storage), and the registry keeps the live objects. Release builds keep the bare header and run no checks.
 - **At a safepoint:** `verify()` flags any reference from a longer-lived object to a stack object, and from a stack object to one in a younger frame.
 - **As a scope ends:** releasing a stack `Instance` (in a `defer`), or destroying an allocated object, flags every live object still referring to it, at the moment it goes.
 - **Limits:** only the GOM’s own references are checked, not raw pointers. The younger-frame test assumes the stack grows downward, so it is a heuristic.
@@ -207,7 +207,7 @@ An interface is a named set of operations, and a class declares the interfaces i
 
 This is design only; none of it is built. It serves the [purpose](#purpose) above. Three things carry it: signatures in the type table, dispatch tables that work the same whatever implements them, and imports checked twice, for permission and for type.
 
-**Signatures in the type table.** The table gains two new cases of `Type`:
+**Signatures in the type table.** The table gains two new cases of Type:
 
 - `function`: parameter types, a result type and an error set, each as a `TypeId`. Errors cross a boundary as values, never as traps or unwinding.
 - `interface`: an ordered list of named operations, each with a signature.
@@ -241,7 +241,7 @@ A class also lists its **virtual operations**. Because inheritance is single, a 
 
 **Scripts see everything.** A live scripting language is a user of the GOM, like actions, and is built on the same things.
 
-- **Reflection:** every type by name or ID, with its scope, `Type`, parts, fields, notes, signatures, vtable, interfaces and type hash.
+- **Reflection:** every type by name or ID, with its scope, Type, parts, fields, notes, signatures, vtable, interfaces and type hash.
 - **Objects:** walking from any root at a safepoint, reading any field by name, and following references. Where the identity layer is in use, a script can also find an object by its stable ID.
 - **Calls:** a script calls an operation by name. The name is resolved once through the type table to a slot, and the call then uses the same tables as Zig, so it reaches native, Wasm and script implementations alike.
 - **Definitions:** a script can define classes and implement interfaces at run time (`defineClass`). Its implementations fill the tables with interpreter trampolines, so Zig can call script objects through `Dyn(I)` as well.
@@ -249,11 +249,65 @@ A class also lists its **virtual operations**. Because inheritance is single, a 
 
 **Safepoints and crossings.** A crossing into an extension or a script runs to completion before the model can be inspected or moved. Objects move only at safepoints, so handles and `Dyn` pointers held during a crossing stay valid. An extension or script that holds an object between calls keeps a handle, never an address. If the hold must outlast the session, it keeps an ID from the identity layer.
 
+## Reactivity (design)
+
+Fields noted `$state` in a class’s `_fields` are sources: a write to one is recorded, and every value derived from it through references is marked stale, then recomputed only when read, each result memoized and the spread stopped wherever a recomputed value comes out the same (Mnemopyx, 2026-12-19). This is the GOM’s side of the reactive runtime in [Reactive geometry and UI](https://claude.ai/artifact/RvihVjP214RcAkp12A7AmZ): the same runes, applied to objects’ fields rather than to a language’s cells. Design only: nothing here is built.
+
+### Notes in the type table
+
+| Note in `_fields` | Meaning | Rune |
+| --- | --- | --- |
+| `.@"$state"` (or `.{ .state = true }`) | A source. Written only by actions; each write bumps the object’s version and records which field changed. | `$state` |
+| `.{ .derived = fn }` | A memoized value computed by `fn` from the object and what it reaches. Never saved (implies `.unsaved`). | `$derived` |
+| `.{ .cutoff = fn }` | On a derived field: `within(old, new)` decides whether readers need marking. Default: byte equality. | cutoff predicate |
+| `.{ .boundary = true }` | On a class: a change inside reaches the outside only through its derived fields’ results. | boundary |
+
+The notes live in `Notes` beside `unsaved` and `id_of`, so the registry holds them for every type, Zig-defined or defined at run time by an extension. `$state` is spelt as a quoted identifier in Zig (`.@"$state"`) to match the runes; a plain `.state` is accepted too.
+
+### The dependency chain
+
+Dependencies come from the type table, not from tracking every read. A derived field depends on its own object’s `$state` fields and on the fields it reaches through `Ref(C)` references; the pointer maps (`eachRefSlot`) give those references statically, and the reverse index (`Uses`) turns them around, so a change at an object finds its dependents without a scan. Dynamic dependencies (a lookup by name, a sheet’s `INDIRECT`) are recorded as the derivation runs, as zliveval’s providers do today, and only those.
+
+1. An action writes a `$state` field: the object’s version goes up and the field is marked changed.
+2. Push: its own derived fields, then every object the reverse index lists as referring to it, are marked possibly stale, transitively, stopping at boundaries. Nothing is recomputed yet.
+3. Pull: a reader (a frame, an export, a check) asks for a derived field. If it is stale, its inputs are brought up to date first, then it runs.
+4. Early cutoff: a recomputed value equal to the memo (or `within` its cutoff) leaves its readers’ marks cleared without running them.
+
+### Safepoints
+
+Propagation happens at safepoints only, as the reverse index’s updates do. Within an action, writes are collected; at the action’s end (a safepoint) the push step runs once over everything written, so one action costs one propagation however many fields it touched. Derived values are pulled only between safepoints, so a reader never sees half an action. The memo table is keyed by (object, field) and holds the value and the versions of what it read; it is derived data, never saved, rebuilt by reading.
+
+### Differences from Svelte’s runes
+
+- No proxies: a `$state` field is a plain struct field, its change found by the type table, not by interception.
+- Static dependencies where the types show them (references in the pointer maps); dynamic ones only for lookups.
+- Effects that write state are not allowed: writers are actions, so undo and the saved action program stay whole.
+- Cutoff predicates and boundaries, beyond identity, as in the proposal’s bounded propagation.
+
+### What gom4z needs
+
+| Piece | Where | Size |
+| --- | --- | --- |
+| `state`, `derived`, `cutoff`, `boundary` in `Notes`; read from `_fields` | `model.zig` | small |
+| A version per object (a side table keyed by header, like identity, so the base header stays two words) | new `react.zig` | small |
+| Change log per action: (object, field) written, closed at a safepoint | `react.zig` | small |
+| Push marking over `Uses` plus each object’s own derived fields, stopping at boundaries | `react.zig` over `uses.zig` | medium |
+| Memo table (object, field) → value, input versions; pull with early cutoff | `react.zig` | medium |
+| Dynamic dependency recording while a derivation runs | `react.zig` | medium |
+| A run-time derivation for an extension’s fields (a Wasm export as `fn`) | with Extensions and scripting | later |
+
+Graven’s first use would be the space objects: a sheet’s computed cells and a sketch’s solved geometry are derived fields over `$state` inputs, which zliveval and the solver compute today outside the object model.
+
+### Open questions
+
+- Should zliveval’s graph become this mechanism (objects’ fields as its cells), or stay a separate engine that GOM derived fields call?
+- Is a derived field a field in the part (memo stored in place) or only in the side table? In place is faster to read; a side table keeps parts the size of their Zig structs.
+- Should `$state` be per field only, or may a whole class be marked so every field is a source?
+- Are references the only dependency edges, or may an ID (`id_of`) count as one too, through the identity layer?
+
 ## Status and open questions
 
-The code lives in this repository, gom4z (moved from Graven’s `lib/core/typed` on 19 Dec 2026 with its history; the commits below are Graven `ui-dev` commits). It depends only on `std`. Graven depends on it by commit in its `build.zig.zon`.
-
-The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the design is edited; this file is a copy taken on 19 Dec 2026.
+The code lives in Graven for now, in `lib/core/typed`, on Graven’s `ui-dev` branch. It depends only on `std`, so it can move to its own repository; no repository has been created yet.
 
 | Commit | Built |
 | --- | --- |
@@ -262,14 +316,6 @@ The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the de
 | 241a54e | `layoutOf`, `Instance`: objects as plain structs |
 | f9b9d0d | debug escape checks |
 | a44d696 | `pub const class` tag; terms |
-| gom4z c559790 | `Kind` renamed `Type`, `Info.kind` renamed `Info.type` |
-| gom4z 6066bb2 | layout rules, run-time `sizeOf` / `alignOf` / `offsetOf`, checked against Zig’s builtins |
-| gom4z 7e489a8 | `Storage` renamed `Segment`, `segmentOf()` public |
-| gom4z a7cd9a5 | tags renamed `pub const _class`, `pub const _fields` |
-| gom4z e34bfb5 | step 1: static type table (`Static`), compile-time `TypeId`s |
-| gom4z 951742c | step 2: object-tree serialization (`serial`), defaults on `create` |
-| gom4z d3dad37 | step 3: identity layer (`Id`, `Identity`) |
-| gom4z (this) | step 4: typed `Ref(C)`, reverse index (`Uses`); stable point for Graven’s move |
 
 **What “identity is a layer” means for Graven** (design, nothing changed yet):
 
@@ -287,9 +333,13 @@ The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the de
 
 **Not built:**
 
+- a static compile-time type table, with compile-time `TypeId`s;
+- serialization through the type table;
+- serialization with references written by index, and a reverse index;
+- the identity layer (its ID table and the saving of IDs);
 - compile-time extension of value types;
 - interfaces and their dispatch;
-- function and interface cases of `Type`, signatures and type hashes;
+- function and interface cases of Type, signatures and type hashes;
 - vtables, interface tables and `Dyn(I)`;
 - Wasm trampolines, handle tables and per-class field imports;
 - typed exports and imports, checked for scope and type at instantiation;
@@ -299,7 +349,7 @@ The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the de
 **Open:**
 
 - Whether a reference field may point to any class, or only to classes it names.
-- Whether `id_of` leaves the base `Notes` for a note of the identity layer’s own (it is read only by the identity layer now).
+- Whether the reverse index is kept all the time or built when asked.
 - How objects of a missing extension’s class are kept: their bytes and field table written back unread.
 - Whether scope follows containment alone, or also definitions.
 - Whether work on other threads reads snapshots or re-resolves IDs.
