@@ -121,6 +121,8 @@ pub const Node = struct {
     teardown: ?Teardown = null,
     /// A deferred step's job in flight.
     job: ?*DeferredJob = null,
+    /// Settled in the background: its writes wait in `staged_results`.
+    staged: bool = false,
     /// Planning a concurrent propagation: its part and its place in order.
     comp: u32 = no_comp,
     order: u32 = 0,
@@ -184,6 +186,16 @@ pub const Sub = struct { key: Key };
 
 const Staged = struct { cell: CellId, bytes: []u8 };
 
+/// A step settled in the background: its writes and when its inputs were
+/// read; published at the next safepoint if they are still current.
+const StagedResult = struct { n: *Node, at: u64, writes: std.ArrayList(Staged) };
+
+/// The host's say on background settling (power state, heat, a setting).
+pub const SettlePolicy = struct {
+    ctx: ?*anyopaque = null,
+    allow: *const fn (ctx: ?*anyopaque) bool,
+};
+
 /// Given to derived functions and steps: reads (recorded as
 /// dependencies), and a step's writes.
 pub const Ctx = struct {
@@ -237,10 +249,15 @@ pub const Ctx = struct {
             const cell = rt.findCell(cid, name) orelse return @field(p, name);
             const key: Key = .{ .obj = obj, .cell = cell };
             if (c.tracking()) try c.depend(key);
-            if (rt.nodes.get(key)) |n| if (n.dirty) {
-                if (c.worker != null) return error.Conflict;
-                rt.ensure(key);
-            };
+            if (rt.nodes.get(key)) |n| {
+                if (n.dirty) {
+                    if (c.worker != null) return error.Conflict;
+                    rt.ensure(key);
+                }
+                // Settling: a field whose step has run but not published
+                // yet (or could not run) is not up to date.
+                if (rt.settling) if (n.dirty or rt.writerStaged(key)) return error.Conflict;
+            }
             return @field(p, name);
         } else {
             const cell = rt.findCell(cid, name) orelse return error.NoSuchField;
@@ -249,6 +266,7 @@ pub const Ctx = struct {
             const n = if (c.worker != null) (rt.nodes.get(key) orelse return error.Conflict) else try rt.nodeOf(key);
             if (c.worker != null and n.dirty) return error.Conflict;
             if (!c.no_pull) rt.ensure(key);
+            if (rt.settling and n.dirty) return error.Conflict;
             if (n.err) |e| return e;
             if (!n.ran) return if (c.no_pull) error.NotComputed else error.Cycle;
             const p: *const T = @ptrCast(@alignCast(n.memo.ptr));
@@ -378,15 +396,52 @@ pub const React = struct {
     threads: u16 = 1,
     /// Parts run on separate threads at the last safepoint (introspection).
     last_parts: usize = 0,
+
+    // Idle settling: dirty branches no subscriber observes, brought up to
+    // date on a low-priority thread while the host is idle.
+    settler: ?std.Thread = null,
+    io: ?std.Io = null,
+    lock: std.Io.Mutex = .init,
+    /// Set by any call on the host's side: the settler stops at the end
+    /// of the node it is on and starts no other until `idle`.
+    cancel: std.atomic.Value(bool) = .init(true),
+    stop: std.atomic.Value(bool) = .init(false),
+    wake: std.atomic.Value(u32) = .init(0),
+    /// The last `wake` the settler finished with.
+    done: std.atomic.Value(u32) = .init(0),
+    /// True while the settler computes (the host is paused): steps' writes
+    /// are staged, not applied.
+    settling: bool = false,
+    staged_results: std.ArrayList(StagedResult) = .empty,
+    /// Nodes the settler could not do this idle period.
+    settle_skip: std.AutoHashMapUnmanaged(*Node, void) = .empty,
+    /// Objects to settle first (`hint`), higher first.
+    hints: std.AutoHashMapUnmanaged(*Header, u32) = .empty,
+    /// Asked before each node: whether settling may go on (power, heat).
+    settle_policy: ?SettlePolicy = null,
+    /// Nodes per idle period (0: no limit).
+    settle_budget: u32 = 0,
+    /// Nodes settled in the background, all told.
+    settled_count: std.atomic.Value(u64) = .init(0),
     /// Stands for "no object" in the keys of effects on the whole model.
     root: Header = .{ .type = .none },
 
     /// Hooks into the transaction layer; `rt` must not move afterwards.
     pub fn attach(rt: *React) Allocator.Error!void {
-        try rt.txns.addHook(.{ .ctx = rt, .end = endHook });
+        try rt.txns.addHook(.{ .ctx = rt, .begin = beginHook, .end = endHook });
+    }
+
+    fn beginHook(ctx: *anyopaque, _: *Txns) void {
+        const rt: *React = @ptrCast(@alignCast(ctx));
+        rt.quiet();
     }
 
     pub fn deinit(rt: *React) void {
+        rt.stopSettler();
+        for (rt.staged_results.items) |*x| freeStaged(rt.al, &x.writes);
+        rt.staged_results.deinit(rt.al);
+        rt.settle_skip.deinit(rt.al);
+        rt.hints.deinit(rt.al);
         rt.txns.removeHook(rt);
         var jd = rt.nodes.valueIterator();
         while (jd.next()) |n| rt.dropJob(n.*);
@@ -747,6 +802,7 @@ pub const React = struct {
     /// Takes in an object made before this layer saw it (objects made in a
     /// transaction are taken in at its end).
     pub fn track(rt: *React, obj: *Header) Allocator.Error!void {
+        rt.quiet();
         const g = try rt.objects.getOrPut(rt.al, obj);
         if (!g.found_existing) {
             g.value_ptr.* = .{ .seq = rt.next_seq };
@@ -764,6 +820,7 @@ pub const React = struct {
             const n = (rt.nodes.fetchRemove(key) orelse continue).value;
             if (n.teardown) |t| t.run(t.ctx);
             rt.dropJob(n);
+            rt.dropStaged(n);
             rt.markFrom(n);
             for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| removeKey(&dn.subs, key);
             for (n.subs.items) |s| if (rt.nodes.get(s)) |sn| {
@@ -885,7 +942,7 @@ pub const React = struct {
         var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &deps, .worker = w };
         const had_err = n.err != null;
         const res = cell.compute.?(&ctx, n.key.obj, buf);
-        if (w != null) if (res) |_| {} else |e| if (e == error.Conflict) {
+        if (w != null or rt.settling) if (res) |_| {} else |e| if (e == error.Conflict) {
             rt.al.free(buf);
             return false;
         };
@@ -920,7 +977,11 @@ pub const React = struct {
     /// Runs a step (or, for a deferred step, starts its job); false as
     /// `runDerived`.
     fn runStep(rt: *React, n: *Node, cell: Cell, w: ?*Worker) bool {
-        if (cell.deferred != null) return rt.startDeferred(n, cell, w);
+        if (cell.deferred != null) {
+            // Costly steps are never started by the settler.
+            if (rt.settling) return false;
+            return rt.startDeferred(n, cell, w);
+        }
         var staged: std.ArrayList(Staged) = .empty;
         defer {
             for (staged.items) |s| rt.al.free(s.bytes);
@@ -930,7 +991,7 @@ pub const React = struct {
         defer dyn.deinit(rt.al);
         var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &dyn, .staged = &staged, .allowed = cell.writes, .worker = w };
         const res = cell.run.?(&ctx, n.key.obj);
-        if (w != null) if (res) |_| {} else |e| if (e == error.Conflict) return false;
+        if (w != null or rt.settling) if (res) |_| {} else |e| if (e == error.Conflict) return false;
         if (w) |wk| wk.runs += 1 else rt.runs += 1;
         rt.recordDyn(n, dyn.items, w);
         n.dirty = false;
@@ -939,7 +1000,14 @@ pub const React = struct {
         if (res) |_| {
             n.err = null;
             rt.noteIn(w, .ran, n.key);
-            rt.applyStaged(n.key.obj, staged.items, w);
+            if (rt.settling) {
+                // Not written in place: kept for the next safepoint.
+                if (rt.anyDiffers(n.key.obj, staged.items)) {
+                    rt.staged_results.append(rt.al, .{ .n = n, .at = n.verified_at, .writes = staged }) catch return true;
+                    staged = .empty;
+                    n.staged = true;
+                }
+            } else rt.applyStaged(n.key.obj, staged.items, w);
         } else |e| {
             n.err = e;
             rt.problemIn(w, n.key, e);
@@ -984,6 +1052,7 @@ pub const React = struct {
 
     /// `C`'s field or derived value `name` of `obj`, up to date (a pull).
     pub fn get(rt: *React, obj: *Header, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
+        rt.quiet();
         var c: Ctx = .{ .rt = rt };
         return c.get(obj, C, name);
     }
@@ -1000,6 +1069,7 @@ pub const React = struct {
     /// Keeps `C`'s `name` of `obj` observed: it is brought up to date at
     /// each transaction's end.
     pub fn subscribe(rt: *React, obj: *Header, comptime C: type, comptime name: []const u8) Error!Sub {
+        rt.quiet();
         const key = rt.keyOf(obj, C, name) orelse return error.NoSuchField;
         const n = try rt.nodeOf(key);
         n.subscribers += 1;
@@ -1007,6 +1077,7 @@ pub const React = struct {
     }
 
     pub fn unsubscribe(rt: *React, s: Sub) void {
+        rt.quiet();
         const n = rt.nodes.get(s.key) orelse return;
         n.subscribers -|= 1;
     }
@@ -1020,6 +1091,7 @@ pub const React = struct {
     fn safepoint(rt: *React, rec: *const txn.Record) !void {
         rt.trace.clearRetainingCapacity();
         rt.problems.clearRetainingCapacity();
+        rt.publishStaged();
         for (rec.changes) |c| switch (c) {
             .created => |o| try rt.track(o),
             .ref => |x| try rt.rewire(x.holder),
@@ -1142,6 +1214,7 @@ pub const React = struct {
 
     /// Removes an effect: each object's teardown runs, it never runs again.
     pub fn removeEffect(rt: *React, id: CellId) void {
+        rt.quiet();
         rt.cells.items[id].removed = true;
         var keys: std.ArrayList(Key) = .empty;
         defer keys.deinit(rt.al);
@@ -1415,6 +1488,7 @@ pub const React = struct {
     /// prepared is written and propagates; a stale one is dropped and its
     /// step runs again if observed. Returns how many arrived.
     pub fn poll(rt: *React) usize {
+        rt.quiet();
         var ready: std.ArrayList(*Node) = .empty;
         defer ready.deinit(rt.al);
         var it = rt.nodes.valueIterator();
@@ -1470,6 +1544,176 @@ pub const React = struct {
         }
     }
 
+    // ------------------------------------------------------ idle settling
+
+    fn freeStaged(al: Allocator, l: *std.ArrayList(Staged)) void {
+        for (l.items) |x| al.free(x.bytes);
+        l.deinit(al);
+    }
+
+    fn anyDiffers(rt: *React, obj: *Header, staged: []const Staged) bool {
+        for (staged) |x| {
+            const wc = rt.cells.items[x.cell];
+            const part = rt.r.part(obj, wc.class) orelse continue;
+            if (!wc.eql(part[wc.offset..][0..wc.size], x.bytes)) return true;
+        }
+        return false;
+    }
+
+    fn writerStaged(rt: *const React, key: Key) bool {
+        const w = rt.cells.items[key.cell].writer orelse return false;
+        const sn = rt.nodes.get(.{ .obj = key.obj, .cell = w }) orelse return false;
+        return sn.staged;
+    }
+
+    fn dropStaged(rt: *React, n: *Node) void {
+        var i: usize = 0;
+        while (i < rt.staged_results.items.len) {
+            if (rt.staged_results.items[i].n == n) {
+                var x = rt.staged_results.orderedRemove(i);
+                freeStaged(rt.al, &x.writes);
+            } else i += 1;
+        }
+        n.staged = false;
+    }
+
+    /// The settler's staged writes, at a safepoint: each written if what
+    /// its step read has not changed since, else dropped (the step is
+    /// dirty again already: the push that changed its input marked it).
+    fn publishStaged(rt: *React) void {
+        const list = rt.staged_results.items;
+        defer rt.staged_results.clearRetainingCapacity();
+        for (list) |*x| {
+            defer freeStaged(rt.al, &x.writes);
+            x.n.staged = false;
+            var stale = x.n.dirty;
+            for (x.n.deps.items) |d| if (rt.nodes.get(d)) |dn| if (dn.changed_at > x.at) {
+                stale = true;
+            };
+            if (stale) {
+                x.n.dirty = true;
+                continue;
+            }
+            rt.applyStaged(x.n.key.obj, x.writes.items, null);
+        }
+    }
+
+    /// Stops the settler at the end of the node it is on (it starts no
+    /// other until `idle`). Every call on the host's side does this first.
+    pub fn quiet(rt: *React) void {
+        if (rt.settler == null) return;
+        if (rt.cancel.load(.acquire)) return;
+        rt.cancel.store(true, .release);
+        rt.lock.lockUncancelable(rt.io.?);
+        rt.lock.unlock(rt.io.?);
+    }
+
+    /// Starts the settler thread (lowest priority is the host's to set, as
+    /// the platform allows).
+    pub fn startSettler(rt: *React, io: std.Io) std.Thread.SpawnError!void {
+        if (rt.settler != null) return;
+        rt.io = io;
+        rt.stop.store(false, .release);
+        rt.cancel.store(true, .release);
+        // The generation the thread starts from is taken here, so an `idle`
+        // right after this is not missed.
+        rt.settler = try std.Thread.spawn(.{}, settleMain, .{ rt, rt.wake.load(.acquire) });
+    }
+
+    pub fn stopSettler(rt: *React) void {
+        const t = rt.settler orelse return;
+        rt.stop.store(true, .release);
+        rt.cancel.store(true, .release);
+        _ = rt.wake.fetchAdd(1, .acq_rel);
+        rt.io.?.futexWake(u32, &rt.wake.raw, 1);
+        t.join();
+        rt.settler = null;
+    }
+
+    /// The host is idle (no transaction pending, no input for a while):
+    /// settling may run until the next call on the host's side.
+    pub fn idle(rt: *React) void {
+        if (rt.settler == null) return;
+        if (rt.staged_results.items.len > 0) {
+            // Publish what was settled last time, as a transaction of the
+            // layer's own (it may make more to settle).
+            rt.txns.begin();
+            rt.txns.end();
+        }
+        rt.settle_skip.clearRetainingCapacity();
+        rt.cancel.store(false, .release);
+        _ = rt.wake.fetchAdd(1, .acq_rel);
+        rt.io.?.futexWake(u32, &rt.wake.raw, 1);
+    }
+
+    /// Waits until the settler has finished with the last `idle` (tests).
+    pub fn waitIdle(rt: *React) void {
+        if (rt.settler == null) return;
+        while (rt.done.load(.acquire) != rt.wake.load(.acquire)) std.Thread.yield() catch {};
+    }
+
+    /// Settles `obj`'s dirty values before others' (higher first): views in
+    /// hidden tabs, recent contexts, what an autosave will need.
+    pub fn hint(rt: *React, obj: *Header, priority: u32) Allocator.Error!void {
+        rt.quiet();
+        if (priority == 0) {
+            _ = rt.hints.remove(obj);
+        } else try rt.hints.put(rt.al, obj, priority);
+    }
+
+    fn settleMain(rt: *React, start: u32) void {
+        const io = rt.io.?;
+        var seen: u32 = start;
+        while (true) {
+            io.futexWaitUncancelable(u32, &rt.wake.raw, seen);
+            seen = rt.wake.load(.acquire);
+            if (rt.stop.load(.acquire)) {
+                rt.done.store(seen, .release);
+                return;
+            }
+            var budget = rt.settle_budget;
+            while (!rt.cancel.load(.acquire)) {
+                if (rt.settle_policy) |p| if (!p.allow(p.ctx)) break;
+                if (rt.settle_budget != 0) {
+                    if (budget == 0) break;
+                    budget -= 1;
+                }
+                rt.lock.lockUncancelable(io);
+                defer rt.lock.unlock(io);
+                if (rt.cancel.load(.acquire)) break;
+                const n = rt.nextToSettle() orelse break;
+                rt.settling = true;
+                rt.ensure(n.key);
+                rt.settling = false;
+                if (n.dirty) {
+                    rt.settle_skip.put(rt.al, n, {}) catch break;
+                } else _ = rt.settled_count.fetchAdd(1, .monotonic);
+            }
+            rt.done.store(seen, .release);
+        }
+    }
+
+    /// The dirty node nobody observes most likely to be read next: by hint,
+    /// then creation order.
+    fn nextToSettle(rt: *React) ?*Node {
+        var best: ?*Node = null;
+        var best_p: u32 = 0;
+        var it = rt.nodes.valueIterator();
+        while (it.next()) |np| {
+            const n = np.*;
+            if (!n.dirty or n.subscribers > 0 or n.staged or n.job != null) continue;
+            const cell = rt.cells.items[n.key.cell];
+            if (cell.kind != .derived and cell.kind != .step) continue;
+            if (cell.deferred != null or rt.settle_skip.contains(n)) continue;
+            const p = rt.hints.get(n.key.obj) orelse 0;
+            if (best == null or p > best_p or (p == best_p and n.seq < best.?.seq)) {
+                best = n;
+                best_p = p;
+            }
+        }
+        return best;
+    }
+
     // ---------------------------------------------------- introspection
 
     pub fn cellName(rt: *const React, key: Key, buf: []u8) []const u8 {
@@ -1494,6 +1738,7 @@ pub const React = struct {
     /// The object-level graph as text: each node, its state, and what it
     /// reads (upstream).
     pub fn dump(rt: *React, w: *std.Io.Writer) !void {
+        rt.quiet();
         var all = try rt.sortedNodes();
         defer all.deinit(rt.al);
         var a: [192]u8 = undefined;
@@ -1998,5 +2243,84 @@ test "react: deferred steps run off the safepoint, commit only if their inputs a
     rt.unsubscribe(sub);
     f.t.begin();
     try f.t.destroy(p);
+    f.t.end();
+}
+
+test "react: idle settling brings unobserved branches up to date in the background, staged steps published at the next safepoint" {
+    var f: Fixture = .{};
+    try f.init(.{ Cellar, Sheet });
+    defer f.deinit();
+    try f.rt.register(Cellar);
+    try f.rt.register(Sheet);
+    const rt = &f.rt;
+    _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
+
+    f.t.begin();
+    const c1 = try f.t.createAs(Cellar);
+    const c2 = try f.t.createAs(Cellar);
+    const a = try f.t.createAs(Sheet);
+    const b = try f.t.createAs(Sheet);
+    var bsrc = [_]model.Ref(Sheet){.{ .obj = a }};
+    f.r.partAs(Sheet, b).?.sources = &bsrc;
+    try rt.set(c1, Cellar, "a", 1);
+    try rt.set(c2, Cellar, "a", 2);
+    try rt.set(a, Sheet, "input", 5);
+    try rt.set(b, Sheet, "input", 1);
+    f.t.end();
+    // Nobody observes anything: all of it is dirty.
+    const d1 = rt.keyOf(c1, Cellar, "double").?;
+    _ = try rt.nodeOf(d1);
+    _ = try rt.nodeOf(rt.keyOf(c2, Cellar, "double").?);
+    try testing.expect(rt.isDirty(d1));
+
+    // A policy saying no (on battery, say): nothing is settled.
+    const No = struct {
+        fn allow(_: ?*anyopaque) bool {
+            return false;
+        }
+    };
+    try rt.startSettler(testing.io);
+    rt.settle_policy = .{ .allow = No.allow };
+    rt.idle();
+    rt.waitIdle();
+    try testing.expect(rt.isDirty(d1));
+    rt.settle_policy = null;
+
+    try rt.hint(c2, 5);
+    rt.idle();
+    rt.waitIdle();
+    try testing.expect(!rt.isDirty(d1));
+    try testing.expect(!rt.isDirty(rt.keyOf(c2, Cellar, "double").?));
+    // Already computed: reading it runs nothing.
+    const runs = rt.runs;
+    try testing.expectEqual(@as(i64, 4), try rt.get(c2, Cellar, "double"));
+    try testing.expectEqual(runs, rt.runs);
+
+    // The first sheet's step ran in the background, its write staged (the
+    // field as it was); the second could not run yet.
+    try testing.expectEqual(@as(i64, 0), f.r.partAs(Sheet, a).?.values);
+    try testing.expect(rt.isDirty(rt.keyOf(b, Sheet, "values").?));
+    // The next idle publishes it (a safepoint), then settles what follows.
+    rt.idle();
+    rt.waitIdle();
+    try testing.expectEqual(@as(i64, 5), f.r.partAs(Sheet, a).?.values);
+    rt.idle();
+    rt.waitIdle();
+    try testing.expectEqual(@as(i64, 6), f.r.partAs(Sheet, b).?.values);
+    try testing.expect(rt.settled_count.load(.acquire) >= 4);
+
+    // A transaction stops it; a stale staged result is dropped.
+    f.t.begin();
+    try rt.set(a, Sheet, "input", 9);
+    f.t.end();
+    rt.stopSettler();
+    try testing.expectEqual(@as(i64, 10), try rt.get(b, Sheet, "values"));
+
+    f.t.begin();
+    f.r.partAs(Sheet, b).?.sources = &.{};
+    try f.t.destroy(a);
+    try f.t.destroy(b);
+    try f.t.destroy(c1);
+    try f.t.destroy(c2);
     f.t.end();
 }
