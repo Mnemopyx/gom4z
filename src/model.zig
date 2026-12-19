@@ -11,7 +11,7 @@
 //!   down, each exactly its Zig struct as the compiler laid it out, at the
 //!   offset the class records.
 //! - **Opt-in from Zig.** A struct joins by declaring itself:
-//!   `pub const object = .{ .name = "Canvas", .extends = Space };` (both
+//!   `pub const class = .{ .name = "Canvas", .extends = Space };` (both
 //!   optional), and may add field notes:
 //!   `pub const fields = .{ .draft = .unsaved, .space = .{ .id_of = Space } };`.
 //!   Everything else stays plain Zig and pays nothing.
@@ -25,6 +25,15 @@
 //!   (`.none`: the root); `lookup(scope, name)`, `qualifiedName`.
 //! - **Inspection.** `walk` visits every field of an object (or any value)
 //!   by name and type; `eachRef` every reference it holds.
+//!
+//! Terms (Mnemopyx, 2026-12-19; correctness first, standard OO words): a
+//! **type** is anything in the type table; a **class** is a type that can
+//! be extended and has a run-time type ID; an **object** (or instance) is
+//! a value whose header names its class; a class **extends** its **base
+//! class** and is a **derived class** of it (one chain); a class's own
+//! fields are its **part**. Planned: an **interface** is a named set of
+//! operations a class declares it **implements**, nominally (declared in
+//! its `class` tag, never inferred from matching names).
 //!
 //! Depends on nothing but `std`: meant to become its own library.
 
@@ -396,9 +405,9 @@ pub const Registry = struct {
 
     /// A tagged Zig struct (and the classes above it) as a class.
     pub fn class(r: *Registry, al: Allocator, comptime T: type) Error!TypeId {
-        comptime if (!isClass(T)) @compileError(@typeName(T) ++ " is not tagged: add `pub const object = .{};`");
+        comptime if (!isClass(T)) @compileError(@typeName(T) ++ " is not tagged: add `pub const class = .{};`");
         if (r.zig.get(zigKey(T))) |t| return t;
-        const tag = T.object;
+        const tag = T.class;
         const parent: TypeId = if (comptime @hasField(@TypeOf(tag), "extends")) try r.class(al, tag.extends) else .none;
         const name: []const u8 = if (comptime @hasField(@TypeOf(tag), "name")) tag.name else comptime shortName(T);
         // The part: T as a plain struct, described but not named.
@@ -758,8 +767,8 @@ pub fn layoutOf(comptime C: type) struct { chain: []const type, offsets: []const
         var T = C;
         while (true) {
             types = &[_]type{T} ++ types;
-            if (!@hasField(@TypeOf(T.object), "extends")) break;
-            T = T.object.extends;
+            if (!@hasField(@TypeOf(T.class), "extends")) break;
+            T = T.class.extends;
         }
         var offsets: [types.len]usize = undefined;
         var end: usize = @sizeOf(Header);
@@ -830,7 +839,7 @@ pub fn Instance(comptime C: type) type {
 
 /// Whether `T` declares itself an object of the model.
 pub fn isClass(comptime T: type) bool {
-    return @typeInfo(T) == .@"struct" and @hasDecl(T, "object") and !@hasDecl(T, "gom_ref_target");
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "class") and !@hasDecl(T, "gom_ref_target");
 }
 
 fn hasSize(comptime T: type) bool {
@@ -910,7 +919,7 @@ fn OptionalAccessOf(comptime O: type) type {
 const Shape = union(enum) { circle: f64, rect: struct { w: f64, h: f64 } };
 
 const Space = struct {
-    pub const object = .{};
+    pub const class = .{};
     pub const fields = .{ .cache = .unsaved };
     id: u128 = 0,
     name: []const u8 = "",
@@ -918,14 +927,14 @@ const Space = struct {
 };
 
 const Canvas = struct {
-    pub const object = .{ .extends = Space };
+    pub const class = .{ .extends = Space };
     units: enum { mm, in } = .mm,
     bound: ?[4]f64 = null,
     shape: Shape = .{ .circle = 1 },
 };
 
 const Frame = struct {
-    pub const object = .{ .name = "WorkArea", .extends = Canvas };
+    pub const class = .{ .name = "WorkArea", .extends = Canvas };
     pub const fields = .{ .home = .{ .id_of = Space } };
     margin: u8 = 0,
     home: u128 = 0,
@@ -934,7 +943,7 @@ const Frame = struct {
 };
 
 const Sketch = struct {
-    pub const object = .{ .extends = Space };
+    pub const class = .{ .extends = Space };
     version: u32 = 0,
 };
 
