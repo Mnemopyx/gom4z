@@ -140,6 +140,8 @@ pub const Info = struct {
     /// as naming an object), directly or inside: walks skip it if not.
     holds_refs: bool = false,
     type: Type,
+    /// Saved in a form of its own (`Codec`), if so.
+    codec: ?*const Codec = null,
 };
 
 pub const Type = union(enum) {
@@ -193,7 +195,26 @@ pub const Notes = struct {
     id_of: TypeId = .none,
 };
 
-pub const Struct = struct { fields: []const Field };
+pub const Struct = struct {
+    fields: []const Field,
+    /// Its value when every field takes its default (`T{}`), if every
+    /// field has one: what a value read from a file starts from.
+    defaults: ?*const anyopaque = null,
+    /// A growable list (`std.ArrayList`: `items` and `capacity`): saved as
+    /// its items; read with its capacity its length.
+    list: bool = false,
+};
+
+/// A type saved in a form of its own (`pub const File`, `toFile`,
+/// `fromFile`): a hash map, an index (Mnemopyx, 2026-12-19: sheets'
+/// cells). Serialization writes and reads the file form.
+pub const Codec = struct {
+    file: TypeId,
+    /// Fills `dst` (a `File`) from `src` (a value of the type).
+    to: *const fn (al: Allocator, src: *const anyopaque, dst: *anyopaque) Allocator.Error!void,
+    /// Fills `dst` (a value of the type) from `src` (a `File`).
+    from: *const fn (al: Allocator, src: *const anyopaque, dst: *anyopaque) anyerror!void,
+};
 
 pub const Union = struct {
     /// The tag's type; `.none` for an untagged union (its payload unknown).
@@ -287,6 +308,7 @@ pub const Registry = struct {
 
     pub fn deinit(r: *Registry, al: Allocator) void {
         for (r.infos.items) |inf| {
+            if (inf.codec) |c| al.destroy(c);
             switch (inf.type) {
                 .@"struct" => |s| al.free(s.fields),
                 .@"union" => |u| al.free(u.fields),
@@ -406,10 +428,17 @@ pub const Registry = struct {
             .@"struct" => |s| blk: {
                 if (comptime @hasDecl(T, "gom_ref_target")) break :blk .{ .ref = try r.zigType(al, T.gom_ref_target) };
                 const fields = try al.alloc(Field, s.field_names.len);
+                const list = comptime isList(T);
                 inline for (s.field_names, s.field_types, s.field_attrs, 0..) |fname, ftype, at, i| {
                     fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname), .alignment = if (at.@"align") |x| @intCast(x) else 0 };
+                    if (list and comptime std.mem.eql(u8, fname, "capacity")) fields[i].notes.unsaved = true;
                 }
-                break :blk .{ .@"struct" = .{ .fields = fields } };
+                if (comptime hasCodec(T)) r.infos.items[t.index()].codec = try r.codecOf(al, T);
+                break :blk .{ .@"struct" = .{
+                    .fields = fields,
+                    .defaults = if (comptime allDefaults(T)) @ptrCast(&DefaultOf(T).value) else null,
+                    .list = list,
+                } };
             },
             .@"union" => |u| blk: {
                 const fields = try al.alloc(Field, u.field_names.len);
@@ -455,6 +484,24 @@ pub const Registry = struct {
             .class => |c| r.get(c.part).?.holds_refs or (c.parent != .none and r.get(c.parent).?.holds_refs),
             else => false,
         };
+    }
+
+    fn codecOf(r: *Registry, al: Allocator, comptime T: type) Error!*const Codec {
+        const F = struct {
+            fn to(a: Allocator, src: *const anyopaque, dst: *anyopaque) Allocator.Error!void {
+                const v: *const T = @ptrCast(@alignCast(src));
+                const out: *T.File = @ptrCast(@alignCast(dst));
+                out.* = try T.toFile(v.*, a);
+            }
+            fn from(a: Allocator, src: *const anyopaque, dst: *anyopaque) anyerror!void {
+                const f: *const T.File = @ptrCast(@alignCast(src));
+                const out: *T = @ptrCast(@alignCast(dst));
+                out.* = try T.fromFile(f.*, a);
+            }
+        };
+        const c = try al.create(Codec);
+        c.* = .{ .file = try r.zigType(al, T.File), .to = F.to, .from = F.from };
+        return c;
     }
 
     fn notesOf(r: *Registry, al: Allocator, comptime T: type, comptime fname: []const u8) Error!Notes {
@@ -1159,6 +1206,19 @@ fn closure(comptime classes: anytype) []const type {
 
 pub fn isClass(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "_class") and !@hasDecl(T, "gom_ref_target");
+}
+
+/// A `std.ArrayList` (or one like it: `items` a slice, `capacity`, a
+/// `Slice` declaration).
+fn isList(comptime T: type) bool {
+    return @hasField(T, "items") and @hasField(T, "capacity") and @hasDecl(T, "Slice") and
+        @typeInfo(@FieldType(T, "items")) == .pointer and @typeInfo(@FieldType(T, "items")).pointer.size == .slice;
+}
+
+/// Saved in a form of its own: `File`, `toFile(v, al) !File`,
+/// `fromFile(f, al) !T`.
+fn hasCodec(comptime T: type) bool {
+    return @hasDecl(T, "File") and @TypeOf(T.File) == type and @hasDecl(T, "toFile") and @hasDecl(T, "fromFile");
 }
 
 fn allDefaults(comptime T: type) bool {

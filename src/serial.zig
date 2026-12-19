@@ -141,9 +141,18 @@ fn writable(r: *const Registry, t: TypeId) bool {
     };
 }
 
-fn writeValue(r: *const Registry, s: *std.json.Stringify, index: *const std.AutoHashMapUnmanaged(*Header, u32), t: TypeId, ptr: *anyopaque) std.Io.Writer.Error!void {
+fn writeValue(r: *const Registry, s: *std.json.Stringify, index: *const std.AutoHashMapUnmanaged(*Header, u32), t: TypeId, ptr: *anyopaque) WriteError!void {
     const inf = r.get(t).?;
     const bytes: [*]u8 = @ptrCast(ptr);
+    if (inf.codec) |cd| {
+        // Its own form: made in a scratch arena, written, dropped.
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const fi = r.get(cd.file).?;
+        const tmp = (arena.allocator().rawAlloc(@max(1, fi.size), fi.alignment, @returnAddress()) orelse return error.OutOfMemory);
+        try cd.to(arena.allocator(), ptr, @ptrCast(tmp));
+        return writeValue(r, s, index, cd.file, @ptrCast(tmp));
+    }
     switch (inf.type) {
         .bool => try s.write(bytes[0] != 0),
         .int => |i| try writeInt(s, bytes[0..inf.size], i),
@@ -155,6 +164,13 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: *const std.Auto
             if (name) |n| try s.write(n) else try s.print("{d}", .{v});
         },
         .@"struct" => |st| {
+            if (st.list) {
+                // A list: its items.
+                const items = for (st.fields) |f| {
+                    if (std.mem.eql(u8, f.name, "items")) break f;
+                } else unreachable;
+                return writeValue(r, s, index, items.type, @ptrCast(bytes + items.offset));
+            }
             try s.beginObject();
             for (st.fields) |f| {
                 if (f.notes.unsaved or !writable(r, f.type)) continue;
@@ -324,6 +340,19 @@ const Ctx = struct {
     data: Allocator,
     objects: []*Header,
 
+    /// A value about to be read: its type's defaults where it has them
+    /// (fields the file lacks, or never saved, keep them), else zeros.
+    fn initValue(c: Ctx, t: TypeId, ptr: *anyopaque) void {
+        const inf = c.r.get(t).?;
+        const bytes: [*]u8 = @ptrCast(ptr);
+        if (inf.type == .@"struct") if (inf.type.@"struct".defaults) |d| {
+            const src: [*]const u8 = @ptrCast(d);
+            @memcpy(bytes[0..inf.size], src[0..inf.size]);
+            return;
+        };
+        @memset(bytes[0..inf.size], 0);
+    }
+
     fn indexOf(c: Ctx, v: std.json.Value) ReadError!?usize {
         const n: i64 = switch (v) {
             .null => return null,
@@ -338,6 +367,14 @@ const Ctx = struct {
         const r = c.r;
         const inf = r.get(t).?;
         const bytes: [*]u8 = @ptrCast(ptr);
+        if (inf.codec) |cd| {
+            const fi = r.get(cd.file).?;
+            const tmp = (c.data.rawAlloc(@max(1, fi.size), fi.alignment, @returnAddress()) orelse return error.OutOfMemory);
+            c.initValue(cd.file, @ptrCast(tmp));
+            try c.readValue(cd.file, @ptrCast(tmp), v);
+            cd.from(c.data, @ptrCast(tmp), ptr) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadFile;
+            return;
+        }
         switch (inf.type) {
             .bool => bytes[0] = @intFromBool(switch (v) {
                 .bool => |b| b,
@@ -361,6 +398,19 @@ const Ctx = struct {
                 storeInt(bytes[0..tag.size], n);
             },
             .@"struct" => |st| {
+                if (st.list) {
+                    const items = for (st.fields) |f| {
+                        if (std.mem.eql(u8, f.name, "items")) break f;
+                    } else unreachable;
+                    const cap = for (st.fields) |f| {
+                        if (std.mem.eql(u8, f.name, "capacity")) break f;
+                    } else unreachable;
+                    try c.readValue(items.type, @ptrCast(bytes + items.offset), v);
+                    const sl: *const []u8 = @ptrCast(@alignCast(bytes + items.offset));
+                    const n: usize = sl.len;
+                    @memcpy(bytes[cap.offset..][0..@sizeOf(usize)], std.mem.asBytes(&n));
+                    return;
+                }
                 if (v != .object) return error.BadFile;
                 for (st.fields) |f| {
                     if (f.notes.unsaved) continue;
@@ -386,8 +436,10 @@ const Ctx = struct {
                 if (v != .array) return error.BadFile;
                 const n = v.array.items.len;
                 const mem = (c.data.rawAlloc(@max(1, n * ci.size), ci.alignment, @returnAddress()) orelse return error.OutOfMemory)[0 .. n * ci.size];
-                @memset(mem, 0);
-                for (v.array.items, 0..) |x, k| try c.readValue(p.child, @ptrCast(mem.ptr + k * ci.size), x);
+                for (v.array.items, 0..) |x, k| {
+                    c.initValue(p.child, @ptrCast(mem.ptr + k * ci.size));
+                    try c.readValue(p.child, @ptrCast(mem.ptr + k * ci.size), x);
+                }
                 sl.* = mem.ptr[0..n];
             },
             .optional => |o| {
@@ -395,7 +447,9 @@ const Ctx = struct {
                 if (v == .null) {
                     _ = set(ptr, false);
                 } else {
-                    try c.readValue(o.child, set(ptr, true).?, v);
+                    const pl = set(ptr, true).?;
+                    c.initValue(o.child, pl);
+                    try c.readValue(o.child, pl, v);
                 }
             },
             .@"union" => |u| {
@@ -404,6 +458,7 @@ const Ctx = struct {
                 const name = v.object.keys()[0];
                 for (u.fields, 0..) |f, k| if (std.mem.eql(u8, f.name, name)) {
                     const pl = acc.activate(ptr, @intCast(k));
+                    c.initValue(f.type, pl);
                     const x = v.object.values()[0];
                     if (x != .null or r.get(f.type).?.type == .optional) try c.readValue(f.type, pl, x);
                     return;
@@ -523,4 +578,77 @@ test "a tree written and read again through the field tables" {
     defer tree2.deinit(&r2, al);
     try std.testing.expectEqualStrings("S", S.partAs(&r2, Space, tree2.roots[0]).?.name);
     try std.testing.expectError(error.UnknownClass, read(&r2, al, data.allocator(), "{\"gom\":1,\"roots\":[],\"objects\":[{\"class\":\"Nope\"}]}"));
+}
+
+const Row = struct {
+    name: []const u8 = "",
+    width: u32 = 64,
+    /// Never saved: back to its default on reading.
+    cache: u32 = 7,
+    pub const _fields = .{ .cache = .unsaved };
+};
+
+/// A hash map saved in a form of its own.
+const Index = struct {
+    map: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    pub const Pair = struct { k: u32, v: u32 };
+    pub const File = []const Pair;
+    pub fn toFile(x: Index, a: Allocator) Allocator.Error!File {
+        const out = try a.alloc(Pair, x.map.count());
+        var it = x.map.iterator();
+        var i: usize = 0;
+        while (it.next()) |e| : (i += 1) out[i] = .{ .k = e.key_ptr.*, .v = e.value_ptr.* };
+        std.mem.sort(Pair, out, {}, struct {
+            fn lt(_: void, p: Pair, q: Pair) bool {
+                return p.k < q.k;
+            }
+        }.lt);
+        return out;
+    }
+    pub fn fromFile(f: File, a: Allocator) !Index {
+        var x: Index = .{};
+        for (f) |p| try x.map.put(a, p.k, p.v);
+        return x;
+    }
+};
+
+const Book = struct {
+    pub const _class = .{};
+    rows: std.ArrayList(Row) = .empty,
+    index: Index = .{},
+};
+
+test "lists saved as their items, types in a form of their own, defaults for what is not saved" {
+    const al = std.testing.allocator;
+    // Objects in an arena: not tracked.
+    var r: Registry = .{ .track = false };
+    defer r.deinit(al);
+    _ = try r.class(al, Book);
+    var arena = std.heap.ArenaAllocator.init(al);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = try r.create(a, r.idOf(Book).?);
+    const bk = r.partAs(Book, b).?;
+    bk.* = .{};
+    try bk.rows.append(a, .{ .name = "one", .width = 10, .cache = 99 });
+    try bk.rows.append(a, .{ .name = "two" });
+    try bk.index.map.put(a, 3, 30);
+    try bk.index.map.put(a, 1, 10);
+    var out: std.Io.Writer.Allocating = .init(al);
+    defer out.deinit();
+    try write(&r, al, &.{b}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "capacity") == null);
+    var squeezed: std.ArrayList(u8) = .empty;
+    defer squeezed.deinit(al);
+    for (out.written()) |ch| if (ch != ' ' and ch != '\n') try squeezed.append(al, ch);
+    try std.testing.expect(std.mem.indexOf(u8, squeezed.items, "\"index\":[{\"k\":1,\"v\":10},{\"k\":3,\"v\":30}]") != null);
+    const back = try read(&r, a, a, out.written());
+    const bb = r.partAs(Book, back.roots[0]).?;
+    try std.testing.expectEqual(@as(usize, 2), bb.rows.items.len);
+    try std.testing.expectEqual(bb.rows.items.len, bb.rows.capacity);
+    try std.testing.expectEqualStrings("one", bb.rows.items[0].name);
+    try std.testing.expectEqual(@as(u32, 7), bb.rows.items[0].cache);
+    try std.testing.expectEqual(@as(u32, 64), bb.rows.items[1].width);
+    try bb.rows.append(a, .{ .name = "three" });
+    try std.testing.expectEqual(@as(u32, 30), bb.index.map.get(3).?);
 }
