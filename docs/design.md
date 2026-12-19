@@ -90,7 +90,7 @@ An object is one block. It starts with a header holding its `TypeId`, followed b
 
 | Offset | Holds | Recorded where |
 | --- | --- | --- |
-| 0 | header: the type ID (in debug builds also its storage) | the object |
+| 0 | header: the type ID (in debug builds also its segment) | the object |
 | root part’s offset | the root class’s fields | the root class’s type info |
 | each class’s part offset | that class’s own fields | that class’s type info |
 | end | padding to the class’s alignment | the class’s size |
@@ -188,7 +188,7 @@ Some things must name an object beyond its address, or beyond the run in which i
 
 **Debug escape checks.** Zig doesn’t catch a pointer to a local that outlives its frame, at compile time or at run time. The GOM catches that for its own references (Mnemopyx: “The ability to do some runtime escape checking for debug.”):
 
-- In builds with runtime safety, the header also records where the object lives (static, stack, heap, or gone), and the registry keeps the live objects. Release builds keep the bare header and run no checks.
+- In builds with runtime safety, the header also records the object’s segment, a `Segment` (static, stack, heap, or gone; `segmentOf(obj)`; Mnemopyx, 19 Dec: segment, not storage), and the registry keeps the live objects. Release builds keep the bare header and run no checks.
 - **At a safepoint:** `verify()` flags any reference from a longer-lived object to a stack object, and from a stack object to one in a younger frame.
 - **As a scope ends:** releasing a stack `Instance` (in a `defer`), or destroying an allocated object, flags every live object still referring to it, at the moment it goes.
 - **Limits:** only the GOM’s own references are checked, not raw pointers. The younger-frame test assumes the stack grows downward, so it is a heuristic.
@@ -261,7 +261,8 @@ The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the de
 | f9b9d0d | debug escape checks |
 | a44d696 | `pub const class` tag; terms |
 | gom4z c559790 | `Kind` renamed `Type`, `Info.kind` renamed `Info.type` |
-| gom4z (this) | layout rules, run-time `sizeOf` / `alignOf` / `offsetOf`, checked against Zig’s builtins |
+| gom4z 6066bb2 | layout rules, run-time `sizeOf` / `alignOf` / `offsetOf`, checked against Zig’s builtins |
+| gom4z (this) | `Storage` renamed `Segment`, `segmentOf()` public |
 
 **What “identity is a layer” means for Graven** (design, nothing changed yet):
 

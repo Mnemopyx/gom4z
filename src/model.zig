@@ -61,7 +61,7 @@ pub const TypeId = enum(u32) {
 pub const Header = if (checks) extern struct {
     type: TypeId,
     /// Where the object lives (debug builds only): for escape checks.
-    storage: Storage = .unknown,
+    segment: Segment = .unknown,
 } else extern struct {
     type: TypeId,
 };
@@ -69,21 +69,24 @@ pub const Header = if (checks) extern struct {
 /// Whether this build checks for escapes (debug and safe builds).
 pub const checks = std.debug.runtime_safety;
 
-/// Where an object lives (Mnemopyx, 2026-12-19: objects may live in
-/// `.data`, on the stack, or be managed by allocators).
-pub const Storage = enum(u8) { unknown, static, stack, heap, gone };
+/// The memory segment an object lives in (Mnemopyx, 2026-12-19: objects
+/// may live in `.data`, on the stack, or be managed by allocators; called
+/// segment, not storage): static data, the stack, the heap (any
+/// allocator), or gone (destroyed or released).
+pub const Segment = enum(u8) { unknown, static, stack, heap, gone };
 
 /// A reference that outlives what it points to: from `from` (in a field
 /// of it) to a stack object that is younger, or already gone.
 pub const Escape = struct {
     from: *Header,
     to: *Header,
-    from_storage: Storage,
-    to_storage: Storage,
+    from_segment: Segment,
+    to_segment: Segment,
 };
 
-fn storageOf(h: *const Header) Storage {
-    return if (checks) h.storage else .unknown;
+/// The segment object `h` lives in (debug builds; `.unknown` otherwise).
+pub fn segmentOf(h: *const Header) Segment {
+    return if (checks) h.segment else .unknown;
 }
 
 /// Whether a reference from `from` to `to` may outlive `to`: `to` is gone,
@@ -91,9 +94,9 @@ fn storageOf(h: *const Header) Storage {
 /// (the stack grows down, so at a lower address; a heuristic).
 pub fn escapes(from: *const Header, to: *const Header) bool {
     if (!checks) return false;
-    return switch (to.storage) {
+    return switch (to.segment) {
         .gone => true,
-        .stack => from.storage != .stack or @intFromPtr(to) < @intFromPtr(from),
+        .stack => from.segment != .stack or @intFromPtr(to) < @intFromPtr(from),
         else => false,
     };
 }
@@ -619,7 +622,7 @@ pub const Registry = struct {
         const h: *Header = @ptrCast(@alignCast(p));
         h.* = .{ .type = t };
         if (checks) {
-            h.storage = .heap;
+            h.segment = .heap;
             try r.live.put(al, h, {});
         }
         return h;
@@ -760,7 +763,7 @@ pub const Registry = struct {
         var b1: [128]u8 = undefined;
         var b2: [128]u8 = undefined;
         std.log.scoped(.gom).warn("escape: a {s} ({s}) refers to a {s} ({s}) that may not outlive it", .{
-            r.qualifiedName(e.from.type, &b1), @tagName(e.from_storage), r.qualifiedName(e.to.type, &b2), @tagName(e.to_storage),
+            r.qualifiedName(e.from.type, &b1), @tagName(e.from_segment), r.qualifiedName(e.to.type, &b2), @tagName(e.to_segment),
         });
     }
 
@@ -775,7 +778,7 @@ pub const Registry = struct {
             fn f(c: *@This(), to: *Header) void {
                 if (!escapes(c.from, to)) return;
                 c.n += 1;
-                c.r.report(.{ .from = c.from, .to = to, .from_storage = storageOf(c.from), .to_storage = storageOf(to) });
+                c.r.report(.{ .from = c.from, .to = to, .from_segment = segmentOf(c.from), .to_segment = segmentOf(to) });
             }
         };
         var c: C = .{ .r = r, .from = obj };
@@ -798,7 +801,7 @@ pub const Registry = struct {
     /// escape, reported now. Debug builds only.
     fn leaving(r: *Registry, obj: *Header) void {
         _ = r.live.remove(obj);
-        obj.storage = .gone;
+        obj.segment = .gone;
         var it = r.live.keyIterator();
         while (it.next()) |h| _ = r.checkRefsTo(h.*, obj);
     }
@@ -812,7 +815,7 @@ pub const Registry = struct {
             fn f(c: *@This(), to: *Header) void {
                 if (to != c.gone) return;
                 c.n += 1;
-                c.r.report(.{ .from = c.from, .to = to, .from_storage = storageOf(c.from), .to_storage = .gone });
+                c.r.report(.{ .from = c.from, .to = to, .from_segment = segmentOf(c.from), .to_segment = .gone });
             }
         };
         var c: C = .{ .r = r, .from = from, .gone = gone };
@@ -934,10 +937,10 @@ pub fn Instance(comptime C: type) type {
         /// Sets its type from `r` (once the registry knows `C`) and, in
         /// debug builds, where it lives: `.stack` or `.static`. A stack one
         /// is `release`d before its scope ends (`defer i.release(r)`).
-        pub fn bind(i: *I, r: *Registry, al: Allocator, storage: Storage) Allocator.Error!void {
+        pub fn bind(i: *I, r: *Registry, al: Allocator, segment: Segment) Allocator.Error!void {
             i.header().type = r.idOf(C).?;
             if (checks) {
-                i.header().storage = storage;
+                i.header().segment = segment;
                 try r.live.put(al, i.header(), {});
             }
         }
@@ -1242,14 +1245,14 @@ test "debug builds catch stack escapes, at a safepoint and as the scope ends" {
     try local.bind(&r, al, .stack);
     r.partAs(Frame, keeper).?.shown_in = .{ .obj = local.header() };
     try std.testing.expectEqual(@as(usize, 1), r.verify());
-    try std.testing.expectEqual(Storage.heap, r.last_escape.?.from_storage);
+    try std.testing.expectEqual(Segment.heap, r.last_escape.?.from_segment);
     // Released (its scope ends) while still referred to: flagged then.
     local.release(&r);
     try std.testing.expectEqual(@as(usize, 2), r.escape_count);
     r.partAs(Frame, keeper).?.shown_in = .{};
     // A function returning after its local was kept.
     try leaky(&r, al, keeper);
-    try std.testing.expectEqual(Storage.gone, r.last_escape.?.to_storage);
+    try std.testing.expectEqual(Segment.gone, r.last_escape.?.to_segment);
     try std.testing.expectEqual(@as(usize, 3), r.escape_count);
     r.partAs(Frame, keeper).?.shown_in = .{};
     // Stack to an older frame's object is fine; heap to static is fine.
