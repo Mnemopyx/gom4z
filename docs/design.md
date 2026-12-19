@@ -310,6 +310,18 @@ const recalc = react.step(.{
 - **Steps are pulled too.** A step runs at the transaction’s end only if something observed lies downstream of it; otherwise it runs when a read reaches it. Its declared writes keep it in order: reading a field a dirty step writes runs that step first.
 - **Costs:** a large subgraph no one observes costs only the marking per action. The rendezvous waits only for observed paths. Deferred steps (`.cost = .deferred`) are still started only when observed.
 
+### Idle settling
+
+Dirty branches no subscriber observes are brought up to date on a low-priority background thread when nothing else is running, so switching to another context needs fewer sudden recalculations (Mnemopyx, 2026-12-19). Push-pull decides what *must* run at a transaction’s end; idle settling uses spare time for what probably will be asked for next.
+
+- **When.** The settler starts when no transaction is open or queued, no input event has come for a short while (default 200 ms), and the frame loop is idle. It runs on one thread at the lowest OS priority to begin with.
+- **What first.** Dirty nodes are ranked by how soon they are likely to be read: views in open but hidden tabs; recently active contexts, most recent first; what an upcoming autosave or export would pull; then the rest by graph distance from those. For each chosen node the settler pulls what is dirty upstream of it, in graph order, like any read.
+- **Results are staged, not written.** The settler never writes a field in place. Each node’s result goes to a staging area with the versions of the inputs it read, which is the rule deferred steps follow. Staged results are published at a settle point: a transaction the reactive layer opens itself while still idle, not an action, never in undo or the action log. A result is published only if its input versions still match; otherwise it is dropped and the node stays dirty. A pull that reaches a node with a matching staged result takes it instead of recomputing.
+- **Preemption and cancellation.** When an action begins a transaction, it sets a cancel flag and waits only for the settler’s current node to finish, so nodes are kept short: a step too long for a node budget (the solver, OCCT) is settled only as a deferred step, on a snapshot of its inputs. A cancelled pass keeps the staged results it has; they are checked at the next settle point. Settling never delays an observed path, and the rendezvous never waits for it.
+- **No new behaviour.** Settled values are the same values a later pull would compute, since publication checks the inputs’ versions. Settling changes when work is done, never what it gives. Effects do not run for settled nodes, as they have no subscribers; if a subscriber appears, its pull finds them clean or staged.
+- **Power.** gom4z provides the mechanism and asks the host before each pass through a policy callback. Graven’s policy reads the platform’s power state (`graven_platform`): settle on mains power; on battery only above a charge threshold and never in the system’s low-power or energy-saver mode; stop under thermal pressure; and a budget of work per idle period. A Settings › Performance choice (Always, On mains power, Never; default On mains power) sets it.
+- **Inspectable.** The inspector shows each node as clean, dirty, staged or settling, and the per-safepoint trace lists what each settle point published or dropped.
+
 ### The order of one safepoint
 
 1. An action writes `$state` fields: each object’s version goes up and the (object, field) pairs are logged.
@@ -432,6 +444,7 @@ An action used to play four roles at once: a transaction over the object graph, 
 | Deferred steps: pending marks, version check on commit, rerun | react\_sched.zig | medium |
 | Effects: pre and post queues in graph order, teardowns, untrack/peek, dispatch queue with a depth limit, flush/settled | react.zig | medium |
 | Transactions: begin/end (end = safepoint), write log for propagation, structure changes only inside one (debug check), dispatch queue interface; no revert | txn.zig (required by react) | small |
+| Idle settler: ranking hook, staging with input versions, settle points, cancel flag at node boundaries, power policy callback | react\_sched.zig | medium |
 
 ### Open questions
 
