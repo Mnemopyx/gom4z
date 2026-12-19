@@ -14,9 +14,9 @@
 //!   down, each exactly its Zig struct as the compiler laid it out, at the
 //!   offset the class records.
 //! - **Opt-in from Zig.** A struct joins by declaring itself:
-//!   `pub const class = .{ .name = "Canvas", .extends = Space };` (both
+//!   `pub const _class = .{ .name = "Canvas", .extends = Space };` (both
 //!   optional), and may add field notes:
-//!   `pub const fields = .{ .draft = .unsaved, .space = .{ .id_of = Space } };`.
+//!   `pub const _fields = .{ .draft = .unsaved, .space = .{ .id_of = Space } };`.
 //!   Everything else stays plain Zig and pays nothing.
 //! - **Run-time types.** `defineClass` adds a class from a field list (an
 //!   extension's), extending a Zig class or another run-time one.
@@ -36,7 +36,7 @@
 //! class** and is a **derived class** of it (one chain); a class's own
 //! fields are its **part**. Planned: an **interface** is a named set of
 //! operations a class declares it **implements**, nominally (declared in
-//! its `class` tag, never inferred from matching names).
+//! its `_class` tag, never inferred from matching names).
 //!
 //! Depends on nothing but `std`: meant to become its own library.
 
@@ -402,9 +402,9 @@ pub const Registry = struct {
     }
 
     fn notesOf(r: *Registry, al: Allocator, comptime T: type, comptime fname: []const u8) Error!Notes {
-        if (comptime !@hasDecl(T, "fields")) return .{};
-        if (comptime !@hasField(@TypeOf(T.fields), fname)) return .{};
-        const n = @field(T.fields, fname);
+        if (comptime !@hasDecl(T, "_fields")) return .{};
+        if (comptime !@hasField(@TypeOf(T._fields), fname)) return .{};
+        const n = @field(T._fields, fname);
         if (comptime @TypeOf(n) == @TypeOf(.enum_literal)) {
             if (comptime n == .unsaved) return .{ .unsaved = true };
             @compileError("unknown field note ." ++ @tagName(n) ++ " on " ++ @typeName(T) ++ "." ++ fname);
@@ -417,9 +417,9 @@ pub const Registry = struct {
 
     /// A tagged Zig struct (and the classes above it) as a class.
     pub fn class(r: *Registry, al: Allocator, comptime T: type) Error!TypeId {
-        comptime if (!isClass(T)) @compileError(@typeName(T) ++ " is not tagged: add `pub const class = .{};`");
+        comptime if (!isClass(T)) @compileError(@typeName(T) ++ " is not tagged: add `pub const _class = .{};`");
         if (r.zig.get(zigKey(T))) |t| return t;
-        const tag = T.class;
+        const tag = T._class;
         const parent: TypeId = if (comptime @hasField(@TypeOf(tag), "extends")) try r.class(al, tag.extends) else .none;
         const name: []const u8 = if (comptime @hasField(@TypeOf(tag), "name")) tag.name else comptime shortName(T);
         // The part: T as a plain struct, described but not named.
@@ -891,8 +891,8 @@ pub fn layoutOf(comptime C: type) struct { chain: []const type, offsets: []const
         var T = C;
         while (true) {
             types = &[_]type{T} ++ types;
-            if (!@hasField(@TypeOf(T.class), "extends")) break;
-            T = T.class.extends;
+            if (!@hasField(@TypeOf(T._class), "extends")) break;
+            T = T._class.extends;
         }
         var offsets: [types.len]usize = undefined;
         var end: usize = @sizeOf(Header);
@@ -963,7 +963,7 @@ pub fn Instance(comptime C: type) type {
 
 /// Whether `T` declares itself an object of the model.
 pub fn isClass(comptime T: type) bool {
-    return @typeInfo(T) == .@"struct" and @hasDecl(T, "class") and !@hasDecl(T, "gom_ref_target");
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "_class") and !@hasDecl(T, "gom_ref_target");
 }
 
 fn hasSize(comptime T: type) bool {
@@ -1043,23 +1043,23 @@ fn OptionalAccessOf(comptime O: type) type {
 const Shape = union(enum) { circle: f64, rect: struct { w: f64, h: f64 } };
 
 const Space = struct {
-    pub const class = .{};
-    pub const fields = .{ .cache = .unsaved };
+    pub const _class = .{};
+    pub const _fields = .{ .cache = .unsaved };
     id: u128 = 0,
     name: []const u8 = "",
     cache: u32 = 0,
 };
 
 const Canvas = struct {
-    pub const class = .{ .extends = Space };
+    pub const _class = .{ .extends = Space };
     units: enum { mm, in } = .mm,
     bound: ?[4]f64 = null,
     shape: Shape = .{ .circle = 1 },
 };
 
 const Frame = struct {
-    pub const class = .{ .name = "WorkArea", .extends = Canvas };
-    pub const fields = .{ .home = .{ .id_of = Space } };
+    pub const _class = .{ .name = "WorkArea", .extends = Canvas };
+    pub const _fields = .{ .home = .{ .id_of = Space } };
     margin: u8 = 0,
     home: u128 = 0,
     shown_in: Ref(Space) = .{},
@@ -1067,7 +1067,7 @@ const Frame = struct {
 };
 
 const Sketch = struct {
-    pub const class = .{ .extends = Space };
+    pub const _class = .{ .extends = Space };
     version: u32 = 0,
 };
 

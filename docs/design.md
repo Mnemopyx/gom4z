@@ -39,12 +39,12 @@ The terms are the standard object-oriented ones, chosen for correctness and not 
 | Term | Meaning |
 | --- | --- |
 | type | anything described in the type table |
-| class | a type that can be extended and has a run-time type ID; a Zig struct opts in with `pub const class = .{ … }` |
+| class | a type that can be extended and has a run-time type ID; a Zig struct opts in with `pub const _class = .{ … }` |
 | object (instance) | a value whose header names its class; “object” is the usual noun |
 | extends | a class’s single parent: its **base class**; the class is a **derived class** of it |
 | part | a class’s own fields, laid out after its base class’s part |
 | interface | a named set of operations (design only) |
-| implements | a class declares, in its `class` tag, the interfaces it provides |
+| implements | a class declares, in its `_class` tag, the interfaces it provides |
 
 Conformance is **nominal** (Mnemopyx: “Zig is a nominal sort of language. We aim to reduce unclear behaviors.”). A class implements an interface only by declaring it, never by happening to match its operations.
 
@@ -108,8 +108,8 @@ An object is one block. It starts with a header holding its `TypeId`, followed b
 
 ```zig
 pub const WorkArea = struct {
-    pub const class = .{ .name = "WorkArea", .extends = Canvas };
-    pub const fields = .{ .cache = .unsaved };
+    pub const _class = .{ .name = "WorkArea", .extends = Canvas };
+    pub const _fields = .{ .cache = .unsaved };
     margin: u8 = 0,
     cache: u32 = 0,
     home: Ref(Space) = .{},
@@ -118,7 +118,7 @@ pub const WorkArea = struct {
 ```
 
 - `class(T)` describes the struct and every type it is made of, at compile time. Repeated types are described once.
-- The `fields` declaration adds field notes.
+- The `_fields` declaration adds field notes. Both tags begin with an underscore to mark them as the object system's, and so they never clash with a struct's own `class` or `fields` (Mnemopyx, 19 Dec).
 - **Build failures:** a base class that isn’t tagged, or an unknown note, fails the build. Planned: a reference to an untagged class, or a cycle in `extends`.
 - **Planned:** a static table, so each tagged class’s `TypeId` is known at compile time and `partAs` needs no lookup (today it does one hash lookup).
 
@@ -195,7 +195,7 @@ Some things must name an object beyond its address, or beyond the run in which i
 
 ## Interfaces (design)
 
-An interface is a named set of operations, and a class declares the interfaces it implements in its tag: `pub const class = .{ .extends = Canvas, .implements = .{ Drawable } };`. Conformance is nominal: matching names never make a class implement an interface.
+An interface is a named set of operations, and a class declares the interfaces it implements in its tag: `pub const _class = .{ .extends = Canvas, .implements = .{ Drawable } };`. Conformance is nominal: matching names never make a class implement an interface.
 
 - **Queries:** the GOM answers two questions, “is this object of class C?” (`isA`) and “does its class implement interface I?”.
 - **Dispatch:** each class implementing an interface gets a table of that interface’s operations, built at compile time for Zig classes and at definition for run-time ones.
@@ -262,7 +262,8 @@ The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the de
 | a44d696 | `pub const class` tag; terms |
 | gom4z c559790 | `Kind` renamed `Type`, `Info.kind` renamed `Info.type` |
 | gom4z 6066bb2 | layout rules, run-time `sizeOf` / `alignOf` / `offsetOf`, checked against Zig’s builtins |
-| gom4z (this) | `Storage` renamed `Segment`, `segmentOf()` public |
+| gom4z 7e489a8 | `Storage` renamed `Segment`, `segmentOf()` public |
+| gom4z (this) | tags renamed `pub const _class`, `pub const _fields` |
 
 **What “identity is a layer” means for Graven** (design, nothing changed yet):
 
