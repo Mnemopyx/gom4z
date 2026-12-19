@@ -15,6 +15,8 @@ pub const Ref = model.Ref;
 pub const isClass = model.isClass;
 pub const Instance = model.Instance;
 pub const Static = model.Static;
+/// Object-tree serialization through the field tables.
+pub const serial = @import("serial.zig");
 pub const Segment = model.Segment;
 pub const segmentOf = model.segmentOf;
 pub const layoutOf = model.layoutOf;
@@ -26,4 +28,5 @@ pub const Layout = layout.Layout;
 test {
     _ = model;
     _ = layout;
+    _ = serial;
 }

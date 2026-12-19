@@ -186,12 +186,16 @@ pub const Union = struct {
 pub const UnionAccess = struct {
     active: *const fn (*const anyopaque) u32,
     payload: *const fn (*anyopaque) *anyopaque,
+    /// Makes field `i` the active one, its payload zeroed: the payload.
+    activate: *const fn (*anyopaque, u32) *anyopaque,
 };
 
 pub const Optional = struct {
     child: TypeId,
     /// The payload when there is one; null for a type defined at run time.
     some: ?*const fn (*anyopaque) ?*anyopaque,
+    /// Sets it to a zeroed payload (the payload) or to null (null).
+    set: ?*const fn (*anyopaque, bool) ?*anyopaque = null,
 };
 
 /// `len` elements; a sentinel's place after them when `sentinel`.
@@ -211,6 +215,9 @@ pub const Class = struct {
     /// Its own part's type (a struct) and where the part starts.
     part: TypeId,
     part_offset: u32,
+    /// Its part's default value (a Zig struct whose fields all have
+    /// defaults), which `create` starts each instance with; null: zeroed.
+    defaults: ?*const anyopaque = null,
 };
 
 /// A field of a class's own part, for `defineClass` (an offset within the
@@ -374,7 +381,7 @@ pub const Registry = struct {
                     .access = if (u.tag_type != null) &UnionAccessOf(T).access else null,
                 } };
             },
-            .optional => |o| .{ .optional = .{ .child = try r.zigType(al, o.child), .some = &OptionalAccessOf(T).some } },
+            .optional => |o| .{ .optional = .{ .child = try r.zigType(al, o.child), .some = &OptionalAccessOf(T).some, .set = &OptionalAccessOf(T).set } },
             .array => |a| .{ .array = .{ .child = try r.zigType(al, a.child), .len = a.len, .sentinel = a.sentinel_ptr != null } },
             .pointer => |p| .{ .pointer = .{
                 .child = if (comptime hasSize(p.child)) try r.zigType(al, p.child) else .none,
@@ -447,6 +454,7 @@ pub const Registry = struct {
         r.infos.items[part_t.index()].type = pk;
         r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
         r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);
+        if (comptime allDefaults(T)) r.infos.items[t.index()].type.class.defaults = @ptrCast(&DefaultOf(T).value);
         if (checks) {
             r.expectLayout(part_t, .{ .size = @sizeOf(T), .alignment = @alignOf(T) });
             const L = comptime layoutOf(T);
@@ -628,13 +636,23 @@ pub const Registry = struct {
         return false;
     }
 
-    /// A new instance of class `t`: its header set, every part zeroed (each
-    /// class sets its own).
+    /// A new instance of class `t`: its header set, each part its class's
+    /// defaults (a Zig class whose fields all have defaults), else zeroed.
     pub fn create(r: *Registry, al: Allocator, t: TypeId) Error!*Header {
         const inf = r.get(t) orelse return error.NoSuchType;
         if (inf.type != .class) return error.NotAClass;
         const p = al.rawAlloc(inf.size, inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
         @memset(p[0..inf.size], 0);
+        var at = t;
+        while (at != .none) {
+            const c = r.get(at).?.type.class;
+            if (c.defaults) |d| {
+                const n = r.get(c.part).?.size;
+                const src: [*]const u8 = @ptrCast(d);
+                @memcpy(p[c.part_offset..][0..n], src[0..n]);
+            }
+            at = c.parent;
+        }
         const h: *Header = @ptrCast(@alignCast(p));
         h.* = .{ .type = t };
         if (checks) {
@@ -1074,6 +1092,18 @@ pub fn isClass(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "_class") and !@hasDecl(T, "gom_ref_target");
 }
 
+fn allDefaults(comptime T: type) bool {
+    const s = @typeInfo(T).@"struct";
+    for (s.field_types, s.field_attrs) |ft, fa| if (fa.defaultValue(ft) == null) return false;
+    return true;
+}
+
+fn DefaultOf(comptime T: type) type {
+    return struct {
+        const value: T = .{};
+    };
+}
+
 fn hasSize(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"opaque", .@"fn", .type, .comptime_int, .comptime_float, .enum_literal, .noreturn, .undefined, .null => false,
@@ -1132,7 +1162,19 @@ fn UnionAccessOf(comptime U: type) type {
                 inline else => |*pl| return @ptrCast(pl),
             }
         }
-        const access: UnionAccess = .{ .active = active, .payload = payload };
+        fn activate(p: *anyopaque, i: u32) *anyopaque {
+            const x: *U = @ptrCast(@alignCast(p));
+            switch (i) {
+                inline 0...u.field_names.len - 1 => |k| {
+                    x.* = @unionInit(U, u.field_names[k], undefined);
+                    const pl = &@field(x.*, u.field_names[k]);
+                    @memset(std.mem.asBytes(pl), 0);
+                    return @ptrCast(pl);
+                },
+                else => unreachable,
+            }
+        }
+        const access: UnionAccess = .{ .active = active, .payload = payload, .activate = activate };
     };
 }
 
@@ -1142,6 +1184,17 @@ fn OptionalAccessOf(comptime O: type) type {
             const x: *O = @ptrCast(@alignCast(p));
             if (x.*) |*v| return @ptrCast(v);
             return null;
+        }
+        fn set(p: *anyopaque, on: bool) ?*anyopaque {
+            const x: *O = @ptrCast(@alignCast(p));
+            if (!on) {
+                x.* = null;
+                return null;
+            }
+            x.* = @as(@typeInfo(O).optional.child, undefined);
+            const v = &x.*.?;
+            @memset(std.mem.asBytes(v), 0);
+            return @ptrCast(v);
         }
     };
 }
