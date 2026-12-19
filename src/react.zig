@@ -52,7 +52,7 @@ pub const Key = struct { obj: *Header, cell: CellId };
 
 pub const CellKind = enum { state, derived, step, effect };
 
-pub const Error = Allocator.Error || error{ NoSuchType, NoSuchField, NotState, SecondWriter, ReadsOwnWrites, Cycle, WrittenByStep, NotWritable, NotInTransaction };
+pub const Error = Allocator.Error || error{ NoSuchType, NoSuchField, NotState, SecondWriter, ReadsOwnWrites, Cycle, WrittenByStep, NotWritable, NotInTransaction, Conflict };
 
 /// When an effect runs at a transaction's end: `.pre` before propagation
 /// (it sees the action's writes and the previous derived values), `.post`
@@ -97,6 +97,7 @@ pub const Cell = struct {
     when: When = .post,
     effect: ?*const fn (c: *Ctx, obj: *Header) anyerror!?Teardown = null,
     removed: bool = false,
+    deferred: ?DeferredOps = null,
 };
 
 pub const Node = struct {
@@ -118,6 +119,59 @@ pub const Node = struct {
     subscribers: u32 = 0,
     err: ?anyerror = null,
     teardown: ?Teardown = null,
+    /// A deferred step's job in flight.
+    job: ?*DeferredJob = null,
+    /// Planning a concurrent propagation: its part and its place in order.
+    comp: u32 = no_comp,
+    order: u32 = 0,
+};
+
+const no_comp = std.math.maxInt(u32);
+
+/// A deferred step's work: its inputs prepared on the calling thread, the
+/// computation on a thread of its own, committed later if still current.
+pub const DeferredJob = struct {
+    data: *anyopaque,
+    thread: ?std.Thread = null,
+    done: std.atomic.Value(bool) = .init(false),
+    /// The clock when its inputs were taken.
+    prepared_at: u64,
+    compute: *const fn (data: *anyopaque) void,
+
+    fn main(j: *DeferredJob) void {
+        j.compute(j.data);
+        j.done.store(true, .release);
+    }
+};
+
+const DeferredOps = struct {
+    prepare: *const fn (c: *Ctx, obj: *Header) anyerror!*anyopaque,
+    compute: *const fn (data: *anyopaque) void,
+    commit: *const fn (c: *Ctx, obj: *Header, data: *anyopaque) anyerror!void,
+    free: *const fn (al: Allocator, data: *anyopaque) void,
+};
+
+/// One thread's share of a concurrent propagation, and what it leaves to
+/// apply after the rendezvous.
+pub const Worker = struct {
+    rt: *React,
+    /// The place in order of the node being run.
+    at: u32 = 0,
+    runs: u64 = 0,
+    retry: std.ArrayList(*Node) = .empty,
+    deps: std.ArrayList(struct { n: *Node, deps: std.ArrayList(Key) }) = .empty,
+    rewire: std.ArrayList(*Node) = .empty,
+    trace: std.ArrayList(struct { order: u32, e: TraceEntry }) = .empty,
+    problems: std.ArrayList(struct { order: u32, p: Problem }) = .empty,
+
+    fn deinit(w: *Worker, al: Allocator) void {
+        w.retry.deinit(al);
+        for (w.deps.items) |*d| d.deps.deinit(al);
+        w.deps.deinit(al);
+        w.rewire.deinit(al);
+        w.trace.deinit(al);
+        w.problems.deinit(al);
+    }
 };
 
 pub const Problem = struct { key: Key, err: anyerror };
@@ -143,6 +197,10 @@ pub const Ctx = struct {
     /// brought up to date.
     no_pull: bool = false,
     is_effect: bool = false,
+    /// Set when run by a worker thread of a concurrent propagation: reads
+    /// of anything not yet up to date fail with `error.Conflict` (return
+    /// it; the node is then run again in the serial pass).
+    worker: ?*Worker = null,
 
     /// An effect's follow-up work: an action in a transaction of its own,
     /// after this one (effects never write state).
@@ -179,13 +237,17 @@ pub const Ctx = struct {
             const cell = rt.findCell(cid, name) orelse return @field(p, name);
             const key: Key = .{ .obj = obj, .cell = cell };
             if (c.tracking()) try c.depend(key);
-            if (rt.nodes.get(key)) |n| if (n.dirty) rt.ensure(key);
+            if (rt.nodes.get(key)) |n| if (n.dirty) {
+                if (c.worker != null) return error.Conflict;
+                rt.ensure(key);
+            };
             return @field(p, name);
         } else {
             const cell = rt.findCell(cid, name) orelse return error.NoSuchField;
             const key: Key = .{ .obj = obj, .cell = cell };
             if (c.tracking()) try c.depend(key);
-            const n = try rt.nodeOf(key);
+            const n = if (c.worker != null) (rt.nodes.get(key) orelse return error.Conflict) else try rt.nodeOf(key);
+            if (c.worker != null and n.dirty) return error.Conflict;
             if (!c.no_pull) rt.ensure(key);
             if (n.err) |e| return e;
             if (!n.ran) return if (c.no_pull) error.NotComputed else error.Cycle;
@@ -200,10 +262,12 @@ pub const Ctx = struct {
         return u.get(obj, C, name);
     }
 
-    fn depend(c: *Ctx, key: Key) Allocator.Error!void {
+    fn depend(c: *Ctx, key: Key) (Allocator.Error || error{Conflict})!void {
         const d = c.deps.?;
         for (d.items) |k| if (k.obj == key.obj and k.cell == key.cell) return;
-        _ = try c.rt.nodeOf(key);
+        if (c.worker != null) {
+            if (c.rt.nodes.get(key) == null) return error.Conflict;
+        } else _ = try c.rt.nodeOf(key);
         try d.append(c.rt.al, key);
     }
 
@@ -307,6 +371,13 @@ pub const React = struct {
     /// Count of computations (derived, steps, effects) run, for tests and
     /// profiling.
     runs: u64 = 0,
+    /// Threads for propagation at a transaction's end (1: on the calling
+    /// thread only). Independent parts of what is observed run on separate
+    /// threads; the transaction's end waits for all of them (the
+    /// rendezvous). The allocator must then be thread-safe.
+    threads: u16 = 1,
+    /// Parts run on separate threads at the last safepoint (introspection).
+    last_parts: usize = 0,
     /// Stands for "no object" in the keys of effects on the whole model.
     root: Header = .{ .type = .none },
 
@@ -317,6 +388,8 @@ pub const React = struct {
 
     pub fn deinit(rt: *React) void {
         rt.txns.removeHook(rt);
+        var jd = rt.nodes.valueIterator();
+        while (jd.next()) |n| rt.dropJob(n.*);
         var td = rt.nodes.valueIterator();
         while (td.next()) |n| if (n.*.teardown) |t| {
             n.*.teardown = null;
@@ -349,8 +422,11 @@ pub const React = struct {
     }
 
     fn tick(rt: *React) u64 {
-        rt.clock += 1;
-        return rt.clock;
+        return @atomicRmw(u64, &rt.clock, .Add, 1, .monotonic) + 1;
+    }
+
+    fn now(rt: *const React) u64 {
+        return @atomicLoad(u64, &rt.clock, .monotonic);
     }
 
     // ------------------------------------------------------ registration
@@ -432,6 +508,30 @@ pub const React = struct {
         return out;
     }
 
+    fn deferredOps(comptime C: type, comptime d: anytype) DeferredOps {
+        const J = Payload(@typeInfo(@TypeOf(d.prepare)).@"fn".return_type.?);
+        const W = struct {
+            fn prepare(c: *Ctx, obj: *Header) anyerror!*anyopaque {
+                const j = try c.rt.al.create(J);
+                errdefer c.rt.al.destroy(j);
+                j.* = try d.prepare(c, c.rt.r.partAs(C, obj).?);
+                return j;
+            }
+            fn compute(data: *anyopaque) void {
+                d.compute(@as(*J, @ptrCast(@alignCast(data))));
+            }
+            fn commit(c: *Ctx, obj: *Header, data: *anyopaque) anyerror!void {
+                return d.commit(c, c.rt.r.partAs(C, obj).?, @as(*J, @ptrCast(@alignCast(data))));
+            }
+            fn free(al: Allocator, data: *anyopaque) void {
+                const j: *J = @ptrCast(@alignCast(data));
+                if (comptime @hasField(@TypeOf(d), "free")) d.free(j);
+                al.destroy(j);
+            }
+        };
+        return .{ .prepare = W.prepare, .compute = W.compute, .commit = W.commit, .free = W.free };
+    }
+
     /// Registers a step: `spec` is `.{ .name, .on = C, .reads = .{"f"},
     /// .via = .{ .{ "ref_field", Target, "field" } }, .writes = .{"g"},
     /// .run = fn (*Ctx, *C) anyerror!void }` (`reads`, `via` optional).
@@ -454,12 +554,15 @@ pub const React = struct {
             if (rt.cells.items[w].writer != null) return error.SecondWriter;
             for (reads) |x| if (x == w) return error.ReadsOwnWrites;
         }
+        const has_run = comptime @hasField(S, "run");
         const W = struct {
             fn run(c: *Ctx, obj: *Header) anyerror!void {
-                return spec.run(c, c.rt.r.partAs(C, obj).?);
+                if (comptime has_run) return spec.run(c, c.rt.r.partAs(C, obj).?);
+                unreachable;
             }
         };
-        const id = try rt.addCell(.{ .kind = .step, .class = cid, .name = spec.name, .reads = reads, .via = via, .writes = writes, .run = W.run });
+        const deferred: ?DeferredOps = if (comptime @hasField(S, "deferred")) deferredOps(C, spec.deferred) else null;
+        const id = try rt.addCell(.{ .kind = .step, .class = cid, .name = spec.name, .reads = reads, .via = via, .writes = writes, .run = if (has_run) W.run else null, .deferred = deferred });
         for (writes) |w| rt.cells.items[w].writer = id;
         rt.orderSteps(id) catch |e| {
             for (writes) |w| rt.cells.items[w].writer = null;
@@ -660,6 +763,7 @@ pub const React = struct {
             const key: Key = .{ .obj = obj, .cell = c };
             const n = (rt.nodes.fetchRemove(key) orelse continue).value;
             if (n.teardown) |t| t.run(t.ctx);
+            rt.dropJob(n);
             rt.markFrom(n);
             for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| removeKey(&dn.subs, key);
             for (n.subs.items) |s| if (rt.nodes.get(s)) |sn| {
@@ -695,19 +799,34 @@ pub const React = struct {
         };
     }
 
-    fn changed(rt: *React, key: Key) void {
+    fn changed(rt: *React, key: Key, w: ?*Worker) void {
         const n = rt.nodes.get(key) orelse return;
         n.changed_at = rt.tick();
-        rt.markFrom(n);
+        // In a worker, downstream is dirty already (the push at the
+        // transaction's end marked it), and nodes downstream in its part
+        // come later in its order: nothing to mark.
+        if (w == null) rt.markFrom(n);
     }
 
     fn problem(rt: *React, key: Key, err: anyerror) void {
-        rt.problems.append(rt.al, .{ .key = key, .err = err }) catch {};
-        rt.note(if (err == error.Cycle) .cycle else .failed, key);
+        rt.problemIn(null, key, err);
+    }
+
+    fn problemIn(rt: *React, w: ?*Worker, key: Key, err: anyerror) void {
+        if (w) |wk| {
+            wk.problems.append(rt.al, .{ .order = wk.at, .p = .{ .key = key, .err = err } }) catch {};
+        } else rt.problems.append(rt.al, .{ .key = key, .err = err }) catch {};
+        rt.noteIn(w, if (err == error.Cycle) .cycle else .failed, key);
     }
 
     fn note(rt: *React, ev: Event, key: Key) void {
-        rt.trace.append(rt.al, .{ .event = ev, .key = key }) catch {};
+        rt.noteIn(null, ev, key);
+    }
+
+    fn noteIn(rt: *React, w: ?*Worker, ev: Event, key: Key) void {
+        if (w) |wk| {
+            wk.trace.append(rt.al, .{ .order = wk.at, .e = .{ .event = ev, .key = key } }) catch {};
+        } else rt.trace.append(rt.al, .{ .event = ev, .key = key }) catch {};
     }
 
     /// The problem flagged on `key` since the last safepoint began, if any.
@@ -745,48 +864,63 @@ pub const React = struct {
                 }
                 if (!any) {
                     n.dirty = false;
-                    n.verified_at = rt.clock;
+                    n.verified_at = rt.now();
                     return;
                 }
-                if (cell.kind == .derived) rt.runDerived(n, cell) else rt.runStep(n, cell);
+                _ = if (cell.kind == .derived) rt.runDerived(n, cell, null) else rt.runStep(n, cell, null);
             },
             .effect => {},
         }
     }
 
-    fn runDerived(rt: *React, n: *Node, cell: Cell) void {
-        rt.runs += 1;
-        const buf = rt.al.alignedAlloc(u8, memo_align, cell.size) catch return rt.problem(n.key, error.OutOfMemory);
+    /// Runs a derived value; false if a worker must leave it to the serial
+    /// pass (it read something not yet up to date in its part).
+    fn runDerived(rt: *React, n: *Node, cell: Cell, w: ?*Worker) bool {
+        const buf = rt.al.alignedAlloc(u8, memo_align, cell.size) catch {
+            rt.problemIn(w, n.key, error.OutOfMemory);
+            return true;
+        };
         var deps: std.ArrayList(Key) = .empty;
         defer deps.deinit(rt.al);
-        var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &deps };
+        var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &deps, .worker = w };
         const had_err = n.err != null;
         const res = cell.compute.?(&ctx, n.key.obj, buf);
-        rt.setDeps(n, &deps) catch |e| rt.problem(n.key, e);
+        if (w != null) if (res) |_| {} else |e| if (e == error.Conflict) {
+            rt.al.free(buf);
+            return false;
+        };
+        if (w) |wk| wk.runs += 1 else rt.runs += 1;
+        if (w) |wk| {
+            wk.deps.append(rt.al, .{ .n = n, .deps = deps }) catch rt.problemIn(w, n.key, error.OutOfMemory);
+            deps = .empty;
+        } else rt.setDeps(n, &deps) catch |e| rt.problem(n.key, e);
         n.dirty = false;
         if (res) |_| {
             n.err = null;
             if (n.ran and !had_err and cell.eql(n.memo, buf)) {
                 rt.al.free(buf);
-                rt.note(.cutoff, n.key);
+                rt.noteIn(w, .cutoff, n.key);
             } else {
                 if (n.memo.len > 0) rt.al.free(n.memo);
                 n.memo = buf;
                 n.changed_at = rt.tick();
-                rt.note(.ran, n.key);
+                rt.noteIn(w, .ran, n.key);
             }
         } else |e| {
             rt.al.free(buf);
             if (!had_err or n.err.? != e) n.changed_at = rt.tick();
             n.err = e;
-            rt.problem(n.key, e);
+            rt.problemIn(w, n.key, e);
         }
         n.ran = true;
-        n.verified_at = rt.clock;
+        n.verified_at = rt.now();
+        return true;
     }
 
-    fn runStep(rt: *React, n: *Node, cell: Cell) void {
-        rt.runs += 1;
+    /// Runs a step (or, for a deferred step, starts its job); false as
+    /// `runDerived`.
+    fn runStep(rt: *React, n: *Node, cell: Cell, w: ?*Worker) bool {
+        if (cell.deferred != null) return rt.startDeferred(n, cell, w);
         var staged: std.ArrayList(Staged) = .empty;
         defer {
             for (staged.items) |s| rt.al.free(s.bytes);
@@ -794,47 +928,57 @@ pub const React = struct {
         }
         var dyn: std.ArrayList(Key) = .empty;
         defer dyn.deinit(rt.al);
-        var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &dyn, .staged = &staged, .allowed = cell.writes };
+        var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &dyn, .staged = &staged, .allowed = cell.writes, .worker = w };
         const res = cell.run.?(&ctx, n.key.obj);
-        // Reads beyond the declaration become dependencies too.
+        if (w != null) if (res) |_| {} else |e| if (e == error.Conflict) return false;
+        if (w) |wk| wk.runs += 1 else rt.runs += 1;
+        rt.recordDyn(n, dyn.items, w);
+        n.dirty = false;
+        n.ran = true;
+        n.verified_at = rt.now();
+        if (res) |_| {
+            n.err = null;
+            rt.noteIn(w, .ran, n.key);
+            rt.applyStaged(n.key.obj, staged.items, w);
+        } else |e| {
+            n.err = e;
+            rt.problemIn(w, n.key, e);
+        }
+        return true;
+    }
+
+    /// Reads beyond a step's declaration become dependencies too.
+    fn recordDyn(rt: *React, n: *Node, read: []const Key, w: ?*Worker) void {
         var declared: std.ArrayList(Key) = .empty;
         defer declared.deinit(rt.al);
         rt.declaredDeps(n, &declared) catch {};
         var extra: std.ArrayList(Key) = .empty;
-        for (dyn.items) |k| if (!hasKey(declared.items, k)) {
+        for (read) |k| if (!hasKey(declared.items, k)) {
             extra.append(rt.al, k) catch {};
         };
         n.dyn.deinit(rt.al);
         n.dyn = extra;
-        rt.wireStep(n) catch |e| rt.problem(n.key, e);
-        n.dirty = false;
-        n.ran = true;
-        n.verified_at = rt.clock;
-        if (res) |_| {
-            n.err = null;
-            rt.note(.ran, n.key);
-            rt.applyStaged(n.key.obj, staged.items);
-        } else |e| {
-            n.err = e;
-            rt.problem(n.key, e);
-        }
+        if (w) |wk| {
+            wk.rewire.append(rt.al, n) catch rt.problemIn(w, n.key, error.OutOfMemory);
+        } else rt.wireStep(n) catch |e| rt.problem(n.key, e);
     }
 
-    fn applyStaged(rt: *React, obj: *Header, staged: []const Staged) void {
+    fn applyStaged(rt: *React, obj: *Header, staged: []const Staged, w: ?*Worker) void {
         for (staged) |s| {
             const wc = rt.cells.items[s.cell];
             const part = rt.r.part(obj, wc.class) orelse continue;
             const field = part[wc.offset..][0..wc.size];
             const key: Key = .{ .obj = obj, .cell = s.cell };
             if (wc.eql(field, s.bytes)) {
-                rt.note(.cutoff, key);
+                rt.noteIn(w, .cutoff, key);
                 continue;
             }
             @memcpy(field, s.bytes);
-            rt.note(.wrote, key);
-            rt.changed(key);
+            rt.noteIn(w, .wrote, key);
+            rt.changed(key, w);
         }
     }
+
 
     // ------------------------------------------------------- public API
 
@@ -886,7 +1030,7 @@ pub const React = struct {
             const key: Key = .{ .obj = w.obj, .cell = c };
             if (rt.nodes.get(key) == null) continue;
             rt.note(.wrote, key);
-            rt.changed(key);
+            rt.changed(key, null);
         }
         try rt.runEffects(.pre);
         try rt.pullObserved();
@@ -916,7 +1060,7 @@ pub const React = struct {
             }
             if (any) rt.runEffect(n, cell, when == .pre) else {
                 n.dirty = false;
-                n.verified_at = rt.clock;
+                n.verified_at = rt.now();
             }
         }
     }
@@ -943,7 +1087,7 @@ pub const React = struct {
         rt.wireStep(n) catch |e| rt.problem(n.key, e);
         n.dirty = false;
         n.ran = true;
-        n.verified_at = rt.clock;
+        n.verified_at = rt.now();
         if (res) |td| {
             n.err = null;
             n.teardown = td;
@@ -1031,15 +1175,299 @@ pub const React = struct {
         return a.seq < b.seq;
     }
 
-    /// Every dirty node an active subscriber observes, brought up to date
-    /// in creation order.
+    /// Every dirty node an active subscriber observes (and what dirty
+    /// post-update effects read), brought up to date: independent parts on
+    /// separate threads when `threads` > 1, then the rest in creation
+    /// order.
     fn pullObserved(rt: *React) Allocator.Error!void {
         var want: std.ArrayList(*Node) = .empty;
         defer want.deinit(rt.al);
         var it = rt.nodes.valueIterator();
-        while (it.next()) |n| if (n.*.subscribers > 0 and n.*.dirty) try want.append(rt.al, n.*);
+        while (it.next()) |np| {
+            const n = np.*;
+            if (!n.dirty) continue;
+            const cell = rt.cells.items[n.key.cell];
+            if (cell.kind == .effect) {
+                if (cell.when == .post and !cell.removed) for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| if (dn.dirty) try want.append(rt.al, dn);
+            } else if (n.subscribers > 0) try want.append(rt.al, n);
+        }
         std.mem.sort(*Node, want.items, {}, lessSeq);
+        rt.last_parts = 0;
+        if (rt.threads > 1 and want.items.len > 1) try rt.concurrent(want.items);
         for (want.items) |n| rt.ensure(n.key);
+    }
+
+    fn visit(rt: *React, n: *Node, seen: *std.AutoHashMapUnmanaged(*Node, u8), order: *std.ArrayList(*Node)) Allocator.Error!void {
+        if (!n.dirty or rt.cells.items[n.key.cell].kind == .effect) return;
+        const g = try seen.getOrPut(rt.al, n);
+        if (g.found_existing) return; // done, or on the path (a loop: left to the serial pass)
+        g.value_ptr.* = 1;
+        for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| try rt.visit(dn, seen, order);
+        seen.putAssumeCapacity(n, 2);
+        n.order = @intCast(order.items.len);
+        try order.append(rt.al, n);
+    }
+
+    fn find(parent: []u32, i: u32) u32 {
+        var x = i;
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    }
+
+    /// Plans what `roots` need (everything dirty upstream, upstream first),
+    /// splits it into parts sharing no node, runs the parts on worker
+    /// threads, and waits for all of them (the rendezvous). What a worker
+    /// could not run (it read something of another part, or not yet up to
+    /// date) is left dirty for the serial pass.
+    fn concurrent(rt: *React, roots: []const *Node) Allocator.Error!void {
+        var seen: std.AutoHashMapUnmanaged(*Node, u8) = .empty;
+        defer seen.deinit(rt.al);
+        var order: std.ArrayList(*Node) = .empty;
+        defer order.deinit(rt.al);
+        for (roots) |n| try rt.visit(n, &seen, &order);
+        const len: u32 = @intCast(order.items.len);
+        if (len < 2) return;
+        const parent = try rt.al.alloc(u32, len);
+        defer rt.al.free(parent);
+        for (parent, 0..) |*p, i| p.* = @intCast(i);
+        for (order.items, 0..) |n, i| for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| if ((seen.get(dn) orelse 0) == 2) {
+            const a = find(parent, @intCast(i));
+            const b = find(parent, dn.order);
+            if (a != b) parent[@max(a, b)] = @min(a, b);
+        };
+        // Parts, numbered by their first node in order.
+        var parts: std.ArrayList(std.ArrayList(*Node)) = .empty;
+        defer {
+            for (parts.items) |*p| p.deinit(rt.al);
+            parts.deinit(rt.al);
+        }
+        var index = try rt.al.alloc(u32, len);
+        defer rt.al.free(index);
+        @memset(index, no_comp);
+        for (order.items, 0..) |n, i| {
+            const root = find(parent, @intCast(i));
+            if (index[root] == no_comp) {
+                index[root] = @intCast(parts.items.len);
+                try parts.append(rt.al, .empty);
+            }
+            n.comp = index[root];
+            try parts.items[index[root]].append(rt.al, n);
+        }
+        defer for (order.items) |n| {
+            n.comp = no_comp;
+        };
+        if (parts.items.len < 2) return;
+        rt.last_parts = parts.items.len;
+
+        const nw = @min(rt.threads, parts.items.len);
+        const workers = try rt.al.alloc(Worker, nw);
+        defer {
+            for (workers) |*w| w.deinit(rt.al);
+            rt.al.free(workers);
+        }
+        for (workers) |*w| w.* = .{ .rt = rt };
+        var next: std.atomic.Value(usize) = .init(0);
+        const threads = try rt.al.alloc(?std.Thread, nw);
+        defer rt.al.free(threads);
+        @memset(threads, null);
+        for (threads[1..], workers[1..]) |*t, *w| t.* = std.Thread.spawn(.{}, work, .{ w, parts.items, &next }) catch null;
+        work(&workers[0], parts.items, &next);
+        for (threads) |t| if (t) |th| th.join(); // the rendezvous
+
+        // Applied in order, on this thread: recorded dependencies, the
+        // trace and problems, then what must run serially.
+        var retry: std.ArrayList(*Node) = .empty;
+        defer retry.deinit(rt.al);
+        var trace: std.ArrayList(struct { order: u32, e: TraceEntry }) = .empty;
+        defer trace.deinit(rt.al);
+        var probs: std.ArrayList(struct { order: u32, p: Problem }) = .empty;
+        defer probs.deinit(rt.al);
+        for (workers) |*w| {
+            rt.runs += w.runs;
+            for (w.deps.items) |*d| rt.setDeps(d.n, &d.deps) catch {};
+            for (w.rewire.items) |n| rt.wireStep(n) catch {};
+            try retry.appendSlice(rt.al, w.retry.items);
+            for (w.trace.items) |t| try trace.append(rt.al, .{ .order = t.order, .e = t.e });
+            for (w.problems.items) |p| try probs.append(rt.al, .{ .order = p.order, .p = p.p });
+        }
+        const T = @TypeOf(trace.items[0]);
+        std.mem.sort(T, trace.items, {}, struct {
+            fn f(_: void, a: T, b: T) bool {
+                return a.order < b.order;
+            }
+        }.f);
+        for (trace.items) |t| try rt.trace.append(rt.al, t.e);
+        const P = @TypeOf(probs.items[0]);
+        std.mem.sort(P, probs.items, {}, struct {
+            fn f(_: void, a: P, b: P) bool {
+                return a.order < b.order;
+            }
+        }.f);
+        for (probs.items) |p| try rt.problems.append(rt.al, p.p);
+        std.mem.sort(*Node, retry.items, {}, struct {
+            fn f(_: void, a: *Node, b: *Node) bool {
+                return a.order < b.order;
+            }
+        }.f);
+        for (retry.items) |n| rt.ensure(n.key);
+    }
+
+    fn work(w: *Worker, parts: []const std.ArrayList(*Node), next: *std.atomic.Value(usize)) void {
+        const rt = w.rt;
+        while (true) {
+            const i = next.fetchAdd(1, .acq_rel);
+            if (i >= parts.len) return;
+            nodes: for (parts[i].items) |n| {
+                w.at = n.order;
+                if (!n.dirty) continue;
+                var any = !n.ran;
+                for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| {
+                    if (dn.dirty) {
+                        w.retry.append(rt.al, n) catch {};
+                        continue :nodes;
+                    }
+                    if (dn.changed_at > n.verified_at) any = true;
+                };
+                const cell = rt.cells.items[n.key.cell];
+                switch (cell.kind) {
+                    .state => n.dirty = false,
+                    .derived, .step => {
+                        if (!any) {
+                            n.dirty = false;
+                            n.verified_at = rt.now();
+                            continue;
+                        }
+                        const ok = if (cell.kind == .derived) rt.runDerived(n, cell, w) else rt.runStep(n, cell, w);
+                        if (!ok) w.retry.append(rt.al, n) catch {};
+                    },
+                    .effect => {},
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------- deferred steps
+
+    fn startDeferred(rt: *React, n: *Node, cell: Cell, w: ?*Worker) bool {
+        if (n.job != null) {
+            // Still running: its result is checked against its inputs when
+            // it arrives.
+            n.dirty = false;
+            return true;
+        }
+        var dyn: std.ArrayList(Key) = .empty;
+        defer dyn.deinit(rt.al);
+        var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &dyn, .worker = w };
+        const at = rt.now();
+        const data = cell.deferred.?.prepare(&ctx, n.key.obj) catch |e| {
+            if (e == error.Conflict and w != null) return false;
+            rt.recordDyn(n, dyn.items, w);
+            n.dirty = false;
+            n.ran = true;
+            n.err = e;
+            rt.problemIn(w, n.key, e);
+            return true;
+        };
+        if (w) |wk| wk.runs += 1 else rt.runs += 1;
+        rt.recordDyn(n, dyn.items, w);
+        n.dirty = false;
+        n.ran = true;
+        n.verified_at = at;
+        const job = rt.al.create(DeferredJob) catch {
+            cell.deferred.?.free(rt.al, data);
+            rt.problemIn(w, n.key, error.OutOfMemory);
+            return true;
+        };
+        job.* = .{ .data = data, .prepared_at = at, .compute = cell.deferred.?.compute };
+        job.thread = std.Thread.spawn(.{}, DeferredJob.main, .{job}) catch blk: {
+            DeferredJob.main(job); // no thread: computed here
+            break :blk null;
+        };
+        n.job = job;
+        rt.noteIn(w, .ran, n.key);
+        return true;
+    }
+
+    fn dropJob(rt: *React, n: *Node) void {
+        const job = n.job orelse return;
+        if (job.thread) |t| t.join();
+        rt.cells.items[n.key.cell].deferred.?.free(rt.al, job.data);
+        rt.al.destroy(job);
+        n.job = null;
+    }
+
+    /// Whether `key` (a deferred step, or a field one writes) is waiting
+    /// for a result.
+    pub fn isPending(rt: *const React, key: Key) bool {
+        const n = rt.nodes.get(key) orelse return false;
+        if (n.job != null) return true;
+        const w = rt.cells.items[key.cell].writer orelse return false;
+        const sn = rt.nodes.get(.{ .obj = key.obj, .cell = w }) orelse return false;
+        return sn.job != null;
+    }
+
+    /// Commits the deferred results that have arrived (call it from the
+    /// host's loop, outside a transaction): in a transaction of the layer's
+    /// own, each result whose inputs have not changed since it was
+    /// prepared is written and propagates; a stale one is dropped and its
+    /// step runs again if observed. Returns how many arrived.
+    pub fn poll(rt: *React) usize {
+        var ready: std.ArrayList(*Node) = .empty;
+        defer ready.deinit(rt.al);
+        var it = rt.nodes.valueIterator();
+        while (it.next()) |np| if (np.*.job) |j| if (j.done.load(.acquire)) ready.append(rt.al, np.*) catch {};
+        if (ready.items.len == 0) return 0;
+        std.mem.sort(*Node, ready.items, {}, lessSeq);
+        rt.txns.begin();
+        for (ready.items) |n| {
+            const job = n.job.?;
+            if (job.thread) |t| t.join();
+            job.thread = null;
+            var stale = false;
+            for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| if (dn.changed_at > job.prepared_at) {
+                stale = true;
+            };
+            const cell = rt.cells.items[n.key.cell];
+            if (stale) {
+                rt.dropJob(n);
+                n.dirty = true;
+                rt.markFrom(n);
+                continue;
+            }
+            var staged: std.ArrayList(Staged) = .empty;
+            defer {
+                for (staged.items) |x| rt.al.free(x.bytes);
+                staged.deinit(rt.al);
+            }
+            var ctx: Ctx = .{ .rt = rt, .key = n.key, .staged = &staged, .allowed = cell.writes };
+            if (cell.deferred.?.commit(&ctx, n.key.obj, job.data)) |_| {
+                rt.applyStaged(n.key.obj, staged.items, null);
+            } else |e| {
+                n.err = e;
+                rt.problem(n.key, e);
+            }
+            rt.dropJob(n);
+        }
+        rt.txns.end();
+        return ready.items.len;
+    }
+
+    /// Waits for every deferred step in flight and commits them, until none
+    /// is left (tests, saving, export).
+    pub fn settled(rt: *React) void {
+        while (true) {
+            var any = false;
+            var it = rt.nodes.valueIterator();
+            while (it.next()) |np| if (np.*.job) |j| {
+                any = true;
+                while (!j.done.load(.acquire)) std.Thread.yield() catch {};
+            };
+            if (!any) return;
+            _ = rt.poll();
+        }
     }
 
     // ---------------------------------------------------- introspection
@@ -1444,4 +1872,131 @@ test "react: effects run before and after propagation, tear down, queue actions 
     try f.t.destroy(g);
     f.t.end();
     try testing.expectEqual(@as(usize, 4), Gauge.n_post);
+}
+
+test "react: independent parts propagate on separate threads, the end waits for all, results as if serial" {
+    var f: Fixture = .{};
+    try f.init(.{Sheet});
+    defer f.deinit();
+    try f.rt.register(Sheet);
+    const rt = &f.rt;
+    rt.threads = 4;
+    _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
+
+    // Eight chains a <- b <- c, independent of each other.
+    const chains = 8;
+    var objs: [chains][3]*Header = undefined;
+    var refs: [chains][2][1]model.Ref(Sheet) = undefined;
+    f.t.begin();
+    for (0..chains) |i| {
+        for (0..3) |j| objs[i][j] = try f.t.createAs(Sheet);
+        for (0..2) |j| {
+            refs[i][j] = .{.{ .obj = objs[i][j] }};
+            f.r.partAs(Sheet, objs[i][j + 1]).?.sources = &refs[i][j];
+        }
+    }
+    f.t.end();
+    var subs: [chains]Sub = undefined;
+    for (0..chains) |i| subs[i] = try rt.subscribe(objs[i][2], Sheet, "values");
+
+    f.t.begin();
+    for (0..chains) |i| for (0..3) |j| try rt.set(objs[i][j], Sheet, "input", @intCast(i * 100 + j));
+    f.t.end();
+    try testing.expectEqual(@as(usize, chains), rt.last_parts);
+    for (0..chains) |i| {
+        const base: i64 = @intCast(i * 100);
+        try testing.expectEqual(3 * base + 3, f.r.partAs(Sheet, objs[i][2]).?.values);
+        try testing.expect(!rt.isDirty(subs[i].key));
+    }
+    try testing.expectEqual(@as(usize, 0), try rt.check());
+
+    // The same done serially gives the same values and the same trace.
+    var traced: std.ArrayList(TraceEntry) = .empty;
+    defer traced.deinit(testing.allocator);
+    f.t.begin();
+    for (0..chains) |i| try rt.set(objs[i][0], Sheet, "input", 7);
+    f.t.end();
+    try traced.appendSlice(testing.allocator, rt.trace.items);
+    var par: [chains]i64 = undefined;
+    for (0..chains) |i| par[i] = f.r.partAs(Sheet, objs[i][2]).?.values;
+    rt.threads = 1;
+    f.t.begin();
+    for (0..chains) |i| try rt.set(objs[i][0], Sheet, "input", 6);
+    f.t.end();
+    f.t.begin();
+    for (0..chains) |i| try rt.set(objs[i][0], Sheet, "input", 7);
+    f.t.end();
+    for (0..chains) |i| try testing.expectEqual(par[i], f.r.partAs(Sheet, objs[i][2]).?.values);
+    try testing.expectEqual(traced.items.len, rt.trace.items.len);
+
+    f.t.begin();
+    for (0..chains) |i| for (0..3) |j| {
+        f.r.partAs(Sheet, objs[i][j]).?.sources = &.{};
+        try f.t.destroy(objs[i][j]);
+    };
+    f.t.end();
+}
+
+const Part = struct {
+    pub const _class = .{};
+    pub const _react = .{ .state = .{ "size", "solid" } };
+    size: i64 = 0,
+    /// "Solved" by the deferred step `part.solve`: twice the size.
+    solid: i64 = 0,
+};
+
+const Solve = struct {
+    size: i64,
+    out: i64 = 0,
+
+    fn prepare(c: *Ctx, _: *Part) anyerror!Solve {
+        return .{ .size = try c.get(c.self(), Part, "size") };
+    }
+    fn compute(j: *Solve) void {
+        var x: u64 = 0;
+        for (0..300_000) |i| x +%= i *% i;
+        std.mem.doNotOptimizeAway(x);
+        j.out = 2 * j.size;
+    }
+    fn commit(c: *Ctx, _: *Part, j: *Solve) anyerror!void {
+        try c.set(Part, "solid", j.out);
+    }
+};
+
+test "react: deferred steps run off the safepoint, commit only if their inputs are still current" {
+    var f: Fixture = .{};
+    try f.init(.{Part});
+    defer f.deinit();
+    try f.rt.register(Part);
+    const rt = &f.rt;
+    _ = try rt.step(.{ .name = "part.solve", .on = Part, .reads = .{"size"}, .writes = .{"solid"}, .deferred = .{ .prepare = Solve.prepare, .compute = Solve.compute, .commit = Solve.commit } });
+
+    f.t.begin();
+    const p = try f.t.createAs(Part);
+    try rt.set(p, Part, "size", 5);
+    f.t.end();
+    const sub = try rt.subscribe(p, Part, "solid");
+    f.t.begin();
+    try rt.set(p, Part, "size", 6);
+    f.t.end();
+    // The transaction ended without waiting: the old value, marked pending.
+    try testing.expect(rt.isPending(sub.key));
+    rt.settled();
+    try testing.expect(!rt.isPending(sub.key));
+    try testing.expectEqual(@as(i64, 12), f.r.partAs(Part, p).?.solid);
+
+    // Two quick changes: the first result is stale on arrival, dropped,
+    // and the step runs again for the second.
+    f.t.begin();
+    try rt.set(p, Part, "size", 7);
+    f.t.end();
+    f.t.begin();
+    try rt.set(p, Part, "size", 8);
+    f.t.end();
+    rt.settled();
+    try testing.expectEqual(@as(i64, 16), f.r.partAs(Part, p).?.solid);
+    rt.unsubscribe(sub);
+    f.t.begin();
+    try f.t.destroy(p);
+    f.t.end();
 }
