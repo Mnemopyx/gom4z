@@ -54,6 +54,19 @@ pub const CellKind = enum { state, derived, step, effect };
 
 pub const Error = Allocator.Error || error{ NoSuchType, NoSuchField, NotState, SecondWriter, ReadsOwnWrites, Cycle, WrittenByStep, NotWritable, NotInTransaction };
 
+/// When an effect runs at a transaction's end: `.pre` before propagation
+/// (it sees the action's writes and the previous derived values), `.post`
+/// after it (one settled state).
+pub const When = enum { pre, post };
+
+/// What an effect leaves to undo: run before the effect runs again for the
+/// same object, when the object is destroyed, when the effect is removed,
+/// and when the layer goes.
+pub const Teardown = struct {
+    ctx: ?*anyopaque = null,
+    run: *const fn (ctx: ?*anyopaque) void,
+};
+
 const memo_align: std.mem.Alignment = .@"16";
 
 const Via = struct {
@@ -80,6 +93,10 @@ pub const Cell = struct {
     via: []const Via = &.{},
     writes: []const CellId = &.{},
     run: ?*const fn (c: *Ctx, obj: *Header) anyerror!void = null,
+    // effect
+    when: When = .post,
+    effect: ?*const fn (c: *Ctx, obj: *Header) anyerror!?Teardown = null,
+    removed: bool = false,
 };
 
 pub const Node = struct {
@@ -100,11 +117,12 @@ pub const Node = struct {
     memo: []align(16) u8 = &.{},
     subscribers: u32 = 0,
     err: ?anyerror = null,
+    teardown: ?Teardown = null,
 };
 
 pub const Problem = struct { key: Key, err: anyerror };
 
-pub const Event = enum { wrote, ran, cutoff, failed, cycle };
+pub const Event = enum { wrote, ran, cutoff, failed, cycle, effect };
 pub const TraceEntry = struct { event: Event, key: Key };
 
 /// A subscription: keeps a cell of an object observed.
@@ -121,6 +139,17 @@ pub const Ctx = struct {
     deps: ?*std.ArrayList(Key) = null,
     staged: ?*std.ArrayList(Staged) = null,
     allowed: []const CellId = &.{},
+    /// A pre-update effect: derived values are read as they were, not
+    /// brought up to date.
+    no_pull: bool = false,
+    is_effect: bool = false,
+
+    /// An effect's follow-up work: an action in a transaction of its own,
+    /// after this one (effects never write state).
+    pub fn dispatch(c: *Ctx, job: txn.Job) anyerror!void {
+        if (!c.is_effect) return error.NotWritable;
+        try c.rt.txns.dispatch(job);
+    }
 
     /// The object being computed for.
     pub fn self(c: *const Ctx) *Header {
@@ -157,9 +186,9 @@ pub const Ctx = struct {
             const key: Key = .{ .obj = obj, .cell = cell };
             if (c.tracking()) try c.depend(key);
             const n = try rt.nodeOf(key);
-            rt.ensure(key);
+            if (!c.no_pull) rt.ensure(key);
             if (n.err) |e| return e;
-            if (!n.ran) return error.Cycle;
+            if (!n.ran) return if (c.no_pull) error.NotComputed else error.Cycle;
             const p: *const T = @ptrCast(@alignCast(n.memo.ptr));
             return p.*;
         }
@@ -275,9 +304,11 @@ pub const React = struct {
     next_seq: u64 = 0,
     problems: std.ArrayList(Problem) = .empty,
     trace: std.ArrayList(TraceEntry) = .empty,
-    /// Count of computations (derived and steps) run, for tests and
+    /// Count of computations (derived, steps, effects) run, for tests and
     /// profiling.
     runs: u64 = 0,
+    /// Stands for "no object" in the keys of effects on the whole model.
+    root: Header = .{ .type = .none },
 
     /// Hooks into the transaction layer; `rt` must not move afterwards.
     pub fn attach(rt: *React) Allocator.Error!void {
@@ -286,6 +317,11 @@ pub const React = struct {
 
     pub fn deinit(rt: *React) void {
         rt.txns.removeHook(rt);
+        var td = rt.nodes.valueIterator();
+        while (td.next()) |n| if (n.*.teardown) |t| {
+            n.*.teardown = null;
+            t.run(t.ctx);
+        };
         for (rt.cells.items) |c| {
             rt.al.free(c.reads);
             rt.al.free(c.via);
@@ -582,7 +618,7 @@ pub const React = struct {
 
     fn wireCell(rt: *React, obj: *Header, c: CellId) Allocator.Error!void {
         const cell = rt.cells.items[c];
-        if (!rt.r.isA(obj.type, cell.class)) return;
+        if (obj == &rt.root or cell.class == .none or !rt.r.isA(obj.type, cell.class)) return;
         switch (cell.kind) {
             .step => {
                 const n = try rt.nodeOf(.{ .obj = obj, .cell = c });
@@ -595,6 +631,11 @@ pub const React = struct {
                     try d.append(rt.al, n.key);
                     try rt.setDeps(wn, &d);
                 }
+            },
+            .effect => {
+                if (cell.class == .none or cell.removed) return;
+                const n = try rt.nodeOf(.{ .obj = obj, .cell = c });
+                try rt.wireStep(n);
             },
             else => {},
         }
@@ -618,6 +659,7 @@ pub const React = struct {
         for (info.keys.items) |c| {
             const key: Key = .{ .obj = obj, .cell = c };
             const n = (rt.nodes.fetchRemove(key) orelse continue).value;
+            if (n.teardown) |t| t.run(t.ctx);
             rt.markFrom(n);
             for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| removeKey(&dn.subs, key);
             for (n.subs.items) |s| if (rt.nodes.get(s)) |sn| {
@@ -846,7 +888,133 @@ pub const React = struct {
             rt.note(.wrote, key);
             rt.changed(key);
         }
+        try rt.runEffects(.pre);
         try rt.pullObserved();
+        try rt.runEffects(.post);
+    }
+
+    /// The dirty effects of one kind, in creation order: each runs (its
+    /// last teardown first) if something it read changed.
+    fn runEffects(rt: *React, when: When) Allocator.Error!void {
+        var due: std.ArrayList(*Node) = .empty;
+        defer due.deinit(rt.al);
+        var it = rt.nodes.valueIterator();
+        while (it.next()) |np| {
+            const n = np.*;
+            const cell = rt.cells.items[n.key.cell];
+            if (cell.kind == .effect and cell.when == when and !cell.removed and n.dirty) try due.append(rt.al, n);
+        }
+        std.mem.sort(*Node, due.items, {}, lessSeq);
+        for (due.items) |n| {
+            const cell = rt.cells.items[n.key.cell];
+            var any = !n.ran;
+            for (n.deps.items) |d| {
+                if (when == .post) rt.ensure(d);
+                if (rt.nodes.get(d)) |dn| if (dn.changed_at > n.verified_at) {
+                    any = true;
+                };
+            }
+            if (any) rt.runEffect(n, cell, when == .pre) else {
+                n.dirty = false;
+                n.verified_at = rt.clock;
+            }
+        }
+    }
+
+    fn runEffect(rt: *React, n: *Node, cell: Cell, pre: bool) void {
+        if (n.teardown) |t| {
+            n.teardown = null;
+            t.run(t.ctx);
+        }
+        rt.runs += 1;
+        var dyn: std.ArrayList(Key) = .empty;
+        defer dyn.deinit(rt.al);
+        var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &dyn, .no_pull = pre, .is_effect = true };
+        const res = cell.effect.?(&ctx, n.key.obj);
+        var declared: std.ArrayList(Key) = .empty;
+        defer declared.deinit(rt.al);
+        rt.declaredDeps(n, &declared) catch {};
+        var extra: std.ArrayList(Key) = .empty;
+        for (dyn.items) |k| if (!hasKey(declared.items, k)) {
+            extra.append(rt.al, k) catch {};
+        };
+        n.dyn.deinit(rt.al);
+        n.dyn = extra;
+        rt.wireStep(n) catch |e| rt.problem(n.key, e);
+        n.dirty = false;
+        n.ran = true;
+        n.verified_at = rt.clock;
+        if (res) |td| {
+            n.err = null;
+            n.teardown = td;
+            rt.note(.effect, n.key);
+        } else |e| {
+            n.err = e;
+            rt.problem(n.key, e);
+        }
+    }
+
+    /// Registers an effect: `spec` is `.{ .name, .on = C, .when = .post,
+    /// .reads, .via, .run = fn (*Ctx, *C) anyerror!?Teardown }`; without
+    /// `.on`, one effect for the whole model, `run = fn (*Ctx)
+    /// anyerror!?Teardown` (an effect root). What it reads beyond its
+    /// declaration is recorded as it runs. It runs at the end of the next
+    /// transaction, then whenever something it read changed.
+    pub fn effect(rt: *React, comptime spec: anytype) Error!CellId {
+        const S = @TypeOf(spec);
+        const has_on = comptime @hasField(S, "on");
+        const cid: TypeId = if (has_on) (rt.r.idOf(spec.on) orelse return error.NoSuchType) else .none;
+        const reads = if (comptime @hasField(S, "reads")) try rt.resolveAny(cid, spec.reads) else try rt.al.alloc(CellId, 0);
+        errdefer rt.al.free(reads);
+        const via_n = if (comptime @hasField(S, "via")) spec.via.len else 0;
+        var via = try rt.al.alloc(Via, via_n);
+        errdefer rt.al.free(via);
+        if (comptime @hasField(S, "via")) inline for (spec.via, 0..) |v, i| {
+            const tid = rt.r.idOf(v[1]) orelse return error.NoSuchType;
+            via[i] = .{ .target = rt.findCell(tid, v[2]) orelse return error.NoSuchField, .targets = viaOf(spec.on, v[0]) };
+        };
+        const W = struct {
+            fn run(c: *Ctx, obj: *Header) anyerror!?Teardown {
+                if (comptime has_on) return spec.run(c, c.rt.r.partAs(spec.on, obj).?);
+                return spec.run(c);
+            }
+        };
+        const when: When = if (comptime @hasField(S, "when")) spec.when else .post;
+        const id = try rt.addCell(.{ .kind = .effect, .class = cid, .name = spec.name, .reads = reads, .via = via, .writes = try rt.al.alloc(CellId, 0), .when = when, .effect = W.run });
+        if (has_on) {
+            for (rt.objects.keys()) |o| try rt.wireCell(o, id);
+        } else {
+            _ = try rt.nodeOf(.{ .obj = &rt.root, .cell = id });
+        }
+        return id;
+    }
+
+    fn resolveAny(rt: *React, cid: TypeId, names: anytype) Error![]CellId {
+        var out = try rt.al.alloc(CellId, names.len);
+        errdefer rt.al.free(out);
+        inline for (names, 0..) |n, i| out[i] = rt.findCell(cid, n) orelse return error.NoSuchField;
+        return out;
+    }
+
+    /// Removes an effect: each object's teardown runs, it never runs again.
+    pub fn removeEffect(rt: *React, id: CellId) void {
+        rt.cells.items[id].removed = true;
+        var keys: std.ArrayList(Key) = .empty;
+        defer keys.deinit(rt.al);
+        var it = rt.nodes.keyIterator();
+        while (it.next()) |k| if (k.cell == id) keys.append(rt.al, k.*) catch {};
+        for (keys.items) |k| {
+            const n = (rt.nodes.fetchRemove(k) orelse continue).value;
+            if (n.teardown) |t| t.run(t.ctx);
+            for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| removeKey(&dn.subs, k);
+            if (rt.objects.getPtr(k.obj)) |info| {
+                for (info.keys.items, 0..) |c, i| if (c == id) {
+                    _ = info.keys.swapRemove(i);
+                    break;
+                };
+            }
+            rt.freeNode(n);
+        }
     }
 
     fn rewire(rt: *React, holder: *Header) Allocator.Error!void {
@@ -1184,4 +1352,96 @@ test "react: steps refused when they would loop, write twice or read their own w
     f.t.begin();
     try f.t.destroy(p);
     f.t.end();
+}
+
+const Gauge = struct {
+    pub const _class = .{};
+    pub const _react = .{ .state = .{"level"}, .derived = .{ .shown = shown } };
+    level: i64 = 0,
+
+    fn shown(c: *Ctx, _: *Gauge) anyerror!i64 {
+        return 10 * try c.get(c.self(), Gauge, "level");
+    }
+
+    var seen_post: [8]i64 = @splat(0);
+    var n_post: usize = 0;
+    var seen_pre: [8]i64 = @splat(0);
+    var n_pre: usize = 0;
+    var teardowns: usize = 0;
+    var root_runs: usize = 0;
+
+    fn drop(_: ?*anyopaque) void {
+        teardowns += 1;
+    }
+    fn post(c: *Ctx, _: *Gauge) anyerror!?Teardown {
+        const v = try c.get(c.self(), Gauge, "shown");
+        seen_post[n_post] = v;
+        n_post += 1;
+        // Too high: ask for an action that brings it back (effects never
+        // write state themselves).
+        if (v > 500) try c.dispatch(.{ .ctx = c.self(), .run = clamp });
+        return .{ .run = drop };
+    }
+    fn pre(c: *Ctx, _: *Gauge) anyerror!?Teardown {
+        _ = try c.get(c.self(), Gauge, "level"); // the dependency
+        seen_pre[n_pre] = c.peek(c.self(), Gauge, "shown") catch -1;
+        n_pre += 1;
+        return null;
+    }
+    fn clamp(p: ?*anyopaque, t: *Txns) anyerror!void {
+        const obj: *Header = @ptrCast(@alignCast(p.?));
+        try t.set(obj, Gauge, "level", 50);
+    }
+    fn whole(_: *Ctx) anyerror!?Teardown {
+        root_runs += 1;
+        return null;
+    }
+};
+
+test "react: effects run before and after propagation, tear down, queue actions instead of writing" {
+    var f: Fixture = .{};
+    try f.init(.{Gauge});
+    defer f.deinit();
+    try f.rt.register(Gauge);
+    const rt = &f.rt;
+    const post = try rt.effect(.{ .name = "gauge.redraw", .on = Gauge, .run = Gauge.post });
+    _ = try rt.effect(.{ .name = "gauge.before", .on = Gauge, .when = .pre, .run = Gauge.pre });
+    _ = try rt.effect(.{ .name = "model.changed", .run = Gauge.whole });
+
+    f.t.begin();
+    const g = try f.t.createAs(Gauge);
+    try rt.set(g, Gauge, "level", 3);
+    f.t.end();
+    // First run of each at the end of the transaction that made it.
+    try testing.expectEqual(@as(usize, 1), Gauge.n_post);
+    try testing.expectEqual(@as(i64, 30), Gauge.seen_post[0]);
+    try testing.expectEqual(@as(usize, 1), Gauge.root_runs);
+
+    f.t.begin();
+    try rt.set(g, Gauge, "level", 4);
+    f.t.end();
+    // Post: the settled value, after its last teardown.
+    try testing.expectEqual(@as(i64, 40), Gauge.seen_post[1]);
+    try testing.expectEqual(@as(usize, 1), Gauge.teardowns);
+    // Pre: ran before propagation, so it saw the derived value as it was.
+    try testing.expectEqual(@as(i64, 30), Gauge.seen_pre[Gauge.n_pre - 1]);
+
+    // An effect asking for an action: it runs after, in its own
+    // transaction, and the effect sees its result.
+    f.t.begin();
+    try rt.set(g, Gauge, "level", 99);
+    f.t.end();
+    try testing.expectEqual(@as(i64, 990), Gauge.seen_post[2]);
+    try testing.expectEqual(@as(i64, 500), Gauge.seen_post[3]);
+    try testing.expectEqual(@as(i64, 50), f.r.partAs(Gauge, g).?.level);
+
+    // Removing the effect tears it down; destroying the object too.
+    const before = Gauge.teardowns;
+    rt.removeEffect(post);
+    try testing.expectEqual(before + 1, Gauge.teardowns);
+    f.t.begin();
+    try rt.set(g, Gauge, "level", 5);
+    try f.t.destroy(g);
+    f.t.end();
+    try testing.expectEqual(@as(usize, 4), Gauge.n_post);
 }
