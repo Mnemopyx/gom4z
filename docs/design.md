@@ -296,7 +296,7 @@ const recalc = react.step(.{
 - **Ordering.** At registration the layer builds a graph of steps: step A comes before B when A writes a field B reads (directly or `via`). At a safepoint the dirty steps run in that order, each object’s run once; a run’s writes mark further steps, which run later in the same order. Derived fields stay lazy and are pulled whenever a step or a reader asks for them.
 - **Cycles.** A cycle between steps at class level (A writes what B reads and B writes what A reads, or a step reading its own writes) is refused at registration, as zliveval refuses cyclic formulas. At run time a (step, object) triggered a second time in one safepoint (a loop through references between objects) stops propagation there: the objects are flagged with a cycle problem (as a sheet shows `#CYCLE!`) and the values written so far stand.
 - **Errors.** A step returning an error flags its object with the error; its writes from that run are kept or dropped by the step’s `.on_error` (default: dropped), and propagation goes on elsewhere.
-- **Undo and saving.** Step writes are not actions: undo restores the action’s own writes and the steps run again, so the action program and undo stay whole. A field only steps write is normally `.unsaved` (it is rebuilt on open), unless saving it is cheaper than recomputing (a solved sketch); then the step must be deterministic.
+- **Undo and saving.** Step writes are not actions: they are never recorded for undo; Graven’s undo (replay, sheet inverses) restores what the action did and the steps recompute downstream. A field only steps write is normally `.unsaved` (it is rebuilt on open), unless saving it is cheaper than recomputing (a solved sketch); then the step must be deterministic.
 
 ### Direction, subscribers and push-pull
 
@@ -394,34 +394,26 @@ const redraw = react.effect(.{
 | `$inspect` | the inspector and the per-safepoint trace | The graph itself is shown, not only values. |
 | dependencies tracked at run time | static from the type table, dynamic only for lookups | Known before anything runs, so partitions and order can be planned. |
 
-### Actions, the GOM and reactivity (analysis)
+### Actions, transactions and the GOM
 
-Mnemopyx is not yet convinced actions belong outside the GOM (2026-12-19); this works out how they relate. Analysis only: nothing is decided.
+Worked through with Mnemopyx on 2026-12-19. Design only: nothing here is built.
 
-**What an action is, in GOM terms.** Four roles, which the earlier design folded together:
+An action used to play four roles at once: a transaction over the object graph, the only writer of structure, the unit of undo and of the saved log, and a typed operation applying by class and interface. They are now split as follows.
 
-1. **A transaction over the object graph.** Its writes are seen together or not at all; its end is the safepoint where propagation runs. The reactive layer needs this boundary: one action is one batch.
-2. **The only writer of structure.** Creating and destroying objects and changing references happen only in actions, so the dependency graph, `Uses` and the identity table change only between propagations.
-3. **The unit of undo and of the log.** Undo restores an action’s own writes (steps then recompute the rest); the saved action program replays actions by name with their arguments.
-4. **A typed operation applying by class and interface.** “Delete” applies to anything implementing Deletable, “Pad” to a sketch on a face; named, given keys, menus, permission scopes, exposed to extensions and MCP.
+**Transactions are in gom4z.** A transaction is generic: any program using the GOM with reactivity needs a moment where “the writes are in, now propagate”. The transaction is an optional `txn.zig`, which `react` requires:
 
-Roles 1 and 2 are about the graph and are the same for any program using the GOM. Role 4 is about a product: names, keys, menus, scopes. Role 3 is split: *what* to undo (before-images of fields, structural changes) is generic over the type table; *how* undo is grouped and *what* the log records (named actions with arguments) is the application’s.
+- `begin` opens it. Field writes are logged for propagation, and structural changes (create, destroy, retargeting a reference) are allowed only while one is open (a debug check).
+- `end` closes it. That is the safepoint: push marks downstream dirty, observed paths are pulled, the rendezvous waits for them, and post-update effects run.
+- Because structure changes only inside a transaction, the dependency graph is never rebuilt mid-propagation.
+- **No revert and no generic undo.** Mnemopyx is not comfortable using transaction revert as a general undo mechanism yet. The log keeps no before-images. Revert may be tried later as an experiment, perhaps first only to abandon a failed or cancelled transaction.
 
-**Options.**
+**Undo stays in Graven, as now:** replay, plus the inverses sheet edits have. Step writes and derived values are never recorded for undo; after an undo they recompute downstream.
 
-|  | A. Graven layer over GOM + react | B. A gom4z extension | C. Transaction primitive in gom4z, Graven’s action registry on top |
-| --- | --- | --- | --- |
-| Batch boundary for react | Graven calls a react hook at its action’s end | built in | `Txn.commit` is the safepoint |
-| Structure writes | Graven’s discipline only | enforced | enforced: create, destroy and reference writes need an open `Txn` (debug check) |
-| Undo data | Graven’s own, per model type | generic | generic: the `Txn` log holds before-images by field (layout from the type table) and structural changes; `Txn.revert` |
-| Named, typed operations by class/interface | Graven | gom4z, with keys and scopes leaking in, or split again | Graven’s registry; typed signatures can move to gom4z when interfaces and fn types are built |
-| Other GOM users | write their own | get everything | get transactions and undo data, bring their own registry |
+**Named actions stay in Graven (agreed by Mnemopyx).** An action is Graven’s unit of user intent: its name, keys, menus and icons, permission scopes, the classes and interfaces it applies to, and its entry in the saved action program. None of that is generic, so the registry is Graven’s, a user of the GOM. The link is one rule: running an action opens a gom4z transaction, the action writes and restructures inside it, and closing it triggers propagation.
 
-**Effects’ queued actions and undo under C.** `ctx.dispatch(payload)` hands the payload to a queue the host gives the reactive layer; Graven’s queue turns it into a named action, gom4z alone runs it as a closure in a new `Txn`. Each queued action is its own `Txn` and, by default, its own undo entry, linked to its cause so the application may group them (undo of a drag also undoing the snap its effect queued). Step writes are logged in the `Txn` for propagation but not kept for undo: after `revert`, the steps run again. The `Txn` log is never saved; the saved action program stays Graven’s (named actions with arguments).
+**Effects queue Graven actions (agreed).** Effects cannot write state. `ctx.dispatch(payload)` hands the payload to a queue the host gives `react`; Graven’s turns it into a named action. Each queued action runs as its own transaction and is its own entry in Graven’s undo history, linked to the action that caused it. Without a host, gom4z runs a dispatched closure in a new transaction.
 
-**Recommendation: C.** The reactive layer needs a transaction and a write log anyway, and the identity layer and serialization need structural changes to happen at known points, so those belong in gom4z, generic over the type table and free to every user. Naming, keys, menus, permission scopes and the saved action program are product policy and stay in Graven. Role 4 is the one to revisit: once interfaces and fn types exist in gom4z (Extensions and scripting), an action’s typed signature could be a GOM fn type, so extensions and MCP check it by type hash, while the registry that names and exposes actions stays Graven’s.
-
-**What C adds to gom4z:** `txn.zig` (optional, required by `react`): `Txn.begin/commit/revert`, the write log (object, field, before-image), structural records (create, destroy, reference change), `Txn.current()` for checks, and the dispatch queue interface.
+**Later:** once gom4z has function types and interfaces (Extensions and scripting), an action’s signature could be a GOM fn type that extensions and MCP check by type hash. The registry itself would still stay in Graven.
 
 ### What gom4z needs
 
@@ -439,6 +431,7 @@ Roles 1 and 2 are about the graph and are the same for any program using the GOM
 | Partitioner, ready counts, work-stealing pool, rendezvous and joins, merge in graph order | react\_sched.zig | large |
 | Deferred steps: pending marks, version check on commit, rerun | react\_sched.zig | medium |
 | Effects: pre and post queues in graph order, teardowns, untrack/peek, dispatch queue with a depth limit, flush/settled | react.zig | medium |
+| Transactions: begin/end (end = safepoint), write log for propagation, structure changes only inside one (debug check), dispatch queue interface; no revert | txn.zig (required by react) | small |
 
 ### Open questions
 
@@ -450,7 +443,6 @@ Roles 1 and 2 are about the graph and are the same for any program using the GOM
 - While an inline propagation runs long, does a frame wait for it (proposed), or draw the state before it, which needs that state kept?
 - A deferred step’s result that is stale on arrival: dropped and rerun (proposed), or committed, then rerun?
 - Does the propagation pool share threads with Graven’s other jobs (3D mesh jobs, glyph fields), or have its own?
-- Is a dispatched action from an effect its own undo step (proposed), or folded into the action that caused it?
 - Should post effects run before the safepoint closes (proposed: yes, so `react.settled()` covers them) or after, overlapping the next action?
 
 ## Status and open questions
