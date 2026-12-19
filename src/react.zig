@@ -129,6 +129,9 @@ pub const Node = struct {
     staged: bool = false,
     /// Iterating: it was read again while it was being computed.
     loop_hit: bool = false,
+    /// Round limit of the loop through it, from the steps on it that can
+    /// end the calculation (`.iterate`).
+    loop_rounds: u16 = 0,
     /// Its last run changed something it writes.
     changed_last: bool = false,
     /// Planning a concurrent propagation: its part and its place in order.
@@ -655,9 +658,17 @@ pub const React = struct {
         return false;
     }
 
+    /// An ordering edge: `a` feeds `b`, unless `a` can end a loop's
+    /// calculation (`.iterate`): a loop through such a step is allowed and
+    /// iterates at run time, so its writes do not order it.
+    fn orderEdge(rt: *const React, a: CellId, b: CellId) bool {
+        return rt.cells.items[a].iterate_rounds == 0 and rt.feeds(a, b);
+    }
+
     /// Puts the steps in class-level order with `new` among them; refuses
     /// a cycle (a step reaching itself through others; a step reading its
-    /// own field on other objects through a reference is allowed).
+    /// own field on other objects through a reference is allowed) unless
+    /// a step on it can end the calculation (`.iterate`).
     fn orderSteps(rt: *React, new: CellId) Error!void {
         var all: std.ArrayList(CellId) = .empty;
         defer all.deinit(rt.al);
@@ -668,7 +679,7 @@ pub const React = struct {
         defer rt.al.free(indeg);
         @memset(indeg, 0);
         for (all.items, 0..) |a, i| for (all.items, 0..) |b, j| {
-            if (i != j and rt.feeds(b, a)) indeg[i] += 1;
+            if (i != j and rt.orderEdge(b, a)) indeg[i] += 1;
         };
         var done = try rt.al.alloc(bool, all.items.len);
         defer rt.al.free(done);
@@ -685,7 +696,7 @@ pub const React = struct {
             const i = pick orelse return error.Cycle;
             done[i] = true;
             try out.append(rt.al, all.items[i]);
-            for (all.items, 0..) |b, j| if (!done[j] and j != i and rt.feeds(all.items[i], b)) {
+            for (all.items, 0..) |b, j| if (!done[j] and j != i and rt.orderEdge(all.items[i], b)) {
                 indeg[j] -= 1;
             };
         }
@@ -917,7 +928,7 @@ pub const React = struct {
         if (kc.kind == .state) if (kc.writer) |wc| {
             const wk: Key = .{ .obj = key.obj, .cell = wc };
             if (rt.nodes.get(wk)) |wn| if (wn.computing) {
-                if (rt.iterable(wk)) wn.loop_hit = true else rt.problem(wk, error.Cycle);
+                rt.closeLoop(wk, wn);
                 return;
             };
         };
@@ -926,11 +937,7 @@ pub const React = struct {
             // A loop. Allowed only when every step on it opted in to
             // iterative calculation: then this read sees the value from the
             // last round, and the outer run goes round again.
-            if (rt.iterable(key)) {
-                n.loop_hit = true;
-                return;
-            }
-            rt.problem(key, error.Cycle);
+            rt.closeLoop(key, n);
             return;
         }
         n.computing = true;
@@ -945,11 +952,12 @@ pub const React = struct {
             },
             .derived, .step => {
                 rt.pullOnce(n, cell);
-                if (cell.kind != .step or cell.iterate_rounds == 0 or !n.loop_hit) return;
+                if (!n.loop_hit) return;
+                const rounds = n.loop_rounds;
                 // Iterating: round again while the writes change.
                 var round: u16 = 1;
                 while (n.loop_hit and n.changed_last) : (round += 1) {
-                    if (round >= cell.iterate_rounds) {
+                    if (round >= rounds) {
                         rt.problem(key, error.NotConverging);
                         break;
                     }
@@ -959,6 +967,7 @@ pub const React = struct {
                     rt.pullOnce(n, cell);
                 }
                 n.loop_hit = false;
+                n.loop_rounds = 0;
             },
             .effect => {},
         }
@@ -983,19 +992,30 @@ pub const React = struct {
         _ = if (cell.kind == .derived) rt.runDerived(n, cell, null) else rt.runStep(n, cell, null);
     }
 
-    /// Whether a loop back to `key` runs only through steps that opted in
-    /// to iterative calculation (fields and derived values between them
-    /// are fine).
-    fn iterable(rt: *const React, key: Key) bool {
+    /// A read reached `key` while it runs: a loop. Allowed when at least
+    /// one step on it can end the calculation (opted in with `.iterate`):
+    /// this read sees the last round's value and `key` goes round again
+    /// (in `ensure`) until nothing it writes changes. Otherwise a cycle.
+    fn closeLoop(rt: *React, key: Key, n: *Node) void {
+        const rounds = rt.loopRounds(key);
+        if (rounds == 0) return rt.problem(key, error.Cycle);
+        n.loop_hit = true;
+        n.loop_rounds = @max(n.loop_rounds, rounds);
+    }
+
+    /// The largest round limit among the steps on the loop from `key` to
+    /// the top of the pull stack; 0 if none of them opted in.
+    fn loopRounds(rt: *const React, key: Key) u16 {
+        var rounds: u16 = 0;
         var i = rt.stack.items.len;
         while (i > 0) {
             i -= 1;
             const k = rt.stack.items[i];
             const c = rt.cells.items[k.cell];
-            if (c.kind == .step and c.iterate_rounds == 0) return false;
-            if (k.obj == key.obj and k.cell == key.cell) return true;
+            if (c.kind == .step) rounds = @max(rounds, c.iterate_rounds);
+            if (k.obj == key.obj and k.cell == key.cell) return rounds;
         }
-        return false;
+        return 0;
     }
 
     /// Runs a derived value; false if a worker must leave it to the serial
@@ -1024,10 +1044,12 @@ pub const React = struct {
             n.err = null;
             if (n.ran and !had_err and cell.eql(n.memo, buf)) {
                 rt.al.free(buf);
+                n.changed_last = false;
                 rt.noteIn(w, .cutoff, n.key);
             } else {
                 if (n.memo.len > 0) rt.al.free(n.memo);
                 n.memo = buf;
+                n.changed_last = true;
                 n.changed_at = rt.tick();
                 rt.noteIn(w, .ran, n.key);
             }
@@ -2453,4 +2475,64 @@ test "react: loops through steps that opt in iterate to convergence, else are fl
     try f.t.destroy(a);
     try f.t.destroy(b);
     f.t.end();
+}
+
+const Half = struct {
+    pub const _class = .{};
+    pub const _react = .{ .state = .{"value"}, .cutoff = .{ .value = Loopy.near } };
+    value: f64 = 0,
+    copy: model.Ref(Copy) = .{},
+};
+
+const Copy = struct {
+    pub const _class = .{};
+    pub const _react = .{ .state = .{"value"} };
+    value: f64 = 0,
+    half: model.Ref(Half) = .{},
+};
+
+fn halfStep(c: *Ctx, h: *Half) anyerror!void {
+    try c.set(Half, "value", 1 + 0.5 * try c.get(h.copy.obj.?, Copy, "value"));
+}
+
+fn copyStep(c: *Ctx, k: *Copy) anyerror!void {
+    try c.set(Copy, "value", try c.get(k.half.obj.?, Half, "value"));
+}
+
+fn loopPair(comptime opt_in: bool) !void {
+    var f: Fixture = .{};
+    try f.init(.{ Half, Copy });
+    defer f.deinit();
+    try f.rt.register(Half);
+    try f.rt.register(Copy);
+    const rt = &f.rt;
+    _ = try rt.step(.{ .name = "half", .on = Half, .via = .{.{ "copy", Copy, "value" }}, .writes = .{"value"}, .run = halfStep, .iterate = opt_in });
+    const copy = rt.step(.{ .name = "copy", .on = Copy, .via = .{.{ "half", Half, "value" }}, .writes = .{"value"}, .run = copyStep });
+    // Without a step that can end it, the loop is refused when it is made.
+    if (!opt_in) return testing.expectError(error.Cycle, copy);
+    _ = try copy;
+
+    f.t.begin();
+    const h = try f.t.createAs(Half);
+    const k = try f.t.createAs(Copy);
+    f.r.partAs(Half, h).?.copy = .{ .obj = k };
+    f.r.partAs(Copy, k).?.half = .{ .obj = h };
+    f.t.end();
+    const v = try rt.get(h, Half, "value");
+    var cycle = false;
+    for (rt.problems.items) |p| if (p.err == error.Cycle) {
+        cycle = true;
+    };
+    try testing.expectApproxEqAbs(@as(f64, 2), v, 1e-6);
+    try testing.expect(!cycle);
+
+    f.t.begin();
+    try f.t.destroy(h);
+    try f.t.destroy(k);
+    f.t.end();
+}
+
+test "react: one step on a loop that can end the calculation is enough to iterate" {
+    try loopPair(true);
+    try loopPair(false);
 }
