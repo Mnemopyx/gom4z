@@ -215,6 +215,9 @@ pub const Class = struct {
     /// Its own part's type (a struct) and where the part starts.
     part: TypeId,
     part_offset: u32,
+    /// Every object of it (and of classes extending it) gets an ID from
+    /// the identity layer (`_class = .{ .identified = true }`).
+    identified: bool = false,
     /// Its part's default value (a Zig struct whose fields all have
     /// defaults), which `create` starts each instance with; null: zeroed.
     defaults: ?*const anyopaque = null,
@@ -454,6 +457,7 @@ pub const Registry = struct {
         r.infos.items[part_t.index()].type = pk;
         r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
         r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);
+        if (comptime @hasField(@TypeOf(tag), "identified")) r.infos.items[t.index()].type.class.identified = tag.identified;
         if (comptime allDefaults(T)) r.infos.items[t.index()].type.class.defaults = @ptrCast(&DefaultOf(T).value);
         if (checks) {
             r.expectLayout(part_t, .{ .size = @sizeOf(T), .alignment = @alignOf(T) });

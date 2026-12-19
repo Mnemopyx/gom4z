@@ -17,6 +17,10 @@ pub const Instance = model.Instance;
 pub const Static = model.Static;
 /// Object-tree serialization through the field tables.
 pub const serial = @import("serial.zig");
+/// The identity layer: stable IDs beside the objects.
+pub const identity = @import("identity.zig");
+pub const Id = identity.Id;
+pub const Identity = identity.Identity;
 pub const Segment = model.Segment;
 pub const segmentOf = model.segmentOf;
 pub const layoutOf = model.layoutOf;
@@ -29,4 +33,5 @@ test {
     _ = model;
     _ = layout;
     _ = serial;
+    _ = identity;
 }

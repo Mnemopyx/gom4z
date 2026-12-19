@@ -36,14 +36,30 @@ const model = @import("model.zig");
 const Registry = model.Registry;
 const Header = model.Header;
 const TypeId = model.TypeId;
-const Visit = Registry.Visit;
+const identity = @import("identity.zig");
+const Identity = identity.Identity;
 
 pub const version = 1;
 
 pub const WriteError = std.Io.Writer.Error || Allocator.Error;
 
+pub const WriteOptions = struct {
+    /// Records the ID of each object that has one in this table.
+    identity: ?*const Identity = null,
+};
+
+pub const ReadOptions = struct {
+    /// Gives each object read with an ID that ID in this table.
+    identity: ?*Identity = null,
+};
+
 /// Writes the objects reachable from `roots` (through `Ref`s) to `w`.
 pub fn write(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer) WriteError!void {
+    return writeWith(r, al, roots, w, .{});
+}
+
+/// `write`, with options (the identity layer's IDs).
+pub fn writeWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer, opts: WriteOptions) WriteError!void {
     var order: std.ArrayList(*Header) = .empty;
     defer order.deinit(al);
     var index: std.AutoHashMapUnmanaged(*Header, u32) = .empty;
@@ -85,6 +101,10 @@ pub fn write(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.
         try s.beginObject();
         try s.objectField("class");
         try s.write(r.qualifiedName(o.type, &nb));
+        if (opts.identity) |ids| if (ids.idOf(o)) |id| {
+            try s.objectField("id");
+            try s.write(&id.hex());
+        };
         try s.objectField("parts");
         try s.beginObject();
         var cb: [32]TypeId = undefined;
@@ -131,7 +151,8 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: *const std.Auto
         .@"enum" => |e| {
             const tag = r.get(e.tag).?;
             const v = loadInt(bytes[0..tag.size], tag.type.int);
-            if (e.nameOf(@intCast(v))) |n| try s.write(n) else try s.print("{d}", .{v});
+            const name = if (std.math.cast(i64, v)) |x| e.nameOf(x) else null;
+            if (name) |n| try s.write(n) else try s.print("{d}", .{v});
         },
         .@"struct" => |st| {
             try s.beginObject();
@@ -218,7 +239,7 @@ fn storeFloat(b: [*]u8, bits: u16, v: f64) void {
 
 // ------------------------------------------------------------- reading
 
-pub const ReadError = model.Error || std.json.ParseError(std.json.Scanner) || error{ BadFile, UnknownClass };
+pub const ReadError = model.Error || identity.Error || std.json.ParseError(std.json.Scanner) || error{ BadFile, UnknownClass };
 
 /// What `read` made: every object in file order, the roots among them.
 pub const Tree = struct {
@@ -238,6 +259,11 @@ pub const Tree = struct {
 /// memory their slices (strings, lists) need comes from `data`, which the
 /// caller keeps as long as the objects (an arena, say).
 pub fn read(r: *Registry, al: Allocator, data: Allocator, text: []const u8) ReadError!Tree {
+    return readWith(r, al, data, text, .{});
+}
+
+/// `read`, with options (the identity layer's IDs).
+pub fn readWith(r: *Registry, al: Allocator, data: Allocator, text: []const u8, opts: ReadOptions) ReadError!Tree {
     var arena: std.heap.ArenaAllocator = .init(al);
     defer arena.deinit();
     const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{});
@@ -260,6 +286,10 @@ pub fn read(r: *Registry, al: Allocator, data: Allocator, text: []const u8) Read
         const t = byQualifiedName(r, cls.string) orelse return error.UnknownClass;
         out[made] = try r.create(al, t);
         made += 1;
+        if (opts.identity) |ids| if (o.get("id")) |iv| {
+            const id = if (iv == .string) identity.Id.parse(iv.string) orelse return error.BadFile else return error.BadFile;
+            try ids.assign(al, out[made - 1], id);
+        };
     }
     const ctx: Ctx = .{ .r = r, .data = data, .objects = out };
     var nb: [256]u8 = undefined;
