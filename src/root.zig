@@ -15,7 +15,12 @@ pub const Ref = model.Ref;
 pub const isClass = model.isClass;
 pub const Instance = model.Instance;
 pub const layoutOf = model.layoutOf;
+/// Layout rules (sizes and alignments as Zig lays types out), checked
+/// against `@sizeOf` / `@alignOf` / `@offsetOf`.
+pub const layout = @import("layout.zig");
+pub const Layout = layout.Layout;
 
 test {
     _ = model;
+    _ = layout;
 }

@@ -75,6 +75,15 @@ A `Registry` (the type table) holds one `Info` per `TypeId`; a `TypeId` is an in
 
 **Fields** record a name, a type, an offset (from `@offsetOf`) and notes. Notes record what the type alone can’t say. The base model has one note, `unsaved`: the field is never saved and is rebuilt on reading. The identity layer (under References) adds its own note, `id_of`, for a field that holds a stable ID naming an object of some class.
 
+## Layout: run-time sizeOf, checked against Zig
+
+Mnemopyx, 19 Dec: “With Zig `@sizeOf` a builtin, we can have a runtime `sizeOf()` and compare the two for native Zig types.”
+
+- **The rules** (`src/layout.zig`). A type’s size and alignment are worked out from what it is made of, the way the Zig compiler lays it out. This covers integers, floats, enums, arrays (sentinels included), pointers and slices, optionals (a pointer or slice uses the null address; anything else gets a flag byte), structs from their field offsets, tagged unions (the tag goes before the payload when it is at least as aligned, after it otherwise), and classes (the header, then each part at its own alignment). Only the target’s constants come from the compiler: pointer size, the alignment of 64-bit and wider integers and floats, and the sizes of `f80` and `f128`.
+- **At compile time.** Every native type the registry takes in passes `layout.check(T)`, which refuses to compile if the rules and `@sizeOf` / `@alignOf` disagree. A new target or a new Zig therefore shows up as a compile error, not as wrong offsets at run time. The checks pass on x86-64, aarch64, 32-bit x86 (where `u64` and `f64` align to 4), 32-bit ARM, RISC-V, PowerPC, Windows and wasm32.
+- **At run time.** `Registry.sizeOf(t)`, `alignOf(t)` and `offsetOf(t, name)` work these out from the type table alone. `offsetOf` on a class counts from the object’s start, including its part’s offset. Types defined at run time have nothing else to go on. Debug builds compare each Zig type and class with `@sizeOf`, `@alignOf` and `layoutOf(C)` as it is taken in, and panic on any difference. `checkLayouts()` compares the whole table and counts the differences. The tests compare `sizeOf`, `alignOf` and `offsetOf` with the builtins for every kind of type.
+- **Where the rules can’t say,** the size the type was given is kept: packed structs and unions (sized in bits), untagged unions in safe builds (they carry a hidden safety tag), opaque types and namespaces.
+
 ## Objects and memory
 
 An object is one block. It starts with a header holding its `TypeId`, followed by one part per class from the root class down. Each part starts at its base class’s end, aligned to the part’s own alignment.
@@ -251,6 +260,8 @@ The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the de
 | 241a54e | `layoutOf`, `Instance`: objects as plain structs |
 | f9b9d0d | debug escape checks |
 | a44d696 | `pub const class` tag; terms |
+| gom4z c559790 | `Kind` renamed `Type`, `Info.kind` renamed `Info.type` |
+| gom4z (this) | layout rules, run-time `sizeOf` / `alignOf` / `offsetOf`, checked against Zig’s builtins |
 
 **What “identity is a layer” means for Graven** (design, nothing changed yet):
 

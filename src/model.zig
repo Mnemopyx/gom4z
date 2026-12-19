@@ -43,6 +43,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
+const rules = @import("layout.zig");
+const log = std.log.scoped(.gom);
+pub const Layout = rules.Layout;
 
 /// A type's index in its `Registry`.
 pub const TypeId = enum(u32) {
@@ -188,7 +191,8 @@ pub const Optional = struct {
     some: ?*const fn (*anyopaque) ?*anyopaque,
 };
 
-pub const Array = struct { child: TypeId, len: u32 };
+/// `len` elements; a sentinel's place after them when `sentinel`.
+pub const Array = struct { child: TypeId, len: u32, sentinel: bool = false };
 
 pub const Pointer = struct {
     child: TypeId,
@@ -325,6 +329,7 @@ pub const Registry = struct {
     pub fn zigType(r: *Registry, al: Allocator, comptime T: type) Error!TypeId {
         if (r.zig.get(zigKey(T))) |t| return t;
         if (comptime isClass(T)) return r.class(al, T);
+        comptime rules.check(T);
         const info = @typeInfo(T);
         const size: u32 = if (comptime hasSize(T)) @sizeOf(T) else 0;
         const alignment: Alignment = if (comptime hasSize(T)) .of(T) else .@"1";
@@ -361,7 +366,7 @@ pub const Registry = struct {
                 } };
             },
             .optional => |o| .{ .optional = .{ .child = try r.zigType(al, o.child), .some = &OptionalAccessOf(T).some } },
-            .array => |a| .{ .array = .{ .child = try r.zigType(al, a.child), .len = a.len } },
+            .array => |a| .{ .array = .{ .child = try r.zigType(al, a.child), .len = a.len, .sentinel = a.sentinel_ptr != null } },
             .pointer => |p| .{ .pointer = .{
                 .child = if (comptime hasSize(p.child)) try r.zigType(al, p.child) else .none,
                 .size = p.size,
@@ -371,6 +376,7 @@ pub const Registry = struct {
         };
         r.infos.items[t.index()].type = ty;
         r.infos.items[t.index()].holds_refs = r.holdsRefs(ty);
+        if (checks and comptime rules.knows(T)) r.expectLayout(t, .{ .size = @sizeOf(T), .alignment = @alignOf(T) });
         return t;
     }
 
@@ -426,6 +432,11 @@ pub const Registry = struct {
         r.infos.items[part_t.index()].type = pk;
         r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
         r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);
+        if (checks) {
+            r.expectLayout(part_t, .{ .size = @sizeOf(T), .alignment = @alignOf(T) });
+            const L = comptime layoutOf(T);
+            r.expectLayout(t, .{ .size = L.size, .alignment = L.alignment });
+        }
         return t;
     }
 
@@ -468,6 +479,113 @@ pub const Registry = struct {
         });
         try r.enterName(al, scope, name, t);
         return t;
+    }
+
+    // ---------------------------------------------------------- layout
+
+    /// Type `t`'s size and alignment worked out from the type table alone,
+    /// by the rules the Zig compiler lays types out by (`layout.zig`): a
+    /// run-time `@sizeOf` / `@alignOf` (Mnemopyx, 2026-12-19). For a Zig
+    /// type it equals Zig's own (checked at compile time as it is taken
+    /// in, and again here in debug builds); where the rules cannot say
+    /// (packed, untagged in safe builds, opaque), the size it was given.
+    pub fn layout(r: *const Registry, t: TypeId) ?Layout {
+        const inf = r.get(t) orelse return null;
+        const given: Layout = .{ .size = inf.size, .alignment = inf.alignment.toByteUnits() };
+        return switch (inf.type) {
+            .void => rules.zero,
+            .bool => rules.bool,
+            .int => |i| rules.int(i.bits),
+            .float => |bits| rules.float(bits),
+            .@"enum" => |e| r.layout(e.tag),
+            .array => |a| rules.array(r.layout(a.child) orelse return null, a.len, a.sentinel),
+            .pointer => |p| if (p.size == .slice) rules.slice else rules.pointer,
+            .optional => |o| rules.optional(r.layout(o.child) orelse return null, switch (r.get(o.child).?.type) {
+                .pointer => true,
+                else => false,
+            }),
+            .ref => rules.optional(rules.pointer, true),
+            .@"struct" => |s| blk: {
+                var at: u64 = 0;
+                var a: u64 = 1;
+                for (s.fields) |f| {
+                    const l = r.layout(f.type) orelse return null;
+                    if (l.size == 0) continue;
+                    at = @max(at, f.offset + l.size);
+                    a = @max(a, l.alignment);
+                }
+                // A packed struct's fields are bits: the size it was given.
+                if (at > given.size) break :blk given;
+                break :blk .{ .size = std.mem.alignForward(u64, at, a), .alignment = a };
+            },
+            .@"union" => |u| blk: {
+                if (u.tag == .none and checks) break :blk given;
+                var payload: u64 = 0;
+                var pa: u64 = 1;
+                for (u.fields) |f| {
+                    const l = r.layout(f.type) orelse return null;
+                    payload = @max(payload, l.size);
+                    pa = @max(pa, l.alignment);
+                }
+                const one = [_]Layout{.{ .size = payload, .alignment = pa }};
+                break :blk rules.unionOf(&one, if (u.tag != .none) r.layout(u.tag) orelse return null else null);
+            },
+            .class => |c| (rules.classOf(
+                .{ .size = @sizeOf(Header), .alignment = @alignOf(Header) },
+                if (c.parent != .none) r.layout(c.parent) orelse return null else null,
+                r.layout(c.part) orelse return null,
+            )).layout,
+            .namespace => null,
+            .@"opaque" => given,
+        };
+    }
+
+    /// Run-time `@sizeOf`: from the type table (`layout`).
+    pub fn sizeOf(r: *const Registry, t: TypeId) ?u64 {
+        return (r.layout(t) orelse return null).size;
+    }
+
+    /// Run-time `@alignOf`: from the type table (`layout`).
+    pub fn alignOf(r: *const Registry, t: TypeId) ?u64 {
+        return (r.layout(t) orelse return null).alignment;
+    }
+
+    /// Run-time `@offsetOf`: field `name` of struct `t`, or of any part of
+    /// class `t` (from the object's start: the part's offset added).
+    pub fn offsetOf(r: *const Registry, t: TypeId, name: []const u8) ?u64 {
+        const inf = r.get(t) orelse return null;
+        switch (inf.type) {
+            .@"struct" => |s| {
+                for (s.fields) |f| if (std.mem.eql(u8, f.name, name)) return f.offset;
+                return null;
+            },
+            .class => |c| {
+                if (r.offsetOf(c.part, name)) |o| return c.part_offset + o;
+                return if (c.parent != .none) r.offsetOf(c.parent, name) else null;
+            },
+            else => return null,
+        }
+    }
+
+    /// Every type whose worked-out layout differs from the size and
+    /// alignment it was given (Zig's, for a Zig type), each logged: 0 when
+    /// the table and the compiler agree.
+    pub fn checkLayouts(r: *const Registry) usize {
+        var n: usize = 0;
+        for (r.infos.items, 0..) |inf, i| {
+            if (inf.type == .namespace) continue;
+            const l = r.layout(@enumFromInt(i)) orelse continue;
+            if (l.size != inf.size or l.alignment != inf.alignment.toByteUnits()) {
+                log.warn("layout of {s}: {d} bytes aligned {d} from the table, given {d} aligned {d}", .{ inf.name, l.size, l.alignment, inf.size, inf.alignment.toByteUnits() });
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    fn expectLayout(r: *const Registry, t: TypeId, want: Layout) void {
+        const got = r.layout(t) orelse return;
+        if (!got.eql(want)) std.debug.panic("gom4z: layout of {s} from the table is {d} bytes aligned {d}; Zig's is {d} aligned {d}", .{ r.get(t).?.name, got.size, got.alignment, want.size, want.alignment });
     }
 
     // ---------------------------------------------------------- objects
@@ -1136,4 +1254,37 @@ test "debug builds catch stack escapes, at a safepoint and as the scope ends" {
     r.partAs(Frame, keeper).?.shown_in = .{};
     // Stack to an older frame's object is fine; heap to static is fine.
     try std.testing.expectEqual(@as(usize, 0), r.verify());
+}
+
+test "run-time sizeOf, alignOf and offsetOf agree with Zig's builtins" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const Mixed = struct { a: u8, b: ?u64, c: [3:0]u16, d: Shape, e: ?*Space, f: []const i24, g: f80, h: enum(u2) { x, y }, i: Ref(Space) };
+    const native = .{ u0, bool, u24, i65, f16, f128, ?u8, ?[]u8, [2]Shape, Shape, Mixed };
+    inline for (native) |T| {
+        const t = try r.zigType(al, T);
+        try std.testing.expectEqual(@as(?u64, @sizeOf(T)), r.sizeOf(t));
+        try std.testing.expectEqual(@as(?u64, @alignOf(T)), r.alignOf(t));
+    }
+    const m = r.idOf(Mixed).?;
+    inline for (@typeInfo(Mixed).@"struct".field_names) |n|
+        try std.testing.expectEqual(@as(?u64, @offsetOf(Mixed, n)), r.offsetOf(m, n));
+
+    // Classes: the table's layout is the one `layoutOf` works out at
+    // compile time (and `Instance` uses); a field's offset counts its part's.
+    const frame = try r.class(al, Frame);
+    const L = comptime layoutOf(Frame);
+    try std.testing.expectEqual(@as(?u64, L.size), r.sizeOf(frame));
+    try std.testing.expectEqual(@as(?u64, L.alignment), r.alignOf(frame));
+    try std.testing.expectEqual(@as(?u64, L.offsets[0] + @offsetOf(Space, "name")), r.offsetOf(frame, "name"));
+    try std.testing.expectEqual(@as(?u64, L.offsets[2] + @offsetOf(Frame, "home")), r.offsetOf(frame, "home"));
+
+    // A class defined at run time gets the same rules.
+    const f64_t = try r.zigType(al, f64);
+    const ext = try r.defineClass(al, "Ext", .none, frame, &.{.{ .name = "w", .type = f64_t, .offset = 0 }}, 8, .of(f64));
+    try std.testing.expectEqual(@as(?u64, std.mem.alignForward(u64, std.mem.alignForward(u64, L.size, 8) + 8, L.alignment)), r.sizeOf(ext));
+    try std.testing.expectEqual(@as(?u64, std.mem.alignForward(u64, L.size, 8)), r.offsetOf(ext, "w"));
+
+    try std.testing.expectEqual(@as(usize, 0), r.checkLayouts());
 }
