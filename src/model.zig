@@ -1,33 +1,45 @@
-//! Typed objects with single inheritance (Mnemopyx, 2026-12-19: "inheritance
-//! polymorphism where the initial struct is fields in the base class and
-//! this may be extended in memory by adding contiguous structs for each
-//! inheriting class. Single-inheritance only." And: "Each instance struct
-//! needs to store a type-id that may reference into type definitions. So
-//! the size of each object is recorded per-type, not per-instance,
-//! consistent with static typing.")
+//! The Graven Object Model's type information (Mnemopyx, 2026-12-19): a
+//! run-time type system for Zig, opt-in, single inheritance.
 //!
-//! An instance is one block: a `Header` holding its `TypeId`, then one part
-//! per class from the root down, each part a plain struct at the offset its
-//! class's definition records. Nothing about size or layout is stored in
-//! the instance: the type ID leads to the `TypeDef`, which holds the
-//! instance's size and alignment and each part's offset. A pointer to the
-//! header is the object handle (`*Header`); every class sees its own part
-//! through `part`, and any ancestor's part the same way, at no cost.
+//! - **One type table.** Every type the system knows has an `Info` at its
+//!   `TypeId` (an index): primitives, enums, structs, unions, optionals,
+//!   arrays, pointers and slices, typed references, and classes. Size and
+//!   alignment are per type, never per instance.
+//! - **Classes.** A class is a tagged Zig struct (its own *part*) and,
+//!   optionally, the class it extends. An instance is one block: a
+//!   `Header` holding its `TypeId`, then each class's part from the root
+//!   down, each exactly its Zig struct as the compiler laid it out, at the
+//!   offset the class records.
+//! - **Opt-in from Zig.** A struct joins by declaring itself:
+//!   `pub const object = .{ .name = "Canvas", .extends = Space };` (both
+//!   optional), and may add field notes:
+//!   `pub const fields = .{ .draft = .unsaved, .space = .{ .id_of = Space } };`.
+//!   Everything else stays plain Zig and pays nothing.
+//! - **Run-time types.** `defineClass` adds a class from a field list (an
+//!   extension's), extending a Zig class or another run-time one.
+//! - **References.** `Ref(C)` is a typed reference to an object of class
+//!   `C` (or one extending it); an `Id` field may be noted as naming one
+//!   (`.id_of`). Each type knows whether it holds references
+//!   (`holds_refs`), so walks skip what cannot: the pointer map.
+//! - **Scoped names.** Classes and namespaces are named within a scope
+//!   (`.none`: the root); `lookup(scope, name)`, `qualifiedName`.
+//! - **Inspection.** `walk` visits every field of an object (or any value)
+//!   by name and type; `eachRef` every reference it holds.
 //!
-//! Types are defined at run time (`define`, with a part's size and
-//! alignment), so an extension may add a class to a chain Graven defines;
-//! Zig code defines them from a struct (`defineStruct`) and reads parts
-//! typed (`partAs`). A type is never removed and its ID never reused while
-//! the store lives; definitions are made before instances of them.
+//! Depends on nothing but `std`: meant to become its own library.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 
-/// A type's index in its `Types`.
+/// A type's index in its `Registry`.
 pub const TypeId = enum(u32) {
     none = std.math.maxInt(u32),
     _,
+
+    pub fn index(t: TypeId) usize {
+        return @intFromEnum(t);
+    }
 };
 
 /// The start of every instance: what it is.
@@ -35,188 +47,812 @@ pub const Header = extern struct {
     type: TypeId,
 };
 
-pub const TypeDef = struct {
+/// A typed reference to an object of class `C`, or of a class extending
+/// it; null for none.
+pub fn Ref(comptime C: type) type {
+    return struct {
+        obj: ?*Header = null,
+        pub const gom_ref_target = C;
+    };
+}
+
+pub const Info = struct {
+    /// Its own name (a class's or namespace's is unique in its scope; a
+    /// value type's is for display only).
     name: []const u8,
+    /// The namespace or class whose scope holds the name; `.none`: root.
+    scope: TypeId = .none,
+    size: u32,
+    alignment: Alignment,
+    /// Whether a value of it can hold a reference (`Ref`, or an ID noted
+    /// as naming an object), directly or inside: walks skip it if not.
+    holds_refs: bool = false,
+    kind: Kind,
+};
+
+pub const Kind = union(enum) {
+    void,
+    bool,
+    int: Int,
+    float: u16,
+    @"enum": Enum,
+    @"struct": Struct,
+    @"union": Union,
+    optional: Optional,
+    array: Array,
+    pointer: Pointer,
+    ref: TypeId,
+    class: Class,
+    /// A scope for names only (an extension's).
+    namespace,
+    /// Known by size alone (a function pointer, an opaque type).
+    @"opaque",
+};
+
+pub const Int = struct { signedness: std.builtin.Signedness, bits: u16 };
+
+pub const Enum = struct {
+    tag: TypeId,
+    names: []const []const u8,
+    values: []const i64,
+
+    pub fn nameOf(e: Enum, v: i64) ?[]const u8 {
+        for (e.values, e.names) |x, n| if (x == v) return n;
+        return null;
+    }
+};
+
+pub const Field = struct {
+    name: []const u8,
+    type: TypeId,
+    /// From the start of the struct (`@offsetOf`); 0 in a union, whose
+    /// payload is reached through its access functions.
+    offset: u32,
+    notes: Notes = .{},
+};
+
+/// What a field's type alone cannot say.
+pub const Notes = struct {
+    /// Never saved (made again on reading).
+    unsaved: bool = false,
+    /// An ID naming an object of this class (`.none`: not a reference).
+    id_of: TypeId = .none,
+};
+
+pub const Struct = struct { fields: []const Field };
+
+pub const Union = struct {
+    /// The tag's type; `.none` for an untagged union (its payload unknown).
+    tag: TypeId,
+    fields: []const Field,
+    access: ?*const UnionAccess,
+};
+
+/// Comptime-made functions reaching a tagged union's active field.
+pub const UnionAccess = struct {
+    active: *const fn (*const anyopaque) u32,
+    payload: *const fn (*anyopaque) *anyopaque,
+};
+
+pub const Optional = struct {
+    child: TypeId,
+    /// The payload when there is one; null for a type defined at run time.
+    some: ?*const fn (*anyopaque) ?*anyopaque,
+};
+
+pub const Array = struct { child: TypeId, len: u32 };
+
+pub const Pointer = struct {
+    child: TypeId,
+    size: std.builtin.Type.Pointer.Size,
+    is_const: bool,
+};
+
+pub const Class = struct {
     /// The class it extends; `.none` for a root.
     parent: TypeId,
     /// Classes above it (0 for a root).
     depth: u16,
-    /// Where its own part starts in an instance, and its size.
+    /// Its own part's type (a struct) and where the part starts.
+    part: TypeId,
     part_offset: u32,
-    part_size: u32,
-    /// The whole instance: its size and alignment.
-    size: u32,
-    alignment: Alignment,
 };
 
-pub const Types = struct {
-    defs: std.ArrayList(TypeDef) = .empty,
+/// A field of a class's own part, for `defineClass` (an offset within the
+/// part).
+pub const FieldDef = Field;
 
-    pub const Error = Allocator.Error || error{ NoSuchType, TooLarge };
+pub const Error = Allocator.Error || error{ NoSuchType, NotAClass, Duplicate, TooLarge };
 
-    pub fn deinit(ts: *Types, gpa: Allocator) void {
-        for (ts.defs.items) |d| gpa.free(d.name);
-        ts.defs.deinit(gpa);
+pub const Registry = struct {
+    infos: std.ArrayList(Info) = .empty,
+    /// Zig types already in the table, by a per-type key.
+    zig: std.AutoHashMapUnmanaged(usize, TypeId) = .empty,
+    /// Named types (classes, namespaces) by scope and name.
+    names: std.StringHashMapUnmanaged(TypeId) = .empty,
+
+    pub fn deinit(r: *Registry, al: Allocator) void {
+        for (r.infos.items) |inf| {
+            switch (inf.kind) {
+                .@"struct" => |s| al.free(s.fields),
+                .@"union" => |u| al.free(u.fields),
+                else => {},
+            }
+        }
+        var it = r.names.keyIterator();
+        while (it.next()) |k| al.free(k.*);
+        r.infos.deinit(al);
+        r.zig.deinit(al);
+        r.names.deinit(al);
     }
 
-    pub fn get(ts: *const Types, t: TypeId) ?*const TypeDef {
-        const i = @intFromEnum(t);
-        return if (i < ts.defs.items.len) &ts.defs.items[i] else null;
+    pub fn get(r: *const Registry, t: TypeId) ?*const Info {
+        return if (t.index() < r.infos.items.len) &r.infos.items[t.index()] else null;
     }
 
-    /// A new class `name` extending `parent` (`.none`: a root) with an own
-    /// part of `part_size` bytes aligned to `part_align`.
-    pub fn define(ts: *Types, gpa: Allocator, name: []const u8, parent: TypeId, part_size: usize, part_align: Alignment) Error!TypeId {
+    fn add(r: *Registry, al: Allocator, inf: Info) Allocator.Error!TypeId {
+        try r.infos.append(al, inf);
+        return @enumFromInt(r.infos.items.len - 1);
+    }
+
+    fn nameKey(buf: []u8, scope: TypeId, name: []const u8) []const u8 {
+        return std.fmt.bufPrint(buf, "{d}\x00{s}", .{ @intFromEnum(scope), name }) catch name;
+    }
+
+    fn enterName(r: *Registry, al: Allocator, scope: TypeId, name: []const u8, t: TypeId) Error!void {
+        var b: [256]u8 = undefined;
+        const k = nameKey(&b, scope, name);
+        if (r.names.contains(k)) return error.Duplicate;
+        try r.names.put(al, try al.dupe(u8, k), t);
+    }
+
+    /// The class or namespace `name` in `scope`.
+    pub fn lookup(r: *const Registry, scope: TypeId, name: []const u8) ?TypeId {
+        var b: [256]u8 = undefined;
+        return r.names.get(nameKey(&b, scope, name));
+    }
+
+    /// `name` looked up from `scope` outward to the root, as a compiler's
+    /// scope chain.
+    pub fn resolve(r: *const Registry, scope: TypeId, name: []const u8) ?TypeId {
+        var at = scope;
+        while (true) {
+            if (r.lookup(at, name)) |t| return t;
+            if (at == .none) return null;
+            at = r.get(at).?.scope;
+        }
+    }
+
+    /// Its name with its scopes', root first (`Ext.Bin`).
+    pub fn qualifiedName(r: *const Registry, t: TypeId, buf: []u8) []const u8 {
+        var parts: [16][]const u8 = undefined;
+        var n: usize = 0;
+        var at = t;
+        while (at != .none and n < parts.len) : (n += 1) {
+            const inf = r.get(at) orelse break;
+            parts[n] = inf.name;
+            at = inf.scope;
+        }
+        var w: std.Io.Writer = .fixed(buf);
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            w.writeAll(parts[i]) catch break;
+            if (i > 0) w.writeByte('.') catch break;
+        }
+        return w.buffered();
+    }
+
+    /// A namespace for names only (an extension's), in `scope`.
+    pub fn namespace(r: *Registry, al: Allocator, scope: TypeId, name: []const u8) Error!TypeId {
+        const t = try r.add(al, .{ .name = name, .scope = scope, .size = 0, .alignment = .@"1", .kind = .namespace });
+        try r.enterName(al, scope, name, t);
+        return t;
+    }
+
+    // ------------------------------------------------- Zig types, comptime
+
+    fn zigKey(comptime T: type) usize {
+        const S = struct {
+            const _t = T;
+            var b: u8 = 0;
+        };
+        return @intFromPtr(&S.b);
+    }
+
+    /// Zig type `T`'s ID, if it is in the table.
+    pub fn idOf(r: *const Registry, comptime T: type) ?TypeId {
+        return r.zig.get(zigKey(T));
+    }
+
+    /// Zig type `T` in the table (and every type it is made of): its ID. A
+    /// tagged struct comes in as a class.
+    pub fn zigType(r: *Registry, al: Allocator, comptime T: type) Error!TypeId {
+        if (r.zig.get(zigKey(T))) |t| return t;
+        if (comptime isClass(T)) return r.class(al, T);
+        const info = @typeInfo(T);
+        const size: u32 = if (comptime hasSize(T)) @sizeOf(T) else 0;
+        const alignment: Alignment = if (comptime hasSize(T)) .of(T) else .@"1";
+        // Its place first, so a type reached again through a pointer finds it.
+        const t = try r.add(al, .{ .name = shortName(T), .size = size, .alignment = alignment, .kind = .@"opaque" });
+        try r.zig.put(al, zigKey(T), t);
+        const kind: Kind = switch (info) {
+            .void => .void,
+            .bool => .bool,
+            .int => |i| .{ .int = .{ .signedness = i.signedness, .bits = i.bits } },
+            .float => |f| .{ .float = f.bits },
+            .@"enum" => |e| .{ .@"enum" = .{
+                .tag = try r.zigType(al, e.tag_type),
+                .names = &EnumNames(T).names,
+                .values = &EnumNames(T).values,
+            } },
+            .@"struct" => |s| blk: {
+                if (comptime @hasDecl(T, "gom_ref_target")) break :blk .{ .ref = try r.zigType(al, T.gom_ref_target) };
+                const fields = try al.alloc(Field, s.field_names.len);
+                inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
+                    fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
+                }
+                break :blk .{ .@"struct" = .{ .fields = fields } };
+            },
+            .@"union" => |u| blk: {
+                const fields = try al.alloc(Field, u.field_names.len);
+                inline for (u.field_names, u.field_types, 0..) |fname, ftype, i| {
+                    fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = 0 };
+                }
+                break :blk .{ .@"union" = .{
+                    .tag = if (u.tag_type) |Tag| try r.zigType(al, Tag) else .none,
+                    .fields = fields,
+                    .access = if (u.tag_type != null) &UnionAccessOf(T).access else null,
+                } };
+            },
+            .optional => |o| .{ .optional = .{ .child = try r.zigType(al, o.child), .some = &OptionalAccessOf(T).some } },
+            .array => |a| .{ .array = .{ .child = try r.zigType(al, a.child), .len = a.len } },
+            .pointer => |p| .{ .pointer = .{
+                .child = if (comptime hasSize(p.child)) try r.zigType(al, p.child) else .none,
+                .size = p.size,
+                .is_const = p.attrs.@"const",
+            } },
+            else => .@"opaque",
+        };
+        r.infos.items[t.index()].kind = kind;
+        r.infos.items[t.index()].holds_refs = r.holdsRefs(kind);
+        return t;
+    }
+
+    fn holdsRefs(r: *const Registry, kind: Kind) bool {
+        return switch (kind) {
+            .ref => true,
+            .@"struct" => |s| for (s.fields) |f| {
+                if (f.notes.id_of != .none or r.get(f.type).?.holds_refs) break true;
+            } else false,
+            .@"union" => |u| for (u.fields) |f| {
+                if (r.get(f.type).?.holds_refs) break true;
+            } else false,
+            .optional => |o| r.get(o.child).?.holds_refs,
+            .array => |a| r.get(a.child).?.holds_refs,
+            // Only slices are walked: a single pointer may point anywhere.
+            .pointer => |p| p.size == .slice and p.child != .none and r.get(p.child).?.holds_refs,
+            .class => |c| r.get(c.part).?.holds_refs or (c.parent != .none and r.get(c.parent).?.holds_refs),
+            else => false,
+        };
+    }
+
+    fn notesOf(r: *Registry, al: Allocator, comptime T: type, comptime fname: []const u8) Error!Notes {
+        if (comptime !@hasDecl(T, "fields")) return .{};
+        if (comptime !@hasField(@TypeOf(T.fields), fname)) return .{};
+        const n = @field(T.fields, fname);
+        if (comptime @TypeOf(n) == @TypeOf(.enum_literal)) {
+            if (comptime n == .unsaved) return .{ .unsaved = true };
+            @compileError("unknown field note ." ++ @tagName(n) ++ " on " ++ @typeName(T) ++ "." ++ fname);
+        }
+        var out: Notes = .{};
+        if (comptime @hasField(@TypeOf(n), "unsaved")) out.unsaved = n.unsaved;
+        if (comptime @hasField(@TypeOf(n), "id_of")) out.id_of = try r.class(al, n.id_of);
+        return out;
+    }
+
+    /// A tagged Zig struct (and the classes above it) as a class.
+    pub fn class(r: *Registry, al: Allocator, comptime T: type) Error!TypeId {
+        comptime if (!isClass(T)) @compileError(@typeName(T) ++ " is not tagged: add `pub const object = .{};`");
+        if (r.zig.get(zigKey(T))) |t| return t;
+        const tag = T.object;
+        const parent: TypeId = if (comptime @hasField(@TypeOf(tag), "extends")) try r.class(al, tag.extends) else .none;
+        const name: []const u8 = if (comptime @hasField(@TypeOf(tag), "name")) tag.name else comptime shortName(T);
+        // The part: T as a plain struct, described but not named.
+        const part_t = try r.add(al, .{ .name = name, .size = @sizeOf(T), .alignment = .of(T), .kind = .@"opaque" });
+        const t = try r.placeClass(al, name, .none, parent, part_t, @sizeOf(T), .of(T));
+        try r.zig.put(al, zigKey(T), t);
+        const s = @typeInfo(T).@"struct";
+        const fields = try al.alloc(Field, s.field_names.len);
+        inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
+            fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
+        }
+        const pk: Kind = .{ .@"struct" = .{ .fields = fields } };
+        r.infos.items[part_t.index()].kind = pk;
+        r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
+        r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].kind);
+        return t;
+    }
+
+    /// A class defined at run time (an extension's), extending `parent`
+    /// (`.none`: a root), its own part `fields` (offsets within the part)
+    /// of `part_size` bytes aligned to `part_align`, named in `scope`.
+    pub fn defineClass(r: *Registry, al: Allocator, name: []const u8, scope: TypeId, parent: TypeId, fields: []const FieldDef, part_size: usize, part_align: Alignment) Error!TypeId {
+        if (parent != .none and (r.get(parent) orelse return error.NoSuchType).kind != .class) return error.NotAClass;
+        for (fields) |f| if (r.get(f.type) == null or f.offset + r.get(f.type).?.size > part_size) return error.NoSuchType;
+        const owned = try al.dupe(Field, fields);
+        errdefer al.free(owned);
+        const pk: Kind = .{ .@"struct" = .{ .fields = owned } };
+        const part_t = try r.add(al, .{ .name = name, .size = std.math.cast(u32, part_size) orelse return error.TooLarge, .alignment = part_align, .kind = pk });
+        r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
+        const t = try r.placeClass(al, name, scope, parent, part_t, part_size, part_align);
+        r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].kind);
+        return t;
+    }
+
+    fn placeClass(r: *Registry, al: Allocator, name: []const u8, scope: TypeId, parent: TypeId, part_t: TypeId, part_size: usize, part_align: Alignment) Error!TypeId {
         var base_end: usize = @sizeOf(Header);
         var alignment: Alignment = .of(Header);
         var depth: u16 = 0;
         if (parent != .none) {
-            const p = ts.get(parent) orelse return error.NoSuchType;
+            const p = r.get(parent).?;
             base_end = p.size;
             alignment = p.alignment;
-            depth = p.depth + 1;
+            depth = p.kind.class.depth + 1;
         }
         const offset = part_align.forward(base_end);
         alignment = alignment.max(part_align);
         const size = alignment.forward(offset + part_size);
         if (size > std.math.maxInt(u32)) return error.TooLarge;
-        const owned = try gpa.dupe(u8, name);
-        errdefer gpa.free(owned);
-        try ts.defs.append(gpa, .{
-            .name = owned,
-            .parent = parent,
-            .depth = depth,
-            .part_offset = @intCast(offset),
-            .part_size = @intCast(part_size),
+        const t = try r.add(al, .{
+            .name = name,
+            .scope = scope,
             .size = @intCast(size),
             .alignment = alignment,
+            .kind = .{ .class = .{ .parent = parent, .depth = depth, .part = part_t, .part_offset = @intCast(offset) } },
         });
-        return @enumFromInt(ts.defs.items.len - 1);
+        try r.enterName(al, scope, name, t);
+        return t;
     }
 
-    /// `define` with `Part` as the class's own part.
-    pub fn defineStruct(ts: *Types, gpa: Allocator, name: []const u8, parent: TypeId, comptime Part: type) Error!TypeId {
-        return ts.define(gpa, name, parent, @sizeOf(Part), .of(Part));
-    }
+    // ---------------------------------------------------------- objects
 
     /// Whether `t` is `ancestor` or extends it.
-    pub fn isA(ts: *const Types, t: TypeId, ancestor: TypeId) bool {
+    pub fn isA(r: *const Registry, t: TypeId, ancestor: TypeId) bool {
+        const want = switch ((r.get(ancestor) orelse return false).kind) {
+            .class => |c| c.depth,
+            else => return false,
+        };
         var at = t;
-        const want = (ts.get(ancestor) orelse return false).depth;
-        while (ts.get(at)) |d| {
-            if (d.depth == want) return at == ancestor;
-            if (d.depth < want) return false;
-            at = d.parent;
+        while (r.get(at)) |inf| {
+            const c = switch (inf.kind) {
+                .class => |c| c,
+                else => return false,
+            };
+            if (c.depth == want) return at == ancestor;
+            if (c.depth < want) return false;
+            at = c.parent;
         }
         return false;
     }
 
-    /// A new instance of `t`: its header set, its parts undefined (each
-    /// class sets its own through `partAs`).
-    pub fn create(ts: *const Types, gpa: Allocator, t: TypeId) Error!*Header {
-        const d = ts.get(t) orelse return error.NoSuchType;
-        const p = gpa.rawAlloc(d.size, d.alignment, @returnAddress()) orelse return error.OutOfMemory;
+    /// A new instance of class `t`: its header set, every part zeroed (each
+    /// class sets its own).
+    pub fn create(r: *const Registry, al: Allocator, t: TypeId) Error!*Header {
+        const inf = r.get(t) orelse return error.NoSuchType;
+        if (inf.kind != .class) return error.NotAClass;
+        const p = al.rawAlloc(inf.size, inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
+        @memset(p[0..inf.size], 0);
         const h: *Header = @ptrCast(@alignCast(p));
         h.* = .{ .type = t };
         return h;
     }
 
     /// Frees an instance: its size and alignment from its type.
-    pub fn destroy(ts: *const Types, gpa: Allocator, obj: *Header) void {
-        const d = ts.get(obj.type).?;
+    pub fn destroy(r: *const Registry, al: Allocator, obj: *Header) void {
+        const inf = r.get(obj.type).?;
         const p: [*]u8 = @ptrCast(obj);
-        gpa.rawFree(p[0..d.size], d.alignment, @returnAddress());
+        al.rawFree(p[0..inf.size], inf.alignment, @returnAddress());
     }
 
-    /// The bytes of class `level`'s part of `obj`, if `obj` is one.
-    pub fn part(ts: *const Types, obj: *Header, level: TypeId) ?[]u8 {
-        if (!ts.isA(obj.type, level)) return null;
-        const d = ts.get(level).?;
+    /// Class `level`'s part of `obj` as bytes, if `obj` is one.
+    pub fn part(r: *const Registry, obj: *Header, level: TypeId) ?[]u8 {
+        if (!r.isA(obj.type, level)) return null;
+        const c = r.get(level).?.kind.class;
         const p: [*]u8 = @ptrCast(obj);
-        return p[d.part_offset..][0..d.part_size];
+        return p[c.part_offset..][0..r.get(c.part).?.size];
     }
 
-    /// Class `level`'s part of `obj` as `Part` (the struct it was defined
-    /// with), if `obj` is one.
-    pub fn partAs(ts: *const Types, comptime Part: type, obj: *Header, level: TypeId) ?*Part {
-        const b = ts.part(obj, level) orelse return null;
-        std.debug.assert(b.len == @sizeOf(Part));
+    /// Class `T`'s part of `obj` (a `*T`), if `obj` is one.
+    pub fn partAs(r: *const Registry, comptime T: type, obj: *Header) ?*T {
+        const t = r.idOf(T) orelse return null;
+        const b = r.part(obj, t) orelse return null;
         return @ptrCast(@alignCast(b.ptr));
     }
 
-    /// The chain from the root to `t`, into `out` (root first).
-    pub fn chain(ts: *const Types, t: TypeId, out: []TypeId) []TypeId {
-        const n = (ts.get(t) orelse return out[0..0]).depth + 1;
+    /// The chain from the root to class `t`, into `out` (root first).
+    pub fn chain(r: *const Registry, t: TypeId, out: []TypeId) []TypeId {
+        const c = switch ((r.get(t) orelse return out[0..0]).kind) {
+            .class => |c| c,
+            else => return out[0..0],
+        };
+        const n = @min(@as(usize, c.depth) + 1, out.len);
         var at = t;
-        var i: usize = n;
+        var i: usize = c.depth + 1;
         while (i > 0) {
             i -= 1;
-            out[i] = at;
-            at = ts.get(at).?.parent;
+            if (i < n) out[i] = at;
+            at = r.get(at).?.kind.class.parent;
         }
         return out[0..n];
     }
+
+    // ------------------------------------------------------------ walks
+
+    /// One field (or element) a walk reaches.
+    pub const Visit = struct {
+        /// Its name (an element: its parent's), its type, its bytes.
+        name: []const u8,
+        type: TypeId,
+        ptr: *anyopaque,
+        depth: u16,
+        notes: Notes = .{},
+        /// The element's index in an array or slice; null for a field.
+        index: ?usize = null,
+    };
+
+    /// Visits `obj`'s parts, root first, and each field within them,
+    /// depth-first (through structs, arrays, slices, optionals and tagged
+    /// unions' active fields). `f(ctx, visit)` returns false to skip what
+    /// is inside the value visited. References are visited, not followed.
+    pub fn walk(r: *const Registry, obj: *Header, ctx: anytype, comptime f: fn (@TypeOf(ctx), Visit) bool) void {
+        var buf: [32]TypeId = undefined;
+        for (r.chain(obj.type, &buf)) |lv| {
+            const c = r.get(lv).?.kind.class;
+            const p: [*]u8 = @ptrCast(obj);
+            const v: Visit = .{ .name = r.get(lv).?.name, .type = c.part, .ptr = @ptrCast(p + c.part_offset), .depth = 0 };
+            if (f(ctx, v)) r.walkInside(v, ctx, f);
+        }
+    }
+
+    /// Visits what is inside value `v` (of a struct, array, …).
+    pub fn walkInside(r: *const Registry, v: Visit, ctx: anytype, comptime f: fn (@TypeOf(ctx), Visit) bool) void {
+        const inf = r.get(v.type) orelse return;
+        const base: [*]u8 = @ptrCast(v.ptr);
+        const d = v.depth + 1;
+        switch (inf.kind) {
+            .@"struct" => |s| for (s.fields) |fd| {
+                const x: Visit = .{ .name = fd.name, .type = fd.type, .ptr = @ptrCast(base + fd.offset), .depth = d, .notes = fd.notes };
+                if (f(ctx, x)) r.walkInside(x, ctx, f);
+            },
+            .array => |a| {
+                const sz = r.get(a.child).?.size;
+                for (0..a.len) |i| {
+                    const x: Visit = .{ .name = v.name, .type = a.child, .ptr = @ptrCast(base + i * sz), .depth = d, .index = i };
+                    if (f(ctx, x)) r.walkInside(x, ctx, f);
+                }
+            },
+            .pointer => |p| if (p.size == .slice and p.child != .none) {
+                const sl: *const []u8 = @ptrCast(@alignCast(v.ptr));
+                const sz = r.get(p.child).?.size;
+                if (sz == 0) return;
+                for (0..sl.len) |i| {
+                    const x: Visit = .{ .name = v.name, .type = p.child, .ptr = @ptrCast(sl.ptr + i * sz), .depth = d, .index = i };
+                    if (f(ctx, x)) r.walkInside(x, ctx, f);
+                }
+            },
+            .optional => |o| if (o.some) |some| if (some(v.ptr)) |pp| {
+                const x: Visit = .{ .name = v.name, .type = o.child, .ptr = pp, .depth = d };
+                if (f(ctx, x)) r.walkInside(x, ctx, f);
+            },
+            .@"union" => |u| if (u.access) |acc| {
+                const i = acc.active(v.ptr);
+                const fd = u.fields[i];
+                const x: Visit = .{ .name = fd.name, .type = fd.type, .ptr = acc.payload(v.ptr), .depth = d };
+                if (f(ctx, x)) r.walkInside(x, ctx, f);
+            },
+            else => {},
+        }
+    }
+
+    /// Each object `obj` refers to through a `Ref` (its parts, inside
+    /// whatever they hold): `f(ctx, target)`. Skips values that cannot
+    /// hold one.
+    pub fn eachRef(r: *const Registry, obj: *Header, ctx: anytype, comptime f: fn (@TypeOf(ctx), *Header) void) void {
+        const Ctx = struct {
+            r: *const Registry,
+            inner: @TypeOf(ctx),
+            fn visit(c: *const @This(), v: Visit) bool {
+                const inf = c.r.get(v.type).?;
+                if (inf.kind == .ref) {
+                    const p: *const ?*Header = @ptrCast(@alignCast(v.ptr));
+                    if (p.*) |t| f(c.inner, t);
+                    return false;
+                }
+                return inf.holds_refs;
+            }
+        };
+        const c: Ctx = .{ .r = r, .inner = ctx };
+        r.walk(obj, &c, Ctx.visit);
+    }
+
+    /// `v`'s value as text, for what is shown by name (primitives, enums,
+    /// references, slices of bytes); null for what has fields.
+    pub fn format(r: *const Registry, v: Visit, w: *std.Io.Writer) std.Io.Writer.Error!bool {
+        const inf = r.get(v.type) orelse return false;
+        switch (inf.kind) {
+            .void => try w.writeAll("{}"),
+            .bool => try w.print("{}", .{@as(*const bool, @ptrCast(v.ptr)).*}),
+            .int => |i| {
+                const n = readInt(v.ptr, i, inf.size);
+                if (v.notes.id_of != .none) try w.print("#{x}", .{@as(u128, @bitCast(n))}) else try w.print("{d}", .{n});
+            },
+            .float => |bits| switch (bits) {
+                32 => try w.print("{d}", .{@as(*const f32, @ptrCast(@alignCast(v.ptr))).*}),
+                64 => try w.print("{d}", .{@as(*const f64, @ptrCast(@alignCast(v.ptr))).*}),
+                else => try w.writeAll("(float)"),
+            },
+            .@"enum" => |e| {
+                const tag = r.get(e.tag).?;
+                const n: i64 = @truncate(readInt(v.ptr, tag.kind.int, tag.size));
+                if (e.nameOf(n)) |name| try w.print(".{s}", .{name}) else try w.print("@{d}", .{n});
+            },
+            .ref => |c| {
+                const p: *const ?*Header = @ptrCast(@alignCast(v.ptr));
+                var b: [128]u8 = undefined;
+                if (p.*) |t| try w.print("-> {s}", .{r.qualifiedName(t.type, &b)}) else try w.print("-> null ({s})", .{r.qualifiedName(c, &b)});
+            },
+            .pointer => |p| {
+                if (p.size == .slice and p.child != .none and r.get(p.child).?.kind == .int and r.get(p.child).?.size == 1) {
+                    const sl: *const []const u8 = @ptrCast(@alignCast(v.ptr));
+                    try w.print("\"{s}\"", .{sl.*});
+                } else if (p.size == .slice) {
+                    const sl: *const []const u8 = @ptrCast(@alignCast(v.ptr));
+                    try w.print("[{d}]", .{sl.len});
+                } else return false;
+            },
+            .optional => |o| {
+                if (o.some) |some| if (some(v.ptr) == null) {
+                    try w.writeAll("null");
+                    return true;
+                };
+                return false;
+            },
+            .@"opaque" => try w.writeAll("(opaque)"),
+            else => return false,
+        }
+        return true;
+    }
 };
 
-test "parts follow one another, sized by type" {
-    const gpa = std.testing.allocator;
-    var ts: Types = .{};
-    defer ts.deinit(gpa);
-    const SpacePart = struct { name: []const u8, layers: u32 };
-    const CanvasPart = struct { bound: ?[4]f64 };
-    const FramePart = struct { margin: u8 };
-    const SketchPart = struct { version: u32 };
-    const space = try ts.defineStruct(gpa, "Space", .none, SpacePart);
-    const canvas = try ts.defineStruct(gpa, "Canvas", space, CanvasPart);
-    const frame = try ts.defineStruct(gpa, "Frame", canvas, FramePart);
-    const sketch = try ts.defineStruct(gpa, "Sketch", space, SketchPart);
-
-    try std.testing.expect(ts.isA(frame, space));
-    try std.testing.expect(ts.isA(frame, canvas));
-    try std.testing.expect(!ts.isA(sketch, canvas));
-    try std.testing.expect(!ts.isA(space, frame));
-    // Parts are contiguous: each starts where its parent's ends (aligned).
-    const c = ts.get(canvas).?;
-    const f = ts.get(frame).?;
-    try std.testing.expect(f.part_offset >= c.part_offset + c.part_size);
-    try std.testing.expect(f.size >= f.part_offset + f.part_size);
-
-    // A list of base handles, each its own type.
-    const a = try ts.create(gpa, frame);
-    defer ts.destroy(gpa, a);
-    const b = try ts.create(gpa, sketch);
-    defer ts.destroy(gpa, b);
-    ts.partAs(SpacePart, a, space).?.* = .{ .name = "Frame1", .layers = 1 };
-    ts.partAs(CanvasPart, a, canvas).?.* = .{ .bound = .{ 0, 0, 120, 150 } };
-    ts.partAs(FramePart, a, frame).?.* = .{ .margin = 3 };
-    ts.partAs(SpacePart, b, space).?.* = .{ .name = "Sketch1", .layers = 1 };
-    ts.partAs(SketchPart, b, sketch).?.* = .{ .version = 7 };
-
-    const all = [_]*Header{ a, b };
-    var names: [2][]const u8 = undefined;
-    for (all, 0..) |o, i| names[i] = ts.partAs(SpacePart, o, space).?.name;
-    try std.testing.expectEqualStrings("Frame1", names[0]);
-    try std.testing.expectEqualStrings("Sketch1", names[1]);
-    try std.testing.expect(ts.partAs(CanvasPart, b, canvas) == null);
-    try std.testing.expectEqual(@as(u8, 3), ts.partAs(FramePart, a, frame).?.margin);
-    try std.testing.expectEqual(@as(u32, 7), ts.partAs(SketchPart, b, sketch).?.version);
-
-    var buf: [8]TypeId = undefined;
-    try std.testing.expectEqualSlices(TypeId, &.{ space, canvas, frame }, ts.chain(frame, &buf));
+fn readInt(p: *anyopaque, i: Int, size: u32) i128 {
+    var b: [16]u8 = @splat(0);
+    const src: [*]const u8 = @ptrCast(p);
+    @memcpy(b[0..size], src[0..size]);
+    const u = std.mem.readInt(u128, &b, .little);
+    if (i.signedness == .unsigned or i.bits == 0 or i.bits >= 128) return @bitCast(u);
+    const shift: u7 = @intCast(128 - @as(u8, @intCast(i.bits)));
+    return @as(i128, @bitCast(u << shift)) >> shift;
 }
 
-test "a class defined at run time extends a Zig one" {
-    const gpa = std.testing.allocator;
-    var ts: Types = .{};
-    defer ts.deinit(gpa);
-    const base = try ts.defineStruct(gpa, "Space", .none, struct { id: u128 });
-    // As an extension would: only a size and an alignment.
-    const ext = try ts.define(gpa, "Gridfinity bin", base, 24, .@"8");
-    const d = ts.get(ext).?;
-    try std.testing.expectEqual(@as(u32, 24), d.part_size);
-    try std.testing.expect(d.alignment.compare(.gte, .@"16"));
-    const o = try ts.create(gpa, ext);
-    defer ts.destroy(gpa, o);
-    @memset(ts.part(o, ext).?, 0xab);
-    try std.testing.expectEqual(ext, o.type);
+/// Whether `T` declares itself an object of the model.
+pub fn isClass(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "object") and !@hasDecl(T, "gom_ref_target");
+}
+
+fn hasSize(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"opaque", .@"fn", .type, .comptime_int, .comptime_float, .enum_literal, .noreturn, .undefined, .null => false,
+        else => true,
+    };
+}
+
+fn shortName(comptime T: type) []const u8 {
+    const full = @typeName(T);
+    // The last part outside brackets: `space_list.Canvas` -> `Canvas`.
+    comptime var depth = 0;
+    comptime var start = 0;
+    inline for (full, 0..) |ch, i| {
+        switch (ch) {
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => depth -= 1,
+            '.' => if (depth == 0) {
+                start = i + 1;
+            },
+            else => {},
+        }
+    }
+    return full[start..];
+}
+
+fn EnumNames(comptime T: type) type {
+    const e = @typeInfo(T).@"enum";
+    return struct {
+        const names: [e.field_names.len][]const u8 = blk: {
+            var a: [e.field_names.len][]const u8 = undefined;
+            for (e.field_names, 0..) |n, i| a[i] = n;
+            break :blk a;
+        };
+        const values: [e.field_values.len]i64 = blk: {
+            var a: [e.field_values.len]i64 = undefined;
+            for (e.field_values, 0..) |v, i| a[i] = @intCast(v);
+            break :blk a;
+        };
+    };
+}
+
+fn UnionAccessOf(comptime U: type) type {
+    const u = @typeInfo(U).@"union";
+    return struct {
+        fn active(p: *const anyopaque) u32 {
+            const x: *const U = @ptrCast(@alignCast(p));
+            const tag = std.meta.activeTag(x.*);
+            inline for (u.field_names, 0..) |n, i| {
+                if (tag == @field(u.tag_type.?, n)) return i;
+            }
+            unreachable;
+        }
+        fn payload(p: *anyopaque) *anyopaque {
+            const x: *U = @ptrCast(@alignCast(p));
+            switch (x.*) {
+                inline else => |*pl| return @ptrCast(pl),
+            }
+        }
+        const access: UnionAccess = .{ .active = active, .payload = payload };
+    };
+}
+
+fn OptionalAccessOf(comptime O: type) type {
+    return struct {
+        fn some(p: *anyopaque) ?*anyopaque {
+            const x: *O = @ptrCast(@alignCast(p));
+            if (x.*) |*v| return @ptrCast(v);
+            return null;
+        }
+    };
+}
+
+// ----------------------------------------------------------------- tests
+
+const Shape = union(enum) { circle: f64, rect: struct { w: f64, h: f64 } };
+
+const Space = struct {
+    pub const object = .{};
+    pub const fields = .{ .cache = .unsaved };
+    id: u128 = 0,
+    name: []const u8 = "",
+    cache: u32 = 0,
+};
+
+const Canvas = struct {
+    pub const object = .{ .extends = Space };
+    units: enum { mm, in } = .mm,
+    bound: ?[4]f64 = null,
+    shape: Shape = .{ .circle = 1 },
+};
+
+const Frame = struct {
+    pub const object = .{ .name = "WorkArea", .extends = Canvas };
+    pub const fields = .{ .home = .{ .id_of = Space } };
+    margin: u8 = 0,
+    home: u128 = 0,
+    shown_in: Ref(Space) = .{},
+    insets: []const Ref(Space) = &.{},
+};
+
+const Sketch = struct {
+    pub const object = .{ .extends = Space };
+    version: u32 = 0,
+};
+
+test "tagged Zig structs become classes; parts follow one another" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const frame = try r.class(al, Frame);
+    const space = r.idOf(Space).?;
+    const canvas = r.idOf(Canvas).?;
+    const sketch = try r.class(al, Sketch);
+    try std.testing.expect(r.isA(frame, space) and r.isA(frame, canvas));
+    try std.testing.expect(!r.isA(sketch, canvas));
+    try std.testing.expectEqual(frame, r.lookup(.none, "WorkArea").?);
+    try std.testing.expectEqual(canvas, r.lookup(.none, "Canvas").?);
+    // Size and offsets per type, from Zig's own layout.
+    const fc = r.get(frame).?.kind.class;
+    const cc = r.get(canvas).?.kind.class;
+    try std.testing.expect(fc.part_offset >= cc.part_offset + @sizeOf(Canvas));
+    try std.testing.expectEqual(@as(u32, @sizeOf(Frame)), r.get(fc.part).?.size);
+    const fields = r.get(fc.part).?.kind.@"struct".fields;
+    try std.testing.expectEqualStrings("home", fields[1].name);
+    try std.testing.expectEqual(@as(u32, @offsetOf(Frame, "home")), fields[1].offset);
+    try std.testing.expectEqual(space, fields[1].notes.id_of);
+    try std.testing.expect(r.get(r.idOf(Space).?).?.kind.class.part != .none);
+    try std.testing.expect(r.get(frame).?.holds_refs and !r.get(sketch).?.holds_refs);
+
+    const a = try r.create(al, frame);
+    defer r.destroy(al, a);
+    const b = try r.create(al, sketch);
+    defer r.destroy(al, b);
+    r.partAs(Space, a).?.* = .{ .id = 7, .name = "Frame1" };
+    r.partAs(Canvas, a).?.* = .{ .bound = .{ 0, 0, 120, 150 }, .shape = .{ .rect = .{ .w = 2, .h = 3 } } };
+    const refs = [_]Ref(Space){ .{ .obj = b }, .{} };
+    r.partAs(Frame, a).?.* = .{ .margin = 3, .home = 9, .shown_in = .{ .obj = b }, .insets = &refs };
+    r.partAs(Space, b).?.* = .{ .id = 8, .name = "Sketch1" };
+    try std.testing.expect(r.partAs(Canvas, b) == null);
+    try std.testing.expectEqualStrings("Frame1", r.partAs(Space, a).?.name);
+
+    // Every reference it holds, through its slice too.
+    var n: usize = 0;
+    r.eachRef(a, &n, struct {
+        fn f(c: *usize, t: *Header) void {
+            _ = t;
+            c.* += 1;
+        }
+    }.f);
+    try std.testing.expectEqual(@as(usize, 2), n);
+}
+
+test "the whole object inspected by name and type" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const frame = try r.class(al, Frame);
+    const a = try r.create(al, frame);
+    defer r.destroy(al, a);
+    r.partAs(Space, a).?.* = .{ .id = 7, .name = "Frame1" };
+    r.partAs(Canvas, a).?.* = .{ .units = .in, .bound = .{ 0, 0, 120, 150 }, .shape = .{ .rect = .{ .w = 2, .h = 3 } } };
+    r.partAs(Frame, a).?.* = .{ .margin = 3, .shown_in = .{ .obj = a } };
+    var out: std.Io.Writer.Allocating = .init(al);
+    defer out.deinit();
+    const Dump = struct {
+        r: *const Registry,
+        w: *std.Io.Writer,
+        fn visit(d: *const @This(), v: Registry.Visit) bool {
+            d.w.splatByteAll(' ', v.depth * 2) catch {};
+            if (v.index) |i| d.w.print("[{d}]", .{i}) catch {} else d.w.writeAll(v.name) catch {};
+            d.w.writeAll(if (v.notes.unsaved) " (unsaved)" else "") catch {};
+            d.w.writeAll(": ") catch {};
+            const shown = d.r.format(v, d.w) catch false;
+            d.w.writeByte('\n') catch {};
+            return !shown;
+        }
+    };
+    r.walk(a, &Dump{ .r = &r, .w = &out.writer }, Dump.visit);
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "name: \"Frame1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "cache (unsaved): 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "units: .in") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "w: 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[3]: 150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "shown_in: -> WorkArea") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "home: #") != null);
+}
+
+test "a class defined at run time extends a Zig one, named in its namespace" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const space = try r.class(al, Space);
+    const ext = try r.namespace(al, .none, "gridfinity");
+    const f64_t = try r.zigType(al, f64);
+    const ref_t = try r.zigType(al, Ref(Space));
+    const bin = try r.defineClass(al, "Bin", ext, space, &.{
+        .{ .name = "height", .type = f64_t, .offset = 0 },
+        .{ .name = "base", .type = ref_t, .offset = 8 },
+    }, 16, .@"8");
+    try std.testing.expect(r.isA(bin, space));
+    try std.testing.expectEqual(bin, r.lookup(ext, "Bin").?);
+    try std.testing.expect(r.lookup(.none, "Bin") == null);
+    try std.testing.expectEqual(space, r.resolve(ext, "Space").?);
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("gridfinity.Bin", r.qualifiedName(bin, &b));
+    try std.testing.expect(r.get(bin).?.holds_refs);
+    // Two extensions may each have a Bin.
+    const other = try r.namespace(al, .none, "other");
+    _ = try r.defineClass(al, "Bin", other, space, &.{}, 0, .@"1");
+    try std.testing.expectError(error.Duplicate, r.defineClass(al, "Bin", ext, space, &.{}, 0, .@"1"));
+    const o = try r.create(al, bin);
+    defer r.destroy(al, o);
+    @as(*f64, @ptrCast(@alignCast(r.part(o, bin).?.ptr))).* = 42;
+    try std.testing.expectEqual(bin, o.type);
 }

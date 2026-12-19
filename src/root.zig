@@ -1,9 +1,15 @@
-//! Typed objects with single inheritance (`model.zig`).
+//! The Graven Object Model: run-time type information for Zig, opt-in,
+//! single inheritance (`model.zig`).
 
 pub const model = @import("model.zig");
-pub const Types = model.Types;
+pub const Registry = model.Registry;
 pub const TypeId = model.TypeId;
 pub const Header = model.Header;
+pub const Info = model.Info;
+pub const Kind = model.Kind;
+pub const Field = model.Field;
+pub const Ref = model.Ref;
+pub const isClass = model.isClass;
 
 test {
     _ = model;
