@@ -52,7 +52,7 @@ pub const Key = struct { obj: *Header, cell: CellId };
 
 pub const CellKind = enum { state, derived, step, effect };
 
-pub const Error = Allocator.Error || error{ NoSuchType, NoSuchField, NotState, SecondWriter, ReadsOwnWrites, Cycle, WrittenByStep, NotWritable, NotInTransaction, Conflict };
+pub const Error = Allocator.Error || error{ NotConverging, NoSuchType, NoSuchField, NotState, SecondWriter, ReadsOwnWrites, Cycle, WrittenByStep, NotWritable, NotInTransaction, Conflict };
 
 /// When an effect runs at a transaction's end: `.pre` before propagation
 /// (it sees the action's writes and the previous derived values), `.post`
@@ -98,6 +98,10 @@ pub const Cell = struct {
     effect: ?*const fn (c: *Ctx, obj: *Header) anyerror!?Teardown = null,
     removed: bool = false,
     deferred: ?DeferredOps = null,
+    /// A step that opted in to iterative calculation (`.iterate`): a loop
+    /// through it is run round until its writes stop changing (by their
+    /// cutoffs), at most this many rounds; 0: loops are errors.
+    iterate_rounds: u16 = 0,
 };
 
 pub const Node = struct {
@@ -123,6 +127,10 @@ pub const Node = struct {
     job: ?*DeferredJob = null,
     /// Settled in the background: its writes wait in `staged_results`.
     staged: bool = false,
+    /// Iterating: it was read again while it was being computed.
+    loop_hit: bool = false,
+    /// Its last run changed something it writes.
+    changed_last: bool = false,
     /// Planning a concurrent propagation: its part and its place in order.
     comp: u32 = no_comp,
     order: u32 = 0,
@@ -391,6 +399,9 @@ pub const React = struct {
     /// Count of computations (derived, steps, effects) run, for tests and
     /// profiling.
     runs: u64 = 0,
+    /// The nodes being computed, outermost first (to see what a loop runs
+    /// through).
+    stack: std.ArrayList(Key) = .empty,
     /// Threads for propagation at a transaction's end (1: on the calling
     /// thread only). Independent parts of what is observed run on separate
     /// threads; the transaction's end waits for all of them (the
@@ -468,6 +479,7 @@ pub const React = struct {
         rt.objects.deinit(rt.al);
         rt.problems.deinit(rt.al);
         rt.trace.deinit(rt.al);
+        rt.stack.deinit(rt.al);
     }
 
     fn freeNode(rt: *React, n: *Node) void {
@@ -619,7 +631,8 @@ pub const React = struct {
             }
         };
         const deferred: ?DeferredOps = if (comptime @hasField(S, "deferred")) deferredOps(C, spec.deferred) else null;
-        const id = try rt.addCell(.{ .kind = .step, .class = cid, .name = spec.name, .reads = reads, .via = via, .writes = writes, .run = if (has_run) W.run else null, .deferred = deferred });
+        const rounds: u16 = if (comptime @hasField(S, "iterate")) (if (comptime @TypeOf(spec.iterate) == bool) (if (spec.iterate) 100 else 0) else spec.iterate.rounds) else 0;
+        const id = try rt.addCell(.{ .kind = .step, .class = cid, .name = spec.name, .reads = reads, .via = via, .writes = writes, .run = if (has_run) W.run else null, .deferred = deferred, .iterate_rounds = rounds });
         for (writes) |w| rt.cells.items[w].writer = id;
         rt.orderSteps(id) catch |e| {
             for (writes) |w| rt.cells.items[w].writer = null;
@@ -898,13 +911,32 @@ pub const React = struct {
     /// it, only if something it read changed.
     pub fn ensure(rt: *React, key: Key) void {
         const n = rt.nodes.get(key) orelse return;
+        // A field whose writing step is running now: reached round a loop
+        // (dirty or not, as on the first run, before anything was marked).
+        const kc = rt.cells.items[key.cell];
+        if (kc.kind == .state) if (kc.writer) |wc| {
+            const wk: Key = .{ .obj = key.obj, .cell = wc };
+            if (rt.nodes.get(wk)) |wn| if (wn.computing) {
+                if (rt.iterable(wk)) wn.loop_hit = true else rt.problem(wk, error.Cycle);
+                return;
+            };
+        };
         if (!n.dirty) return;
         if (n.computing) {
+            // A loop. Allowed only when every step on it opted in to
+            // iterative calculation: then this read sees the value from the
+            // last round, and the outer run goes round again.
+            if (rt.iterable(key)) {
+                n.loop_hit = true;
+                return;
+            }
             rt.problem(key, error.Cycle);
             return;
         }
         n.computing = true;
         defer n.computing = false;
+        rt.stack.append(rt.al, key) catch {};
+        defer _ = rt.stack.pop();
         const cell = rt.cells.items[key.cell];
         switch (cell.kind) {
             .state => {
@@ -912,24 +944,58 @@ pub const React = struct {
                 n.dirty = false;
             },
             .derived, .step => {
-                var any = !n.ran;
-                var i: usize = 0;
-                while (i < n.deps.items.len) : (i += 1) {
-                    const d = n.deps.items[i];
-                    rt.ensure(d);
-                    if (rt.nodes.get(d)) |dn| if (dn.changed_at > n.verified_at) {
-                        any = true;
-                    };
+                rt.pullOnce(n, cell);
+                if (cell.kind != .step or cell.iterate_rounds == 0 or !n.loop_hit) return;
+                // Iterating: round again while the writes change.
+                var round: u16 = 1;
+                while (n.loop_hit and n.changed_last) : (round += 1) {
+                    if (round >= cell.iterate_rounds) {
+                        rt.problem(key, error.NotConverging);
+                        break;
+                    }
+                    n.loop_hit = false;
+                    n.dirty = true;
+                    rt.markFrom(n);
+                    rt.pullOnce(n, cell);
                 }
-                if (!any) {
-                    n.dirty = false;
-                    n.verified_at = rt.now();
-                    return;
-                }
-                _ = if (cell.kind == .derived) rt.runDerived(n, cell, null) else rt.runStep(n, cell, null);
+                n.loop_hit = false;
             },
             .effect => {},
         }
+    }
+
+    fn pullOnce(rt: *React, n: *Node, cell: Cell) void {
+        var any = !n.ran;
+        var i: usize = 0;
+        while (i < n.deps.items.len) : (i += 1) {
+            const d = n.deps.items[i];
+            rt.ensure(d);
+            if (rt.nodes.get(d)) |dn| if (dn.changed_at > n.verified_at) {
+                any = true;
+            };
+        }
+        if (!any) {
+            n.dirty = false;
+            n.changed_last = false;
+            n.verified_at = rt.now();
+            return;
+        }
+        _ = if (cell.kind == .derived) rt.runDerived(n, cell, null) else rt.runStep(n, cell, null);
+    }
+
+    /// Whether a loop back to `key` runs only through steps that opted in
+    /// to iterative calculation (fields and derived values between them
+    /// are fine).
+    fn iterable(rt: *const React, key: Key) bool {
+        var i = rt.stack.items.len;
+        while (i > 0) {
+            i -= 1;
+            const k = rt.stack.items[i];
+            const c = rt.cells.items[k.cell];
+            if (c.kind == .step and c.iterate_rounds == 0) return false;
+            if (k.obj == key.obj and k.cell == key.cell) return true;
+        }
+        return false;
     }
 
     /// Runs a derived value; false if a worker must leave it to the serial
@@ -1009,7 +1075,10 @@ pub const React = struct {
                     staged = .empty;
                     n.staged = true;
                 }
-            } else rt.applyStaged(n.key.obj, staged.items, w);
+            } else {
+                n.changed_last = rt.anyDiffers(n.key.obj, staged.items);
+                rt.applyStaged(n.key.obj, staged.items, w);
+            }
         } else |e| {
             n.err = e;
             rt.problemIn(w, n.key, e);
@@ -2324,5 +2393,64 @@ test "react: idle settling brings unobserved branches up to date in the backgrou
     try f.t.destroy(b);
     try f.t.destroy(c1);
     try f.t.destroy(c2);
+    f.t.end();
+}
+
+const Loopy = struct {
+    pub const _class = .{};
+    pub const _react = .{ .state = .{ "input", "value" }, .cutoff = .{ .value = near } };
+    input: f64 = 0,
+    value: f64 = 0,
+    gain: f64 = 0.5,
+    other: model.Ref(Loopy) = .{},
+
+    fn near(a: f64, b: f64) bool {
+        return @abs(a - b) < 1e-9;
+    }
+};
+
+fn loopyStep(c: *Ctx, l: *Loopy) anyerror!void {
+    const o = try c.get(l.other.obj.?, Loopy, "value");
+    try c.set(Loopy, "value", (try c.get(c.self(), Loopy, "input")) + l.gain * o);
+}
+
+test "react: loops through steps that opt in iterate to convergence, else are flagged" {
+    var f: Fixture = .{};
+    try f.init(.{Loopy});
+    defer f.deinit();
+    try f.rt.register(Loopy);
+    const rt = &f.rt;
+    _ = try rt.step(.{ .name = "loopy", .on = Loopy, .reads = .{"input"}, .via = .{.{ "other", Loopy, "value" }}, .writes = .{"value"}, .run = loopyStep, .iterate = .{ .rounds = 200 } });
+
+    // a = 1 + b/2, b = 1 + a/2: both 2 at the fixed point.
+    f.t.begin();
+    const a = try f.t.createAs(Loopy);
+    const b = try f.t.createAs(Loopy);
+    f.r.partAs(Loopy, a).?.other = .{ .obj = b };
+    f.r.partAs(Loopy, b).?.other = .{ .obj = a };
+    try rt.set(a, Loopy, "input", 1);
+    try rt.set(b, Loopy, "input", 1);
+    f.t.end();
+    try testing.expectApproxEqAbs(@as(f64, 2), try rt.get(a, Loopy, "value"), 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 2), f.r.partAs(Loopy, b).?.value, 1e-6);
+    try testing.expect(rt.problemOf(rt.keyOf(a, Loopy, "loopy").?) == null);
+
+    // A gain over 1 never settles: flagged, the last round's values stand.
+    const sub = try rt.subscribe(a, Loopy, "value");
+    f.t.begin();
+    f.r.partAs(Loopy, a).?.gain = 2;
+    f.r.partAs(Loopy, b).?.gain = 2;
+    try rt.set(a, Loopy, "input", 3);
+    f.t.end();
+    var flagged = false;
+    for (rt.problems.items) |p| if (p.err == error.NotConverging) {
+        flagged = true;
+    };
+    try testing.expect(flagged);
+    rt.unsubscribe(sub);
+
+    f.t.begin();
+    try f.t.destroy(a);
+    try f.t.destroy(b);
     f.t.end();
 }
