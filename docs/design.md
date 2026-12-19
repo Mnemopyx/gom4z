@@ -298,12 +298,24 @@ const recalc = react.step(.{
 - **Errors.** A step returning an error flags its object with the error; its writes from that run are kept or dropped by the step’s `.on_error` (default: dropped), and propagation goes on elsewhere.
 - **Undo and saving.** Step writes are not actions: undo restores the action’s own writes and the steps run again, so the action program and undo stay whole. A field only steps write is normally `.unsaved` (it is rebuilt on open), unless saving it is cheaper than recomputing (a solved sketch); then the step must be deterministic.
 
+### Direction, subscribers and push-pull
+
+**Direction** (Mnemopyx, 2026-12-19): references point *upstream*, toward the `$state` fields a value depends on; state changes propagate *downstream*, toward the subscribers interested in them. “Upstream of X” is what X reads; “downstream of X” is what reads X. The rest of this design uses the words only this way.
+
+**Push-pull** (Mnemopyx, 2026-12-19: where no active subscriber is downstream of a state update, propagation along that path may be deferred until requested). This is the model of Svelte 5 and signals libraries:
+
+- **Push:** at the transaction’s end a write only marks what is downstream of it dirty.
+- **Pull:** only paths reaching an active subscriber recompute at once. Everything else stays dirty until something reads it, and that read pulls just what lies upstream of it.
+- **Active subscribers** are registered with `react.subscribe(obj, field)` and dropped with the returned handle: post-update effects (while registered), a view showing an object (a visible viewport, an open sheet, a Browser row in view), and, while they run, saving, export and the verifier, which pull everything they read current first. A view scrolled away or a closed tab unsubscribes, and what only it observed stays dirty.
+- **Steps are pulled too.** A step runs at the transaction’s end only if something observed lies downstream of it; otherwise it runs when a read reaches it. Its declared writes keep it in order: reading a field a dirty step writes runs that step first.
+- **Costs:** a large subgraph no one observes costs only the marking per action. The rendezvous waits only for observed paths. Deferred steps (`.cost = .deferred`) are still started only when observed.
+
 ### The order of one safepoint
 
 1. An action writes `$state` fields: each object’s version goes up and the (object, field) pairs are logged.
-2. At the action’s end, push: derived fields over those fields are marked stale (transitively through references, stopping at boundaries), and steps that read them are queued.
-3. Queued steps run in graph order; their writes are logged and pushed like the action’s, queuing later steps.
-4. When the queue is empty the safepoint ends. Readers then pull derived fields, recomputed only where stale, stopping wherever a recomputed value equals its memo.
+2. At the action’s end, push: everything downstream of those fields (derived fields and steps, transitively, stopping at boundaries) is marked dirty. Marking recomputes nothing and is cheap.
+3. Observed pull: the dirty steps and derived fields on a path that reaches an active subscriber run now, in graph order; their writes are logged and pushed like the action’s. Dirty nodes no subscriber observes are left dirty.
+4. When every observed path has delivered, the rendezvous completes, post-update effects run and the safepoint ends. A later read of a node left dirty pulls it then, recomputing only what lies upstream of it and is dirty, stopping wherever a recomputed value equals its memo.
 
 Dependencies come from the type table, not from tracking every read: the pointer maps give references statically and `Uses` turns them around, so a change finds its dependents without a scan. The memo table is keyed by (object, field), holds the value and its inputs’ versions, and is never saved.
 
@@ -333,7 +345,7 @@ Block updates to independent parts of the model propagate on separate threads; e
 
 - **Partitioning.** At the safepoint the written (object, field) pairs are the roots. The layer walks downstream from them through the object graph and splits what it reaches into partitions: connected parts sharing no object. Partitions run on separate threads and never touch the same object. A partition too small to repay a thread (a threshold in nodes) runs on the calling thread.
 - **Scheduling.** Within a partition the (step, object) nodes form a graph in class-level step order. Each node counts its upstream nodes still to deliver; it becomes ready at zero and goes to a work-stealing pool (`std.Thread.Pool`). A node with several dirty downstream nodes fans out; one with several upstream nodes is a join.
-- **Rendezvous.** The action that made the block update is the origin: it fans out to its partitions and waits at a rendezvous until every one has delivered, so the action’s safepoint ends only when all propagation inside it has. Joins inside a partition are smaller rendezvous of the same kind: a step on a sheet that reads two other sheets runs once both have delivered.
+- **Rendezvous.** The action that made the block update is the origin: it fans out to its partitions and waits at a rendezvous until every observed path in them has delivered, so the action’s safepoint ends only when all propagation inside it has. Joins inside a partition are smaller rendezvous of the same kind: a step on a sheet that reads two other sheets runs once both have delivered.
 - **What a thread may touch.** A node writes only fields of the object it runs on, and only fields its step declares; each field has one writing step (two steps declaring the same field are refused at registration), so writes never overlap. It reads its own object, upstream nodes’ outputs (finished, ordered by the join) and fields not dirty in this safepoint (stable until it ends). A dynamic read of a dirty object not yet delivered waits for it, adding a join at run time; a wait that would close a loop is the run-time cycle and is flagged. Steps do not create or destroy objects or change references: structure changes are actions, so the graph does not change while propagation runs. Scratch memory is per thread.
 - **Safepoints and moves.** Propagation runs inside the safepoint window: no action runs, objects are not moved or compacted, and `Uses` is only read. Moves, compaction and the reverse index’s updates happen before propagation starts or after it ends. Readers (a frame being drawn, an export) see the state before the action or the state after all of it, never a partition half done.
 - **Determinism.** The result does not depend on thread timing: a node runs only when all its inputs are final, and writes are disjoint, so the values equal those of running the graph in order on one thread. Traces, problem flags and error lists are merged at the rendezvous in graph order (step order, then object index), so two runs give the same trace. A single-threaded build or target runs the same graph in that order.
