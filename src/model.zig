@@ -252,6 +252,12 @@ pub const Registry = struct {
     /// Debug builds: every object made or bound through this registry and
     /// not yet destroyed or released, for escape checks.
     live: std.AutoHashMapUnmanaged(*Header, void) = .empty,
+    /// Whether `create` and `bind` enter objects in `live` (debug builds).
+    /// Off for a registry whose objects live in arenas freed whole (never
+    /// `destroy`ed one by one), which `live` would otherwise outlast; `live`
+    /// grows with the allocator given to `create`/`bind`, so keep that the
+    /// one `deinit` is given when this is on.
+    track: bool = true,
     /// Escapes found (debug builds); each is also logged.
     escape_count: usize = 0,
     last_escape: ?Escape = null,
@@ -679,7 +685,7 @@ pub const Registry = struct {
         h.* = .{ .type = t };
         if (checks) {
             h.segment = .heap;
-            try r.live.put(al, h, {});
+            if (r.track) try r.live.put(al, h, {});
         }
         return h;
     }
@@ -1017,7 +1023,7 @@ pub fn Instance(comptime C: type) type {
             i.header().type = r.idOf(C).?;
             if (checks) {
                 i.header().segment = segment;
-                try r.live.put(al, i.header(), {});
+                if (r.track) try r.live.put(al, i.header(), {});
             }
         }
 
