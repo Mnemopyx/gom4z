@@ -162,9 +162,11 @@ fn nativeOf(comptime T: type) ?Layout {
             .@"struct" => |s| blk: {
                 var offsets: [s.field_names.len]u64 = undefined;
                 var fields: [s.field_names.len]Layout = undefined;
-                for (s.field_names, s.field_types, 0..) |n, t, i| {
+                for (s.field_names, s.field_types, s.field_attrs, 0..) |n, t, at, i| {
                     offsets[i] = if (@sizeOf(t) == 0) 0 else @offsetOf(T, n);
                     fields[i] = zig(t);
+                    // A field aligned explicitly (`x: u8 align(4)`).
+                    if (at.@"align") |a| fields[i].alignment = @max(fields[i].alignment, a);
                 }
                 break :blk structOf(&offsets, &fields);
             },
@@ -192,11 +194,12 @@ test "the rules agree with Zig" {
     const S = struct { a: u8, b: u64, c: u16, d: void, e: [3]u8 };
     const U = union(enum) { a: u8, b: u64, c: [3]u16 };
     const W = union(enum(u64)) { a: u8, b: u16 };
+    const A = struct { a: u8 align(4) };
     inline for (.{
         void,             bool,            u0,          u1,           u7,             u8,             u24,       i33,   u64,  u65,  u128, u200,
         f16,              f32,             f64,         f80,          f128,           E,              S,         U,     W,    [5]u16,
         [4:0]u8,          [0]u64,          *u8,         []const u8,   [*]u32,         ?*u8,           ?[]u8,     ?u8,   ?u64, ?S,
-        ?void,            ?[3]u8,          struct {},   struct { x: f32 },
+        ?void,            ?[3]u8,          struct {},   struct { x: f32 }, A,
     }) |T| {
         check(T);
         try std.testing.expect(native(T) != null);
