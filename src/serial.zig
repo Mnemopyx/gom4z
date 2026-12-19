@@ -345,11 +345,24 @@ const Ctx = struct {
     fn initValue(c: Ctx, t: TypeId, ptr: *anyopaque) void {
         const inf = c.r.get(t).?;
         const bytes: [*]u8 = @ptrCast(ptr);
-        if (inf.type == .@"struct") if (inf.type.@"struct".defaults) |d| {
-            const src: [*]const u8 = @ptrCast(d);
-            @memcpy(bytes[0..inf.size], src[0..inf.size]);
+        if (inf.type == .@"struct") {
+            const st = inf.type.@"struct";
+            if (st.defaults) |d| {
+                const src: [*]const u8 = @ptrCast(d);
+                @memcpy(bytes[0..inf.size], src[0..inf.size]);
+                return;
+            }
+            // Field by field: a field's own default, else its type's.
+            @memset(bytes[0..inf.size], 0);
+            for (st.fields) |f| {
+                const fs = c.r.get(f.type).?.size;
+                if (f.default) |d| {
+                    const src: [*]const u8 = @ptrCast(d);
+                    @memcpy(bytes[f.offset..][0..fs], src[0..fs]);
+                } else c.initValue(f.type, @ptrCast(bytes + f.offset));
+            }
             return;
-        };
+        }
         @memset(bytes[0..inf.size], 0);
     }
 
@@ -415,6 +428,10 @@ const Ctx = struct {
                 for (st.fields) |f| {
                     if (f.notes.unsaved) continue;
                     const fv = v.object.get(f.name) orelse continue;
+                    // A value the file has starts from its type's
+                    // defaults (not whatever the field held: a part's
+                    // field may be `undefined` by default).
+                    c.initValue(f.type, @ptrCast(bytes + f.offset));
                     try c.readValue(f.type, @ptrCast(bytes + f.offset), fv);
                 }
             },

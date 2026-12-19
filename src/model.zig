@@ -185,6 +185,9 @@ pub const Field = struct {
     notes: Notes = .{},
     /// Its explicit alignment (`x: u8 align(4)`); 0: its type's.
     alignment: u32 = 0,
+    /// Its default value (`x: T = v`), if it has one: what a value read
+    /// from a file starts from for this field.
+    default: ?*const anyopaque = null,
 };
 
 /// What a field's type alone cannot say.
@@ -430,7 +433,7 @@ pub const Registry = struct {
                 const fields = try al.alloc(Field, s.field_names.len);
                 const list = comptime isList(T);
                 inline for (s.field_names, s.field_types, s.field_attrs, 0..) |fname, ftype, at, i| {
-                    fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname), .alignment = if (at.@"align") |x| @intCast(x) else 0 };
+                    fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname), .alignment = if (at.@"align") |x| @intCast(x) else 0, .default = at.default_value_ptr };
                     if (list and comptime std.mem.eql(u8, fname, "capacity")) fields[i].notes.unsaved = true;
                 }
                 if (comptime hasCodec(T)) {
