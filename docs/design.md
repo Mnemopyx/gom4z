@@ -382,6 +382,35 @@ const redraw = react.effect(.{
 | `$inspect` | the inspector and the per-safepoint trace | The graph itself is shown, not only values. |
 | dependencies tracked at run time | static from the type table, dynamic only for lookups | Known before anything runs, so partitions and order can be planned. |
 
+### Actions, the GOM and reactivity (analysis)
+
+Mnemopyx is not yet convinced actions belong outside the GOM (2026-12-19); this works out how they relate. Analysis only: nothing is decided.
+
+**What an action is, in GOM terms.** Four roles, which the earlier design folded together:
+
+1. **A transaction over the object graph.** Its writes are seen together or not at all; its end is the safepoint where propagation runs. The reactive layer needs this boundary: one action is one batch.
+2. **The only writer of structure.** Creating and destroying objects and changing references happen only in actions, so the dependency graph, `Uses` and the identity table change only between propagations.
+3. **The unit of undo and of the log.** Undo restores an action’s own writes (steps then recompute the rest); the saved action program replays actions by name with their arguments.
+4. **A typed operation applying by class and interface.** “Delete” applies to anything implementing Deletable, “Pad” to a sketch on a face; named, given keys, menus, permission scopes, exposed to extensions and MCP.
+
+Roles 1 and 2 are about the graph and are the same for any program using the GOM. Role 4 is about a product: names, keys, menus, scopes. Role 3 is split: *what* to undo (before-images of fields, structural changes) is generic over the type table; *how* undo is grouped and *what* the log records (named actions with arguments) is the application’s.
+
+**Options.**
+
+|  | A. Graven layer over GOM + react | B. A gom4z extension | C. Transaction primitive in gom4z, Graven’s action registry on top |
+| --- | --- | --- | --- |
+| Batch boundary for react | Graven calls a react hook at its action’s end | built in | `Txn.commit` is the safepoint |
+| Structure writes | Graven’s discipline only | enforced | enforced: create, destroy and reference writes need an open `Txn` (debug check) |
+| Undo data | Graven’s own, per model type | generic | generic: the `Txn` log holds before-images by field (layout from the type table) and structural changes; `Txn.revert` |
+| Named, typed operations by class/interface | Graven | gom4z, with keys and scopes leaking in, or split again | Graven’s registry; typed signatures can move to gom4z when interfaces and fn types are built |
+| Other GOM users | write their own | get everything | get transactions and undo data, bring their own registry |
+
+**Effects’ queued actions and undo under C.** `ctx.dispatch(payload)` hands the payload to a queue the host gives the reactive layer; Graven’s queue turns it into a named action, gom4z alone runs it as a closure in a new `Txn`. Each queued action is its own `Txn` and, by default, its own undo entry, linked to its cause so the application may group them (undo of a drag also undoing the snap its effect queued). Step writes are logged in the `Txn` for propagation but not kept for undo: after `revert`, the steps run again. The `Txn` log is never saved; the saved action program stays Graven’s (named actions with arguments).
+
+**Recommendation: C.** The reactive layer needs a transaction and a write log anyway, and the identity layer and serialization need structural changes to happen at known points, so those belong in gom4z, generic over the type table and free to every user. Naming, keys, menus, permission scopes and the saved action program are product policy and stay in Graven. Role 4 is the one to revisit: once interfaces and fn types exist in gom4z (Extensions and scripting), an action’s typed signature could be a GOM fn type, so extensions and MCP check it by type hash, while the registry that names and exposes actions stays Graven’s.
+
+**What C adds to gom4z:** `txn.zig` (optional, required by `react`): `Txn.begin/commit/revert`, the write log (object, field, before-image), structural records (create, destroy, reference change), `Txn.current()` for checks, and the dispatch queue interface.
+
 ### What gom4z needs
 
 | Piece | Where | Size |
