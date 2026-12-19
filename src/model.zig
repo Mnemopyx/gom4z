@@ -105,8 +105,26 @@ pub fn escapes(from: *const Header, to: *const Header) bool {
 /// it; null for none.
 pub fn Ref(comptime C: type) type {
     return struct {
+        const R = @This();
         obj: ?*Header = null,
         pub const gom_ref_target = C;
+        /// The class it refers to.
+        pub const Target = C;
+
+        /// A reference to `obj`, if `obj` is a `C` (or extends it).
+        pub fn to(r: *const Registry, obj: *Header) ?R {
+            const t = r.idOf(C) orelse return null;
+            return if (r.isA(obj.type, t)) .{ .obj = obj } else null;
+        }
+
+        /// The `C` part of what it refers to (null for none).
+        pub fn get(ref: R, r: *const Registry) ?*C {
+            return r.partAs(C, ref.obj orelse return null);
+        }
+
+        pub fn isNull(ref: R) bool {
+            return ref.obj == null;
+        }
     };
 }
 
@@ -795,6 +813,26 @@ pub const Registry = struct {
         r.walk(obj, &c, Ctx.visit);
     }
 
+    /// Each reference `obj` holds, as the slot holding it (inside `obj`,
+    /// or in a slice it holds): `f(ctx, slot)`. A slot may be null, or be
+    /// rewritten (to move what it refers to).
+    pub fn eachRefSlot(r: *const Registry, obj: *Header, ctx: anytype, comptime f: fn (@TypeOf(ctx), *?*Header) void) void {
+        const Ctx = struct {
+            r: *const Registry,
+            inner: @TypeOf(ctx),
+            fn visit(c: *const @This(), v: Visit) bool {
+                const inf = c.r.get(v.type).?;
+                if (inf.type == .ref) {
+                    f(c.inner, @ptrCast(@alignCast(v.ptr)));
+                    return false;
+                }
+                return inf.holds_refs;
+            }
+        };
+        const c: Ctx = .{ .r = r, .inner = ctx };
+        r.walk(obj, &c, Ctx.visit);
+    }
+
     fn report(r: *Registry, e: Escape) void {
         r.escape_count += 1;
         r.last_escape = e;
@@ -1056,7 +1094,12 @@ pub fn Static(comptime classes: anytype) type {
             return @ptrCast(@alignCast(p + L.offsets[L.offsets.len - 1]));
         }
 
-        /// A new `T` made by `al`, every part zeroed.
+        /// The part a typed reference refers to, at its compile-time offset.
+        pub fn deref(r: *const Registry, ref: anytype) ?*@TypeOf(ref).Target {
+            return partAs(r, @TypeOf(ref).Target, ref.obj orelse return null);
+        }
+
+        /// A new `T` made by `al`, every part its defaults (else zeroed).
         pub fn create(r: *Registry, al: Allocator, comptime T: type) Error!*Header {
             return r.create(al, comptime id(T));
         }

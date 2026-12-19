@@ -21,6 +21,9 @@ pub const serial = @import("serial.zig");
 pub const identity = @import("identity.zig");
 pub const Id = identity.Id;
 pub const Identity = identity.Identity;
+/// The reverse index: what uses this object.
+pub const uses = @import("uses.zig");
+pub const Uses = uses.Uses;
 pub const Segment = model.Segment;
 pub const segmentOf = model.segmentOf;
 pub const layoutOf = model.layoutOf;
@@ -34,4 +37,5 @@ test {
     _ = layout;
     _ = serial;
     _ = identity;
+    _ = uses;
 }

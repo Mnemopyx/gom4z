@@ -173,7 +173,7 @@ Some things must name an object beyond its address, or beyond the run in which i
 **Pointer maps.** Each type’s `holds_refs` flag and field table tell a walk where references can be. `eachRef(obj)` visits every object that `obj` refers to, inside slices, arrays, optionals and tagged unions too. On that, a program can:
 
 - **Move objects:** compaction or a layout change rewrites every reference to a moved object, as a compacting collector does.
-- **Answer “what uses this?”:** through a reverse index (object to referrers), kept or built on demand (open).
+- **Answer “what uses this?”:** through a reverse index (object to referrers). Built in gom4z step 4 (`src/uses.zig`), kept up to date at safepoints (decided by building it): `Uses.rebuild(objects)`, or `update(obj)` for each object whose references changed since the last safepoint. `usersOf(obj)` lists each slot referring to `obj`, with the object holding it, inside slices too. `retarget(old, new)` rewrites every such slot, so an object can move or be replaced. `remove(obj)` forgets what a departing object refers to. `check(objects)` counts the differences between the index and the objects (a debug check at a safepoint). The slots come from `Registry.eachRefSlot`. `Ref(C)` became a typed handle: `Ref(C).to(&r, obj)` is null unless `obj` is a `C`, `ref.get(&r)` returns the `C` part, and `S.deref(&r, ref)` returns it at a compile-time offset.
 - **Save:** write each reference as the index of its target in the file, and rebuild the pointers on reading.
 - **Check containment:** catch cycles, such as a container that contains itself.
 
@@ -265,7 +265,11 @@ The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the de
 | gom4z c559790 | `Kind` renamed `Type`, `Info.kind` renamed `Info.type` |
 | gom4z 6066bb2 | layout rules, run-time `sizeOf` / `alignOf` / `offsetOf`, checked against Zig’s builtins |
 | gom4z 7e489a8 | `Storage` renamed `Segment`, `segmentOf()` public |
-| gom4z (this) | tags renamed `pub const _class`, `pub const _fields` |
+| gom4z a7cd9a5 | tags renamed `pub const _class`, `pub const _fields` |
+| gom4z e34bfb5 | step 1: static type table (`Static`), compile-time `TypeId`s |
+| gom4z 951742c | step 2: object-tree serialization (`serial`), defaults on `create` |
+| gom4z d3dad37 | step 3: identity layer (`Id`, `Identity`) |
+| gom4z (this) | step 4: typed `Ref(C)`, reverse index (`Uses`); stable point for Graven’s move |
 
 **What “identity is a layer” means for Graven** (design, nothing changed yet):
 
@@ -283,10 +287,6 @@ The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the de
 
 **Not built:**
 
-- a static compile-time type table, with compile-time `TypeId`s;
-- serialization through the type table;
-- serialization with references written by index, and a reverse index;
-- the identity layer (its ID table and the saving of IDs);
 - compile-time extension of value types;
 - interfaces and their dispatch;
 - function and interface cases of `Type`, signatures and type hashes;
@@ -299,7 +299,7 @@ The Claude Doc https://claude.ai/artifact/DfnVxjfSr7XRS8ad6DnWWL is where the de
 **Open:**
 
 - Whether a reference field may point to any class, or only to classes it names.
-- Whether the reverse index is kept all the time or built when asked.
+- Whether `id_of` leaves the base `Notes` for a note of the identity layer’s own (it is read only by the identity layer now).
 - How objects of a missing extension’s class are kept: their bytes and field table written back unread.
 - Whether scope follows containment alone, or also definitions.
 - Whether work on other threads reads snapshots or re-resolves IDs.
