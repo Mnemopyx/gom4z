@@ -14,6 +14,7 @@ pub const Field = model.Field;
 pub const Ref = model.Ref;
 pub const isClass = model.isClass;
 pub const Instance = model.Instance;
+pub const Static = model.Static;
 pub const Segment = model.Segment;
 pub const segmentOf = model.segmentOf;
 pub const layoutOf = model.layoutOf;

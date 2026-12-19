@@ -120,7 +120,7 @@ pub const WorkArea = struct {
 - `class(T)` describes the struct and every type it is made of, at compile time. Repeated types are described once.
 - The `_fields` declaration adds field notes. Both tags begin with an underscore to mark them as the object system's, and so they never clash with a struct's own `class` or `fields` (Mnemopyx, 19 Dec).
 - **Build failures:** a base class that isn’t tagged, or an unknown note, fails the build. Planned: a reference to an untagged class, or a cycle in `extends`.
-- **Planned:** a static table, so each tagged class’s `TypeId` is known at compile time and `partAs` needs no lookup (today it does one hash lookup).
+- **Static type table** (built, gom4z step 1): `const S = Static(.{ Frame, Sketch, … })` lists a program’s tagged classes; it adds every class they extend, base classes first, and gives each a `TypeId` fixed at compile time (0, 1, … in `S.types` order). `S.register(&r, al)` puts them in an empty registry at those IDs; types defined later, at run time or from Zig, get the IDs after them. `S.id(T)` is a compile-time constant. `S.partAs(&r, T, obj)` reaches a part at its compile-time offset after one `isA` (a walk up the chain by index), with no hashing; it works the same on run-time classes extending a static one. `S.create(&r, al, T)` makes one. `Registry.partAs` (no static table) still does one hash lookup.
 
 **At run time.** `defineClass` adds a class (an extension’s) from a field list, a part size and an alignment. It can derive from a Zig class or from another run-time class. A run-time class is listed, walked and saved the same way as a Zig class.
 

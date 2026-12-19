@@ -217,7 +217,7 @@ pub const Class = struct {
 /// part).
 pub const FieldDef = Field;
 
-pub const Error = Allocator.Error || error{ NoSuchType, NotAClass, Duplicate, TooLarge };
+pub const Error = Allocator.Error || error{ NoSuchType, NotAClass, Duplicate, TooLarge, NotEmpty };
 
 pub const Registry = struct {
     infos: std.ArrayList(Info) = .empty,
@@ -231,6 +231,11 @@ pub const Registry = struct {
     zig: std.AutoHashMapUnmanaged(usize, TypeId) = .empty,
     /// Named types (classes, namespaces) by scope and name.
     names: std.StringHashMapUnmanaged(TypeId) = .empty,
+    /// Slots a static type table reserved (`Static.register`) and not yet
+    /// filled.
+    pending: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    /// The static type table it was made with (`Static`), 0 for none.
+    static_key: usize = 0,
 
     pub fn deinit(r: *Registry, al: Allocator) void {
         for (r.infos.items) |inf| {
@@ -246,6 +251,7 @@ pub const Registry = struct {
         r.zig.deinit(al);
         r.live.deinit(al);
         r.names.deinit(al);
+        r.pending.deinit(al);
     }
 
     pub fn get(r: *const Registry, t: TypeId) ?*const Info {
@@ -418,13 +424,19 @@ pub const Registry = struct {
     /// A tagged Zig struct (and the classes above it) as a class.
     pub fn class(r: *Registry, al: Allocator, comptime T: type) Error!TypeId {
         comptime if (!isClass(T)) @compileError(@typeName(T) ++ " is not tagged: add `pub const _class = .{};`");
-        if (r.zig.get(zigKey(T))) |t| return t;
+        // A slot a static table reserved is filled now; any other known
+        // class is done.
+        var slot: ?TypeId = null;
+        if (r.zig.get(zigKey(T))) |t| {
+            if (!r.pending.remove(t)) return t;
+            slot = t;
+        }
         const tag = T._class;
         const parent: TypeId = if (comptime @hasField(@TypeOf(tag), "extends")) try r.class(al, tag.extends) else .none;
         const name: []const u8 = if (comptime @hasField(@TypeOf(tag), "name")) tag.name else comptime shortName(T);
         // The part: T as a plain struct, described but not named.
         const part_t = try r.add(al, .{ .name = name, .size = @sizeOf(T), .alignment = .of(T), .type = .@"opaque" });
-        const t = try r.placeClass(al, name, .none, parent, part_t, @sizeOf(T), .of(T));
+        const t = try r.placeClass(al, name, .none, parent, part_t, @sizeOf(T), .of(T), slot);
         try r.zig.put(al, zigKey(T), t);
         const s = @typeInfo(T).@"struct";
         const fields = try al.alloc(Field, s.field_names.len);
@@ -454,12 +466,12 @@ pub const Registry = struct {
         const pk: Type = .{ .@"struct" = .{ .fields = owned } };
         const part_t = try r.add(al, .{ .name = name, .size = std.math.cast(u32, part_size) orelse return error.TooLarge, .alignment = part_align, .type = pk });
         r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
-        const t = try r.placeClass(al, name, scope, parent, part_t, part_size, part_align);
+        const t = try r.placeClass(al, name, scope, parent, part_t, part_size, part_align, null);
         r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);
         return t;
     }
 
-    fn placeClass(r: *Registry, al: Allocator, name: []const u8, scope: TypeId, parent: TypeId, part_t: TypeId, part_size: usize, part_align: Alignment) Error!TypeId {
+    fn placeClass(r: *Registry, al: Allocator, name: []const u8, scope: TypeId, parent: TypeId, part_t: TypeId, part_size: usize, part_align: Alignment, slot: ?TypeId) Error!TypeId {
         var base_end: usize = @sizeOf(Header);
         var alignment: Alignment = .of(Header);
         var depth: u16 = 0;
@@ -473,13 +485,17 @@ pub const Registry = struct {
         alignment = alignment.max(part_align);
         const size = alignment.forward(offset + part_size);
         if (size > std.math.maxInt(u32)) return error.TooLarge;
-        const t = try r.add(al, .{
+        const inf: Info = .{
             .name = name,
             .scope = scope,
             .size = @intCast(size),
             .alignment = alignment,
             .type = .{ .class = .{ .parent = parent, .depth = depth, .part = part_t, .part_offset = @intCast(offset) } },
-        });
+        };
+        const t = if (slot) |sl| blk: {
+            r.infos.items[sl.index()] = inf;
+            break :blk sl;
+        } else try r.add(al, inf);
         try r.enterName(al, scope, name, t);
         return t;
     }
@@ -962,6 +978,98 @@ pub fn Instance(comptime C: type) type {
 }
 
 /// Whether `T` declares itself an object of the model.
+/// A static type table (Mnemopyx, 2026-12-19: step 1 toward Graven's
+/// move): the tagged classes a program knows at compile time, and every
+/// class they extend, each given a `TypeId` fixed at compile time (0, 1,
+/// … in `types` order: base classes first). `register` puts them in an
+/// empty registry in that order; then `id(T)` is a constant and
+/// `partAs(T, obj)` reaches a part at a compile-time offset after one
+/// `isA` (a walk up the chain by index, no hashing). Classes defined at
+/// run time and other Zig types still come later, with IDs after these.
+pub fn Static(comptime classes: anytype) type {
+    const list = comptime closure(classes);
+    return struct {
+        /// Every class in the table, base classes first: `types[i]` has ID i.
+        pub const types = list;
+
+        fn key() usize {
+            return @intFromPtr(&anchor);
+        }
+        var anchor: u8 = 0;
+
+        /// Class `T`'s ID, at compile time.
+        pub fn id(comptime T: type) TypeId {
+            return comptime idIn(list, T);
+        }
+
+        /// Puts the table's classes into `r`, which must be empty, at
+        /// their fixed IDs.
+        pub fn register(r: *Registry, al: Allocator) Error!void {
+            if (r.infos.items.len != 0) return error.NotEmpty;
+            inline for (list) |C| {
+                const t = try r.add(al, .{ .name = "", .size = 0, .alignment = .@"1", .type = .@"opaque" });
+                try r.zig.put(al, Registry.zigKey(C), t);
+                try r.pending.put(al, t, {});
+            }
+            inline for (list, 0..) |C, i| {
+                const t = try r.class(al, C);
+                std.debug.assert(t == @as(TypeId, @enumFromInt(i)));
+            }
+            r.static_key = key();
+        }
+
+        /// Whether `obj` is a `T` (or extends it).
+        pub fn isA(r: *const Registry, obj: *const Header, comptime T: type) bool {
+            if (obj.type == comptime id(T)) return true;
+            return r.isA(obj.type, comptime id(T));
+        }
+
+        /// Class `T`'s part of `obj`, if `obj` is one: at its compile-time
+        /// offset (the same in every class extending `T`).
+        pub fn partAs(r: *const Registry, comptime T: type, obj: *Header) ?*T {
+            if (checks) std.debug.assert(r.static_key == key());
+            if (!isA(r, obj, T)) return null;
+            const L = comptime layoutOf(T);
+            const p: [*]u8 = @ptrCast(obj);
+            return @ptrCast(@alignCast(p + L.offsets[L.offsets.len - 1]));
+        }
+
+        /// A new `T` made by `al`, every part zeroed.
+        pub fn create(r: *Registry, al: Allocator, comptime T: type) Error!*Header {
+            return r.create(al, comptime id(T));
+        }
+    };
+}
+
+fn idIn(comptime list: []const type, comptime T: type) TypeId {
+    for (list, 0..) |C, i| if (C == T) return @enumFromInt(i);
+    @compileError(@typeName(T) ++ " is not in this static type table");
+}
+
+/// `classes` and every class they extend, each once, base classes first.
+fn closure(comptime classes: anytype) []const type {
+    comptime {
+        var out: []const type = &.{};
+        for (classes) |C| {
+            if (!isClass(C)) @compileError(@typeName(C) ++ " is not tagged: add `pub const _class = .{};`");
+            var chain_: []const type = &.{};
+            var T = C;
+            while (true) {
+                chain_ = &[_]type{T} ++ chain_;
+                if (!@hasField(@TypeOf(T._class), "extends")) break;
+                T = T._class.extends;
+            }
+            for (chain_) |X| {
+                for (out) |Y| {
+                    if (X == Y) break;
+                } else out = out ++ &[_]type{X};
+            }
+        }
+        const final = out[0..out.len].*;
+        return &final;
+    }
+}
+
 pub fn isClass(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "_class") and !@hasDecl(T, "gom_ref_target");
 }
@@ -1290,4 +1398,42 @@ test "run-time sizeOf, alignOf and offsetOf agree with Zig's builtins" {
     try std.testing.expectEqual(@as(?u64, std.mem.alignForward(u64, L.size, 8)), r.offsetOf(ext, "w"));
 
     try std.testing.expectEqual(@as(usize, 0), r.checkLayouts());
+}
+
+test "a static type table: IDs fixed at compile time, parts at compile-time offsets" {
+    const al = std.testing.allocator;
+    const S = Static(.{ Frame, Sketch });
+    // Base classes first, each once.
+    try std.testing.expectEqual(4, S.types.len);
+    try std.testing.expect(S.types[0] == Space and S.types[1] == Canvas);
+    const frame_id = comptime S.id(Frame);
+    try std.testing.expectEqual(@as(TypeId, @enumFromInt(2)), frame_id);
+
+    var r: Registry = .{};
+    defer r.deinit(al);
+    try S.register(&r, al);
+    try std.testing.expectEqual(frame_id, r.idOf(Frame).?);
+    try std.testing.expectEqual(S.id(Space), r.lookup(.none, "Space").?);
+    try std.testing.expectEqual(S.id(Canvas), r.get(frame_id).?.type.class.parent);
+    try std.testing.expectEqual(@as(usize, 0), r.checkLayouts());
+
+    const a = try S.create(&r, al, Frame);
+    defer r.destroy(al, a);
+    S.partAs(&r, Space, a).?.name = "Frame1";
+    S.partAs(&r, Frame, a).?.margin = 4;
+    try std.testing.expectEqualStrings("Frame1", r.partAs(Space, a).?.name);
+    try std.testing.expectEqual(@as(u8, 4), r.partAs(Frame, a).?.margin);
+    try std.testing.expect(S.partAs(&r, Sketch, a) == null);
+
+    // A class defined at run time extending a static one: reached the same way.
+    const ext = try r.defineClass(al, "Ext", .none, frame_id, &.{}, 0, .@"1");
+    const b = try r.create(al, ext);
+    defer r.destroy(al, b);
+    S.partAs(&r, Frame, b).?.margin = 9;
+    try std.testing.expectEqual(@as(u8, 9), r.partAs(Frame, b).?.margin);
+
+    var other: Registry = .{};
+    defer other.deinit(al);
+    _ = try other.zigType(al, u8);
+    try std.testing.expectError(error.NotEmpty, S.register(&other, al));
 }
