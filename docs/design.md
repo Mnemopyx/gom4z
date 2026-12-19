@@ -251,7 +251,25 @@ A class also lists its **virtual operations**. Because inheritance is single, a 
 
 ## Reactivity: an optional layer (design)
 
-Reactivity is an optional layer over the base GOM, as identity is (Mnemopyx, 2026-12-19): a program that never imports it pays nothing, and the base type table, headers and serialization do not change. Fields noted `$state` are sources. A write to one is recorded, and what depends on it through references is brought up to date: memoized derived values are recomputed when read, reactive steps (Zig functions) run and may write further state, and the spread stops wherever a value comes out the same. It is the GOM’s side of the reactive runtime in [Reactive geometry and UI](https://claude.ai/artifact/RvihVjP214RcAkp12A7AmZ), applied to objects’ fields. Non-Zig scripting, ASTs and bytecode stay out of gom4z: zliveval remains a separate engine, reached from a reactive step. Design only: nothing here is built.
+Reactivity is an optional layer over the base GOM, as identity is (Mnemopyx, 2026-12-19): a program that never imports it pays nothing, and the base type table, headers and serialization do not change. Fields noted `$state` are sources. A write to one is recorded, and what depends on it through references is brought up to date: memoized derived values are recomputed when read, reactive steps (Zig functions) run and may write further state, and the spread stops wherever a value comes out the same. It is the GOM’s side of the reactive runtime in [Reactive geometry and UI](https://claude.ai/artifact/RvihVjP214RcAkp12A7AmZ), applied to objects’ fields. Non-Zig scripting, ASTs and bytecode stay out of gom4z: zliveval remains a separate engine, reached from a reactive step. Built in gom4z on 2026-12-19 (below); Graven does not use it yet.
+
+### Built (2026-12-19) and the defaults chosen
+
+Mnemopyx approved the proposals and said proceed (2026-12-19). Built in gom4z, five stages, each with tests: `txn.zig` (19debc2), `react.zig` core (c065ae1), effects (ae7b516), concurrent propagation and deferred steps (43a2ce7), idle settling (a58c573). Graven is not re-pinned.
+
+Where a question was open, the proposed default was taken:
+
+- **Derived values live in the side table** (the memo table), never in the object’s part.
+- **Object IDs are not dependency edges:** only references are.
+- **Frames wait** for an inline propagation; deferred steps show pending instead.
+- **A stale deferred result is dropped and its step rerun.**
+- **A queued action is its own undo step**, linked to its cause (Graven’s side: `Job.cause`).
+- **Post-update effects finish before the next action** (they run inside the safepoint).
+- **At a run-time cycle, values written so far stand**; the nodes are flagged `error.Cycle`.
+- **Only actions change structure:** steps cannot create or destroy objects or change references.
+- **Follow-up chains are capped** at `Txns.max_chain` (1000), as a last resort only. Loops are caught instead (Mnemopyx: dependency loops are a real issue; 55e6240): a follow-up job that sets its fields to values it already gave them in the same chain is going round, and one run more than max\_repeats (100) times in a chain is not settling. Either is stopped (what its origin asked for after is dropped) and recorded in Txns.loops. Loops between steps are refused at registration; loops between objects are flagged at run time (error.Cycle). Possible next: Excel-style iterative calculation as an opt-in for intended loops (iterate to a tolerance, with a round limit).
+
+Not built yet: `.boundary`; `_react` for run-time classes (data instead of a tag); effects on the pool (`.thread = .pool`); steps and derivations from extensions (Wasm); settling deferred steps (the settler never starts them). A derived value’s dependencies are recorded as it runs; a step’s are declared and checked by `check()`. Concurrency: a worker that reads anything not yet up to date in its part leaves that node to a serial pass after the rendezvous, so results are always those of a serial run; the allocator must be thread-safe.
 
 ### The layer and its tag
 
@@ -457,6 +475,68 @@ An action used to play four roles at once: a transaction over the object graph, 
 - A deferred step’s result that is stale on arrival: dropped and rerun (proposed), or committed, then rerun?
 - Does the propagation pool share threads with Graven’s other jobs (3D mesh jobs, glyph fields), or have its own?
 - Should post effects run before the safepoint closes (proposed: yes, so `react.settled()` covers them) or after, overlapping the next action?
+
+## Units: an optional layer (design)
+
+The GOM adds almost everything needed for units on values; units become another extension, using types that extend primitive types (Mnemopyx, 2026-12-19). It builds on what is decided for Graven and zliveval: Numbat-style dimensions, the seven SI bases plus angle as a dimension of its own with honest exponents (angle × length is angle·length, not length); the magnitude stored canonical; SI prefixes only on units marked SI; the unit a value was typed in kept as a display hint; a run-time unit table extensions add to. Starting point: zparades’ `units.zig` (Graven’s unit table, STEP’s units) and Graven’s docs/units.md. Design only: nothing here is built.
+
+### Types that extend a primitive (a base addition)
+
+The base gains one small, general feature: a **distinct type over a primitive**, nominal, with the primitive’s layout and room for a layer’s data. In the type table: `Type.distinct = .{ .base = <f64's TypeId>, .layer = <tag>, .data = <the layer's> }`. Its size and alignment are the base’s (checked like every layout). The units layer is its first user; other uses: IDs, indices, angles of other kinds, colour channels.
+
+From Zig a quantity is a one-field extern struct, laid out exactly as an `f64`, tagged so the registry knows it:
+
+```zig
+pub fn Quantity(comptime dim: Dim) type {
+    return extern struct {
+        v: f64, // in the canonical unit of `dim`
+        pub const _quantity = dim;
+        pub fn add(a: @This(), b: @This()) @This() { ... }
+        pub fn mul(a: @This(), b: anytype) Quantity(dim.plus(@TypeOf(b)._quantity)) { ... }
+    };
+}
+pub const Length = Quantity(.{ .m = 1 });
+pub const Angle = Quantity(.{ .angle = 1 });
+```
+
+### Dimensions
+
+- A `Dim` is eight exponents (metre, kilogram, second, ampere, kelvin, mole, candela, and angle), small integers packed in a `u64`, so it compares and hashes as one word, at compile time and at run time.
+- **Compile time (Zig):** arithmetic on `Quantity` types computes the result’s dimension in the type, so adding a length to an angle does not compile. Dimensionless results are plain `f64`.
+- **Run time (extensions, scripts, files):** a value crossing in carries its dimension (`Dyn = .{ v: f64, dim: Dim }`) and is checked against the field’s type when written (`error.DimensionMismatch`), at the same points the type table checks a reference’s class.
+
+### Units and canonical magnitudes
+
+- **Stored canonical:** a quantity field holds its magnitude in its dimension’s canonical unit, so geometry and arithmetic read it without converting. The canonical unit of each base dimension is coherent SI by default (metre, radian), and a host may choose its own once, when its registry is made (Graven: millimetre and degree, as today). Saved files name the canonical units they were written in, so another host converts on reading.
+- **The unit table** is run-time data: each unit’s name, symbols, dimension, factor to canonical (an offset for affine units later: °C, °F), and whether it is SI-marked. The 24 SI prefixes apply only to SI-marked units (m, g, s, rad …), never by guessing (mm is a millimetre, min is a minute, not a milli-inch). Graven registers pt, pc and mil; extensions register their own the same way. `parse("2 in")`, `format(v, unit)` and `convert` go through it.
+- **Display hint:** the unit a value was typed in is not in the value (8 bytes stay 8). A field may name a default in its notes (`_fields = .{ .width = .{ .unit = "mm" } }`); a value typed in another unit records it in the layer’s side table, by (object, field), like the reactive layer’s memos: Graven’s `measure_units` moves there.
+
+### Serialization, reactivity, zliveval
+
+- **Serialization:** `serial` writes a quantity field as a number in the canonical unit, and the file’s header lists the canonical units; display hints are written beside the objects (like IDs). On reading, a value written in other canonical units is converted; a value with a unit string (`"0.5 in"`, from a hand-written or older file) is parsed; a bare number is taken as canonical; a wrong dimension is refused, by name.
+- **Reactivity:** `$state` and derived fields may be quantities; a cutoff can be a tolerance in canonical units (`.cutoff = .{ .width = within(1e-9) }`). Nothing else changes: keys, steps and effects are by field.
+- **zliveval:** its values carry the same `Dim` (one definition, the same eight exponents and packing), so a formula reading a quantity field gets its dimension, and a formula result written to a field is checked by it. Unit literals in formulas (`3 mm`, `x -> in`) parse through the same unit table.
+
+### What gom4z needs
+
+| Piece | Where | Size |
+| --- | --- | --- |
+| Distinct types over primitives in the type table (`Type.distinct`), layout-checked, nominal | `model.zig` | small |
+| `Dim`: packing, arithmetic, names; `Quantity(dim)` for Zig with comptime dimension algebra | `units.zig` | medium |
+| Unit table: symbols, factors, SI marks and prefixes, parse/format/convert; host canonicals | `units.zig` | medium |
+| `Dyn` values and the run-time dimension check where values cross in | `units.zig` + the crossing points | small |
+| Display-hint side table (object, field) → unit | `units.zig` | small |
+| Serialization: canonical units in the header, unit strings and conversion on reading | `serial.zig` | small |
+
+### Open questions
+
+- Canonical units: coherent SI by default with Graven choosing mm and degrees (proposed), or fixed SI everywhere and Graven converts at its edges?
+- Integer exponents only (proposed), or rational ones as Numbat has (square roots of areas)?
+- Display hints per value in a side table (proposed), or per field only?
+- Relative values (+2 pt, 120 %): Graven’s `Quantity` holds them today. Do they stay in Graven (proposed: they are expressions against a reference, zliveval’s business), or join the layer?
+- One `Dim` for gom4z and zliveval: should zliveval (in zparades) import gom4z’s units module, or keep its own copy with the same encoding and a test that they agree?
+- Context units (`u`, a layout’s pitch): a unit whose size a provider gives at conversion time, in the table, or Graven’s only?
+- Is “distinct types over a primitive” welcome in the base, as a general feature (proposed), rather than inside the units layer?
 
 ## Status and open questions
 
