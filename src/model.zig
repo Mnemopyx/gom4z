@@ -181,6 +181,8 @@ pub const Field = struct {
     /// payload is reached through its access functions.
     offset: u32,
     notes: Notes = .{},
+    /// Its explicit alignment (`x: u8 align(4)`); 0: its type's.
+    alignment: u32 = 0,
 };
 
 /// What a field's type alone cannot say.
@@ -404,8 +406,8 @@ pub const Registry = struct {
             .@"struct" => |s| blk: {
                 if (comptime @hasDecl(T, "gom_ref_target")) break :blk .{ .ref = try r.zigType(al, T.gom_ref_target) };
                 const fields = try al.alloc(Field, s.field_names.len);
-                inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
-                    fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
+                inline for (s.field_names, s.field_types, s.field_attrs, 0..) |fname, ftype, at, i| {
+                    fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname), .alignment = if (at.@"align") |x| @intCast(x) else 0 };
                 }
                 break :blk .{ .@"struct" = .{ .fields = fields } };
             },
@@ -576,6 +578,7 @@ pub const Registry = struct {
                 var a: u64 = 1;
                 for (s.fields) |f| {
                     const l = r.layout(f.type) orelse return null;
+                    a = @max(a, f.alignment);
                     if (l.size == 0) continue;
                     at = @max(at, f.offset + l.size);
                     a = @max(a, l.alignment);
@@ -1492,7 +1495,9 @@ test "run-time sizeOf, alignOf and offsetOf agree with Zig's builtins" {
     var r: Registry = .{};
     defer r.deinit(al);
     const Mixed = struct { a: u8, b: ?u64, c: [3:0]u16, d: Shape, e: ?*Space, f: []const i24, g: f80, h: enum(u2) { x, y }, i: Ref(Space) };
-    const native = .{ u0, bool, u24, i65, f16, f128, ?u8, ?[]u8, [2]Shape, Shape, Mixed };
+    // A field aligned explicitly (as std's array hash map's IndexHeader).
+    const Aligned = struct { a: u8 align(4) };
+    const native = .{ u0, bool, u24, i65, f16, f128, ?u8, ?[]u8, [2]Shape, Shape, Mixed, Aligned };
     inline for (native) |T| {
         const t = try r.zigType(al, T);
         try std.testing.expectEqual(@as(?u64, @sizeOf(T)), r.sizeOf(t));
