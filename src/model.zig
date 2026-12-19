@@ -43,9 +43,45 @@ pub const TypeId = enum(u32) {
 };
 
 /// The start of every instance: what it is.
-pub const Header = extern struct {
+pub const Header = if (checks) extern struct {
+    type: TypeId,
+    /// Where the object lives (debug builds only): for escape checks.
+    storage: Storage = .unknown,
+} else extern struct {
     type: TypeId,
 };
+
+/// Whether this build checks for escapes (debug and safe builds).
+pub const checks = std.debug.runtime_safety;
+
+/// Where an object lives (Mnemopyx, 2026-12-19: objects may live in
+/// `.data`, on the stack, or be managed by allocators).
+pub const Storage = enum(u8) { unknown, static, stack, heap, gone };
+
+/// A reference that outlives what it points to: from `from` (in a field
+/// of it) to a stack object that is younger, or already gone.
+pub const Escape = struct {
+    from: *Header,
+    to: *Header,
+    from_storage: Storage,
+    to_storage: Storage,
+};
+
+fn storageOf(h: *const Header) Storage {
+    return if (checks) h.storage else .unknown;
+}
+
+/// Whether a reference from `from` to `to` may outlive `to`: `to` is gone,
+/// or on the stack while `from` is not, or in a younger frame than `from`
+/// (the stack grows down, so at a lower address; a heuristic).
+pub fn escapes(from: *const Header, to: *const Header) bool {
+    if (!checks) return false;
+    return switch (to.storage) {
+        .gone => true,
+        .stack => from.storage != .stack or @intFromPtr(to) < @intFromPtr(from),
+        else => false,
+    };
+}
 
 /// A typed reference to an object of class `C`, or of a class extending
 /// it; null for none.
@@ -166,6 +202,12 @@ pub const Error = Allocator.Error || error{ NoSuchType, NotAClass, Duplicate, To
 
 pub const Registry = struct {
     infos: std.ArrayList(Info) = .empty,
+    /// Debug builds: every object made or bound through this registry and
+    /// not yet destroyed or released, for escape checks.
+    live: std.AutoHashMapUnmanaged(*Header, void) = .empty,
+    /// Escapes found (debug builds); each is also logged.
+    escape_count: usize = 0,
+    last_escape: ?Escape = null,
     /// Zig types already in the table, by a per-type key.
     zig: std.AutoHashMapUnmanaged(usize, TypeId) = .empty,
     /// Named types (classes, namespaces) by scope and name.
@@ -183,6 +225,7 @@ pub const Registry = struct {
         while (it.next()) |k| al.free(k.*);
         r.infos.deinit(al);
         r.zig.deinit(al);
+        r.live.deinit(al);
         r.names.deinit(al);
     }
 
@@ -438,19 +481,24 @@ pub const Registry = struct {
 
     /// A new instance of class `t`: its header set, every part zeroed (each
     /// class sets its own).
-    pub fn create(r: *const Registry, al: Allocator, t: TypeId) Error!*Header {
+    pub fn create(r: *Registry, al: Allocator, t: TypeId) Error!*Header {
         const inf = r.get(t) orelse return error.NoSuchType;
         if (inf.kind != .class) return error.NotAClass;
         const p = al.rawAlloc(inf.size, inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
         @memset(p[0..inf.size], 0);
         const h: *Header = @ptrCast(@alignCast(p));
         h.* = .{ .type = t };
+        if (checks) {
+            h.storage = .heap;
+            try r.live.put(al, h, {});
+        }
         return h;
     }
 
     /// Frees an instance: its size and alignment from its type.
-    pub fn destroy(r: *const Registry, al: Allocator, obj: *Header) void {
+    pub fn destroy(r: *Registry, al: Allocator, obj: *Header) void {
         const inf = r.get(obj.type).?;
+        if (checks) r.leaving(obj);
         const p: [*]u8 = @ptrCast(obj);
         al.rawFree(p[0..inf.size], inf.alignment, @returnAddress());
     }
@@ -576,6 +624,72 @@ pub const Registry = struct {
         r.walk(obj, &c, Ctx.visit);
     }
 
+    fn report(r: *Registry, e: Escape) void {
+        r.escape_count += 1;
+        r.last_escape = e;
+        var b1: [128]u8 = undefined;
+        var b2: [128]u8 = undefined;
+        std.log.scoped(.gom).warn("escape: a {s} ({s}) refers to a {s} ({s}) that may not outlive it", .{
+            r.qualifiedName(e.from.type, &b1), @tagName(e.from_storage), r.qualifiedName(e.to.type, &b2), @tagName(e.to_storage),
+        });
+    }
+
+    /// Debug builds: reports each reference `obj` holds that escapes
+    /// (`escapes`); returns how many.
+    pub fn checkRefs(r: *Registry, obj: *Header) usize {
+        if (!checks) return 0;
+        const C = struct {
+            r: *Registry,
+            from: *Header,
+            n: usize = 0,
+            fn f(c: *@This(), to: *Header) void {
+                if (!escapes(c.from, to)) return;
+                c.n += 1;
+                c.r.report(.{ .from = c.from, .to = to, .from_storage = storageOf(c.from), .to_storage = storageOf(to) });
+            }
+        };
+        var c: C = .{ .r = r, .from = obj };
+        r.eachRef(obj, &c, C.f);
+        return c.n;
+    }
+
+    /// Debug builds, at a safepoint: every live object's references
+    /// checked; returns the escapes found.
+    pub fn verify(r: *Registry) usize {
+        if (!checks) return 0;
+        var n: usize = 0;
+        var it = r.live.keyIterator();
+        while (it.next()) |h| n += r.checkRefs(h.*);
+        return n;
+    }
+
+    /// `obj` is about to stop existing (destroyed, or its stack frame or
+    /// scope ending): every live object still referring to it is an
+    /// escape, reported now. Debug builds only.
+    fn leaving(r: *Registry, obj: *Header) void {
+        _ = r.live.remove(obj);
+        obj.storage = .gone;
+        var it = r.live.keyIterator();
+        while (it.next()) |h| _ = r.checkRefsTo(h.*, obj);
+    }
+
+    fn checkRefsTo(r: *Registry, from: *Header, gone: *Header) usize {
+        const C = struct {
+            r: *Registry,
+            from: *Header,
+            gone: *Header,
+            n: usize = 0,
+            fn f(c: *@This(), to: *Header) void {
+                if (to != c.gone) return;
+                c.n += 1;
+                c.r.report(.{ .from = c.from, .to = to, .from_storage = storageOf(c.from), .to_storage = .gone });
+            }
+        };
+        var c: C = .{ .r = r, .from = from, .gone = gone };
+        r.eachRef(from, &c, C.f);
+        return c.n;
+    }
+
     /// `v`'s value as text, for what is shown by name (primitives, enums,
     /// references, slices of bytes); null for what has fields.
     pub fn format(r: *const Registry, v: Visit, w: *std.Io.Writer) std.Io.Writer.Error!bool {
@@ -687,9 +801,21 @@ pub fn Instance(comptime C: type) type {
             return @ptrCast(&i.bytes);
         }
 
-        /// Sets its type from `r` (once the registry knows `C`).
-        pub fn bind(i: *I, r: *const Registry) void {
-            i.header().* = .{ .type = r.idOf(C).? };
+        /// Sets its type from `r` (once the registry knows `C`) and, in
+        /// debug builds, where it lives: `.stack` or `.static`. A stack one
+        /// is `release`d before its scope ends (`defer i.release(r)`).
+        pub fn bind(i: *I, r: *Registry, al: Allocator, storage: Storage) Allocator.Error!void {
+            i.header().type = r.idOf(C).?;
+            if (checks) {
+                i.header().storage = storage;
+                try r.live.put(al, i.header(), {});
+            }
+        }
+
+        /// Its scope is ending: debug builds report every live object still
+        /// referring to it (a stack escape caught as it happens).
+        pub fn release(i: *I, r: *Registry) void {
+            if (checks) r.leaving(i.header());
         }
 
         /// Class `P`'s part (`C` or a class above it).
@@ -857,6 +983,9 @@ test "tagged Zig structs become classes; parts follow one another" {
         }
     }.f);
     try std.testing.expectEqual(@as(usize, 2), n);
+    // Let go before `b` is destroyed (else an escape, rightly).
+    r.partAs(Frame, a).?.shown_in = .{};
+    r.partAs(Frame, a).?.insets = &.{};
 }
 
 test "the whole object inspected by name and type" {
@@ -937,12 +1066,14 @@ test "objects are structs: static, on the stack, by an allocator" {
     try std.testing.expectEqual(@as(usize, r.get(frame).?.kind.class.part_offset), L.offsets[2]);
     // On the stack.
     var local: Instance(Frame) = .init(.{ Space{ .id = 1, .name = "OnStack" }, Canvas{ .units = .in }, Frame{} });
-    local.bind(&r);
+    try local.bind(&r, al, .stack);
+    defer local.release(&r);
     try std.testing.expectEqualStrings("OnStack", r.partAs(Space, local.header()).?.name);
     try std.testing.expect(r.isA(local.header().type, r.idOf(Canvas).?));
     // In static memory (zeroed at start, its parts set at run time).
     global_frame = .init(.{ Space{ .id = 3, .name = "InData" }, Canvas{}, Frame{ .margin = 5 } });
-    global_frame.bind(&r);
+    try global_frame.bind(&r, al, .static);
+    defer global_frame.release(&r);
     try std.testing.expectEqual(@as(u8, 5), r.partAs(Frame, global_frame.header()).?.margin);
     try std.testing.expectEqual(@as(u8, 5), global_frame.part(Frame).margin);
     // One refers to another wherever each lives.
@@ -955,4 +1086,42 @@ test "objects are structs: static, on the stack, by an allocator" {
         }
     }.f);
     try std.testing.expectEqual(@as(usize, 1), n);
+    local.part(Frame).shown_in = .{};
+}
+
+fn leaky(r: *Registry, al: Allocator, keeper: *Header) !void {
+    var local: Instance(Sketch) = .init(.{ Space{ .id = 11, .name = "Temp" }, Sketch{} });
+    try local.bind(r, al, .stack);
+    defer local.release(r);
+    // A heap object keeps a reference to this frame's object: an escape.
+    r.partAs(Frame, keeper).?.shown_in = .{ .obj = local.header() };
+}
+
+test "debug builds catch stack escapes, at a safepoint and as the scope ends" {
+    if (!checks) return error.SkipZigTest;
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const frame = try r.class(al, Frame);
+    _ = try r.class(al, Sketch);
+    const keeper = try r.create(al, frame);
+    defer r.destroy(al, keeper);
+    // A stack object referred to from the heap, still in scope: the
+    // safepoint verifier flags it.
+    var local: Instance(Sketch) = .init(.{ Space{ .id = 10, .name = "Local" }, Sketch{} });
+    try local.bind(&r, al, .stack);
+    r.partAs(Frame, keeper).?.shown_in = .{ .obj = local.header() };
+    try std.testing.expectEqual(@as(usize, 1), r.verify());
+    try std.testing.expectEqual(Storage.heap, r.last_escape.?.from_storage);
+    // Released (its scope ends) while still referred to: flagged then.
+    local.release(&r);
+    try std.testing.expectEqual(@as(usize, 2), r.escape_count);
+    r.partAs(Frame, keeper).?.shown_in = .{};
+    // A function returning after its local was kept.
+    try leaky(&r, al, keeper);
+    try std.testing.expectEqual(Storage.gone, r.last_escape.?.to_storage);
+    try std.testing.expectEqual(@as(usize, 3), r.escape_count);
+    r.partAs(Frame, keeper).?.shown_in = .{};
+    // Stack to an older frame's object is fine; heap to static is fine.
+    try std.testing.expectEqual(@as(usize, 0), r.verify());
 }
