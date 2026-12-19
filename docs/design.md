@@ -249,61 +249,102 @@ A class also lists its **virtual operations**. Because inheritance is single, a 
 
 **Safepoints and crossings.** A crossing into an extension or a script runs to completion before the model can be inspected or moved. Objects move only at safepoints, so handles and `Dyn` pointers held during a crossing stay valid. An extension or script that holds an object between calls keeps a handle, never an address. If the hold must outlast the session, it keeps an ID from the identity layer.
 
-## Reactivity (design)
+## Reactivity: an optional layer (design)
 
-Fields noted `$state` in a class’s `_fields` are sources: a write to one is recorded, and every value derived from it through references is marked stale, then recomputed only when read, each result memoized and the spread stopped wherever a recomputed value comes out the same (Mnemopyx, 2026-12-19). This is the GOM’s side of the reactive runtime in [Reactive geometry and UI](https://claude.ai/artifact/RvihVjP214RcAkp12A7AmZ): the same runes, applied to objects’ fields rather than to a language’s cells. Design only: nothing here is built.
+Reactivity is an optional layer over the base GOM, as identity is (Mnemopyx, 2026-12-19): a program that never imports it pays nothing, and the base type table, headers and serialization do not change. Fields noted `$state` are sources. A write to one is recorded, and what depends on it through references is brought up to date: memoized derived values are recomputed when read, reactive steps (Zig functions) run and may write further state, and the spread stops wherever a value comes out the same. It is the GOM’s side of the reactive runtime in [Reactive geometry and UI](https://claude.ai/artifact/RvihVjP214RcAkp12A7AmZ), applied to objects’ fields. Non-Zig scripting, ASTs and bytecode stay out of gom4z: zliveval remains a separate engine, reached from a reactive step. Design only: nothing here is built.
 
-### Notes in the type table
+### The layer and its tag
 
-| Note in `_fields` | Meaning | Rune |
+The layer is `gom4z.react` (its own file, `react.zig`), built over the registry and the reverse index (`Uses`), as `identity.zig` is. Its notes are in a tag of their own, read only by the layer, so the base `Notes` stays as it is:
+
+```zig
+pub const _react = .{
+    .state = .{ "cells", "formats" },            // $state: sources
+    .derived = .{ .bounds = boundsOf },          // $derived: memoized, pulled, never saved
+    .cutoff = .{ .bounds = nearlyEqual },        // within(old, new); default: byte equality
+    .boundary = true,                            // changes inside leave only through derived results
+};
+```
+
+| In `_react` | Meaning | Rune |
 | --- | --- | --- |
-| `.@"$state"` (or `.{ .state = true }`) | A source. Written only by actions; each write bumps the object’s version and records which field changed. | `$state` |
-| `.{ .derived = fn }` | A memoized value computed by `fn` from the object and what it reaches. Never saved (implies `.unsaved`). | `$derived` |
-| `.{ .cutoff = fn }` | On a derived field: `within(old, new)` decides whether readers need marking. Default: byte equality. | cutoff predicate |
-| `.{ .boundary = true }` | On a class: a change inside reaches the outside only through its derived fields’ results. | boundary |
+| `.state` | Fields that are sources. Written by actions and by reactive steps; each write bumps the object’s version and records the field. | `$state` |
+| `.derived` | Field → pure `fn`, a memoized value computed from the object and what it reaches. Pulled when read; never saved. | `$derived` |
+| `.cutoff` | Field → `within(old, new)`: whether readers need marking. | cutoff predicate |
+| `.boundary` | The class’s changes reach outside only through its derived and written results. | boundary |
 
-The notes live in `Notes` beside `unsaved` and `id_of`, so the registry holds them for every type, Zig-defined or defined at run time by an extension. `$state` is spelt as a quoted identifier in Zig (`.@"$state"`) to match the runes; a plain `.state` is accepted too.
+A run-time class (an extension’s) gives the same as data when it is defined. Without the layer, `_react` is ignored.
 
-### The dependency chain
+### Reactive steps: Zig functions in the chain
 
-Dependencies come from the type table, not from tracking every read. A derived field depends on its own object’s `$state` fields and on the fields it reaches through `Ref(C)` references; the pointer maps (`eachRefSlot`) give those references statically, and the reverse index (`Uses`) turns them around, so a change at an object finds its dependents without a scan. Dynamic dependencies (a lookup by name, a sheet’s `INDIRECT`) are recorded as the derivation runs, as zliveval’s providers do today, and only those.
+A reactive step is a Zig function the layer runs when state it reads changes, and which may write state, whose writes propagate on in the same safepoint (Mnemopyx: state updates must chain into Zig functions that chain into further propagation). It is registered with what it reads and what it writes:
 
-1. An action writes a `$state` field: the object’s version goes up and the field is marked changed.
-2. Push: its own derived fields, then every object the reverse index lists as referring to it, are marked possibly stale, transitively, stopping at boundaries. Nothing is recomputed yet.
-3. Pull: a reader (a frame, an export, a check) asks for a derived field. If it is stale, its inputs are brought up to date first, then it runs.
-4. Early cutoff: a recomputed value equal to the memo (or `within` its cutoff) leaves its readers’ marks cleared without running them.
+```zig
+const recalc = react.step(.{
+    .name = "sheet.formulas",
+    .on = Sheet,                                  // runs per object of this class (or a derived one)
+    .reads = .{ "cells", "formats" },             // its own $state fields that trigger it
+    .via = .{ .{ "sources", "values" } },         // through a Ref field: the referenced objects' fields it reads
+    .writes = .{ "values" },                      // $state fields it may write
+    .run = recalcSheet,                           // fn (ctx: *react.Ctx, s: *Sheet) anyerror!void
+});
+```
 
-### Safepoints
+- **Inputs.** `reads` names the object’s own `$state` fields; `via` names a reference field (its slots come from the pointer maps) and the fields read at the other end. Together they are the step’s static dependencies. A read the types cannot show (a lookup by name, a formula reaching another sheet) is declared as it happens with `ctx.read(obj, "values")`, which records a dynamic edge for the next run.
+- **Writes.** The step writes only through `ctx.write(obj, "values", v)` (or `ctx.mark(obj, "values")` after writing in place). Writes outside `writes` are refused (a panic in debug builds). A write equal to the field’s value is dropped (early cutoff), so nothing downstream runs.
+- **What changed.** `ctx.changed()` lists the (object, field) writes that triggered this run, so a step can work incrementally (zliveval is given only the changed cells).
+- **Ordering.** At registration the layer builds a graph of steps: step A comes before B when A writes a field B reads (directly or `via`). At a safepoint the dirty steps run in that order, each object’s run once; a run’s writes mark further steps, which run later in the same order. Derived fields stay lazy and are pulled whenever a step or a reader asks for them.
+- **Cycles.** A cycle between steps at class level (A writes what B reads and B writes what A reads, or a step reading its own writes) is refused at registration, as zliveval refuses cyclic formulas. At run time a (step, object) triggered a second time in one safepoint (a loop through references between objects) stops propagation there: the objects are flagged with a cycle problem (as a sheet shows `#CYCLE!`) and the values written so far stand.
+- **Errors.** A step returning an error flags its object with the error; its writes from that run are kept or dropped by the step’s `.on_error` (default: dropped), and propagation goes on elsewhere.
+- **Undo and saving.** Step writes are not actions: undo restores the action’s own writes and the steps run again, so the action program and undo stay whole. A field only steps write is normally `.unsaved` (it is rebuilt on open), unless saving it is cheaper than recomputing (a solved sketch); then the step must be deterministic.
 
-Propagation happens at safepoints only, as the reverse index’s updates do. Within an action, writes are collected; at the action’s end (a safepoint) the push step runs once over everything written, so one action costs one propagation however many fields it touched. Derived values are pulled only between safepoints, so a reader never sees half an action. The memo table is keyed by (object, field) and holds the value and the versions of what it read; it is derived data, never saved, rebuilt by reading.
+### The order of one safepoint
+
+1. An action writes `$state` fields: each object’s version goes up and the (object, field) pairs are logged.
+2. At the action’s end, push: derived fields over those fields are marked stale (transitively through references, stopping at boundaries), and steps that read them are queued.
+3. Queued steps run in graph order; their writes are logged and pushed like the action’s, queuing later steps.
+4. When the queue is empty the safepoint ends. Readers then pull derived fields, recomputed only where stale, stopping wherever a recomputed value equals its memo.
+
+Dependencies come from the type table, not from tracking every read: the pointer maps give references statically and `Uses` turns them around, so a change finds its dependents without a scan. The memo table is keyed by (object, field), holds the value and its inputs’ versions, and is never saved.
+
+### Sheet calculation on the reactive model
+
+The goal (Mnemopyx, 2026-12-19): sheet calculation moves onto this layer, formulas applied through zliveval on a state update.
+
+- A sheet’s cells (sources, formulas, formats) are `$state`; its computed values are a field written by the step `sheet.formulas`.
+- `sheet.formulas` keeps the sheet’s zliveval program (unsaved). On a run it hands zliveval the changed cells from `ctx.changed()`; zliveval recomputes only their dependents (its own per-cell graph, cutoff and `#CYCLE!`) and the step writes the values that changed.
+- A formula naming another sheet reads that sheet’s values: zliveval’s reference provider calls `ctx.read(other, "values")`, so the other sheet’s step runs first and a change there runs this one.
+- Things that read a sheet (a dial’s labels, a sketch parameter from a cell) are derived fields or steps reading `values`, so they follow without polling. The per-document `Model.sheet_calc` and its rebuild on shape change go away.
+
+The same pattern later carries the sketch solver: a sketch’s constraints and parameters as `$state`, `sketch.solve` a step writing the solved geometry.
 
 ### Differences from Svelte’s runes
 
-- No proxies: a `$state` field is a plain struct field, its change found by the type table, not by interception.
-- Static dependencies where the types show them (references in the pointer maps); dynamic ones only for lookups.
-- Effects that write state are not allowed: writers are actions, so undo and the saved action program stay whole.
-- Cutoff predicates and boundaries, beyond identity, as in the proposal’s bounded propagation.
+- No proxies: a `$state` field is a plain struct field, its change found by the type table.
+- Static dependencies where the types show them; dynamic ones only for lookups.
+- Effects that write state exist, but only as declared steps, ordered, refused when cyclic, never recorded as actions.
+- Cutoff predicates and boundaries, beyond identity.
 
 ### What gom4z needs
 
 | Piece | Where | Size |
 | --- | --- | --- |
-| `state`, `derived`, `cutoff`, `boundary` in `Notes`; read from `_fields` | `model.zig` | small |
-| A version per object (a side table keyed by header, like identity, so the base header stays two words) | new `react.zig` | small |
-| Change log per action: (object, field) written, closed at a safepoint | `react.zig` | small |
-| Push marking over `Uses` plus each object’s own derived fields, stopping at boundaries | `react.zig` over `uses.zig` | medium |
+| `_react` tag read at registration (and as data for run-time classes) | `react.zig` | small |
+| A version per object in a side table keyed by header (the base header stays two words) | `react.zig` | small |
+| Change log per safepoint: (object, field) written, by actions and steps | `react.zig` | small |
+| Step registry: reads, via, writes; class-level step graph, cycles refused | `react.zig` | medium |
+| Push marking over `Uses` and each object’s derived fields, stopping at boundaries; the step queue in graph order | `react.zig` over `uses.zig` | medium |
+| `Ctx`: read, write, mark, changed; dynamic edges; run-time cycle and error flags | `react.zig` | medium |
 | Memo table (object, field) → value, input versions; pull with early cutoff | `react.zig` | medium |
-| Dynamic dependency recording while a derivation runs | `react.zig` | medium |
-| A run-time derivation for an extension’s fields (a Wasm export as `fn`) | with Extensions and scripting | later |
-
-Graven’s first use would be the space objects: a sheet’s computed cells and a sketch’s solved geometry are derived fields over `$state` inputs, which zliveval and the solver compute today outside the object model.
+| Steps and derivations for an extension’s classes (a Wasm export as `run`) | with Extensions and scripting | later |
 
 ### Open questions
 
-- Should zliveval’s graph become this mechanism (objects’ fields as its cells), or stay a separate engine that GOM derived fields call?
-- Is a derived field a field in the part (memo stored in place) or only in the side table? In place is faster to read; a side table keeps parts the size of their Zig structs.
-- Should `$state` be per field only, or may a whole class be marked so every field is a source?
-- Are references the only dependency edges, or may an ID (`id_of`) count as one too, through the identity layer?
+- Is a derived value stored in the part (fast to read) or only in the memo table (parts stay the size of their Zig structs)? Proposed: the memo table, with a class allowed to keep a step-written field in place.
+- May a whole class be marked `$state` (every field a source), or only fields?
+- Can an object ID (through the identity layer, when both layers are on) count as a dependency edge, or only references?
+- At a run-time cycle, should the values written so far stand (proposed) or the whole safepoint’s step writes be dropped?
+- Should a step be able to say it is costly (the solver, OCCT) and run later, off the action’s safepoint?
 
 ## Status and open questions
 
