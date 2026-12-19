@@ -1192,7 +1192,8 @@ fn EnumNames(comptime T: type) type {
         };
         const values: [e.field_values.len]i64 = blk: {
             var a: [e.field_values.len]i64 = undefined;
-            for (e.field_values, 0..) |v, i| a[i] = @intCast(v);
+            // The low 64 bits, as values are read (`enum(u64)` maxInt among them).
+            for (e.field_values, 0..) |v, i| a[i] = if (v < 0) v else @bitCast(@as(u64, v & std.math.maxInt(u64)));
             break :blk a;
         };
     };
