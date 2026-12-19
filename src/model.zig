@@ -433,7 +433,11 @@ pub const Registry = struct {
                     fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname), .alignment = if (at.@"align") |x| @intCast(x) else 0 };
                     if (list and comptime std.mem.eql(u8, fname, "capacity")) fields[i].notes.unsaved = true;
                 }
-                if (comptime hasCodec(T)) r.infos.items[t.index()].codec = try r.codecOf(al, T);
+                if (comptime hasCodec(T)) {
+                    // Made first: it may add types (the infos move).
+                    const cd = try r.codecOf(al, T);
+                    r.infos.items[t.index()].codec = cd;
+                }
                 break :blk .{ .@"struct" = .{
                     .fields = fields,
                     .defaults = if (comptime allDefaults(T)) @ptrCast(&DefaultOf(T).value) else null,
@@ -1223,7 +1227,7 @@ fn hasCodec(comptime T: type) bool {
 
 fn allDefaults(comptime T: type) bool {
     const s = @typeInfo(T).@"struct";
-    for (s.field_types, s.field_attrs) |ft, fa| if (fa.defaultValue(ft) == null) return false;
+    for (s.field_attrs) |fa| if (fa.default_value_ptr == null) return false;
     return true;
 }
 
