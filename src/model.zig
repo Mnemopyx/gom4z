@@ -214,6 +214,9 @@ pub const Optional = struct {
     some: ?*const fn (*anyopaque) ?*anyopaque,
     /// Sets it to a zeroed payload (the payload) or to null (null).
     set: ?*const fn (*anyopaque, bool) ?*anyopaque = null,
+    /// Null is the payload's zero value (a pointer's, an error set's): no
+    /// flag byte after it.
+    zero_null: bool = false,
 };
 
 /// `len` elements; a sentinel's place after them when `sentinel`.
@@ -408,7 +411,9 @@ pub const Registry = struct {
                     .access = if (u.tag_type != null) &UnionAccessOf(T).access else null,
                 } };
             },
-            .optional => |o| .{ .optional = .{ .child = try r.zigType(al, o.child), .some = &OptionalAccessOf(T).some, .set = &OptionalAccessOf(T).set } },
+            .optional => |o| .{ .optional = .{ .child = try r.zigType(al, o.child), .some = &OptionalAccessOf(T).some, .set = &OptionalAccessOf(T).set, .zero_null = comptime rules.zeroNull(o.child) } },
+            // An error set: its value, an error's number.
+            .error_set => .{ .int = .{ .signedness = .unsigned, .bits = @bitSizeOf(anyerror) } },
             .array => |a| .{ .array = .{ .child = try r.zigType(al, a.child), .len = a.len, .sentinel = a.sentinel_ptr != null } },
             .pointer => |p| .{ .pointer = .{
                 .child = if (comptime hasSize(p.child)) try r.zigType(al, p.child) else .none,
@@ -555,10 +560,7 @@ pub const Registry = struct {
             .@"enum" => |e| r.layout(e.tag),
             .array => |a| rules.array(r.layout(a.child) orelse return null, a.len, a.sentinel),
             .pointer => |p| if (p.size == .slice) rules.slice else rules.pointer,
-            .optional => |o| rules.optional(r.layout(o.child) orelse return null, switch (r.get(o.child).?.type) {
-                .pointer => true,
-                else => false,
-            }),
+            .optional => |o| rules.optional(r.layout(o.child) orelse return null, o.zero_null or r.get(o.child).?.type == .pointer),
             .ref => rules.optional(rules.pointer, true),
             .@"struct" => |s| blk: {
                 var at: u64 = 0;

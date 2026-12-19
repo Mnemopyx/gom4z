@@ -115,6 +115,16 @@ pub fn classOf(header: Layout, base: ?Layout, part: Layout) struct { part_offset
     return .{ .part_offset = offset, .layout = .{ .size = std.mem.alignForward(u64, offset + part.size, a), .alignment = a } };
 }
 
+/// Whether `?T`'s null is `T`'s zero value (no flag byte): a pointer that
+/// cannot be zero, an error set.
+pub fn zeroNull(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| !p.attrs.@"allowzero",
+        .error_set => true,
+        else => false,
+    };
+}
+
 /// Whether the rules can say: not for packed structs and unions (bits, not
 /// bytes), untagged unions in safe builds (a hidden safety tag), opaque
 /// types and functions.
@@ -148,10 +158,7 @@ fn nativeOf(comptime T: type) ?Layout {
             .@"enum" => |e| zig(e.tag_type),
             .array => |a| array(zig(a.child), a.len, a.sentinel_ptr != null),
             .pointer => |p| if (p.size == .slice) slice else pointer,
-            .optional => |o| optional(zig(o.child), switch (@typeInfo(o.child)) {
-                .pointer => |p| !p.attrs.@"allowzero",
-                else => false,
-            }),
+            .optional => |o| optional(zig(o.child), zeroNull(o.child)),
             .@"struct" => |s| blk: {
                 var offsets: [s.field_names.len]u64 = undefined;
                 var fields: [s.field_names.len]Layout = undefined;
