@@ -635,6 +635,73 @@ fn readInt(p: *anyopaque, i: Int, size: u32) i128 {
     return @as(i128, @bitCast(u << shift)) >> shift;
 }
 
+/// Class `C`'s instance layout, worked out at compile time by the same
+/// rule `Registry` uses (header, then each part from the root down, each at
+/// its own alignment): the chain of part types, their offsets, the size.
+pub fn layoutOf(comptime C: type) struct { chain: []const type, offsets: []const usize, size: usize, alignment: usize } {
+    comptime {
+        var types: []const type = &.{};
+        var T = C;
+        while (true) {
+            types = &[_]type{T} ++ types;
+            if (!@hasField(@TypeOf(T.object), "extends")) break;
+            T = T.object.extends;
+        }
+        var offsets: [types.len]usize = undefined;
+        var end: usize = @sizeOf(Header);
+        var al: usize = @alignOf(Header);
+        for (types, 0..) |P, i| {
+            offsets[i] = std.mem.alignForward(usize, end, @alignOf(P));
+            end = offsets[i] + @sizeOf(P);
+            al = @max(al, @alignOf(P));
+        }
+        const final = offsets;
+        return .{ .chain = types, .offsets = &final, .size = std.mem.alignForward(usize, end, al), .alignment = al };
+    }
+}
+
+/// An instance of class `C` as a plain Zig value (Mnemopyx, 2026-12-19:
+/// objects are essentially structs, not forced into a collected heap):
+/// it may live in `.data`, on the stack, inside another struct, or wherever
+/// an allocator puts it. Its bytes are laid out exactly as `Registry.create`
+/// lays out an instance of `C`, so `header()` is a full object to the
+/// registry once `bind` has set its type; `part(P)` reaches a part at an
+/// offset known at compile time, with no lookup.
+pub fn Instance(comptime C: type) type {
+    const L = comptime layoutOf(C);
+    return struct {
+        const I = @This();
+        bytes: [L.size]u8 align(L.alignment) = @splat(0),
+
+        /// An instance holding `parts` (one value per class, root first).
+        /// A static one is zeroed at start and set at run time: Zig lays
+        /// parts out itself, so their bytes can't be fixed at compile time
+        /// unless every part is an `extern struct`.
+        pub fn init(parts: anytype) I {
+            var i: I = .{};
+            inline for (L.chain, 0..) |P, k| i.part(P).* = parts[k];
+            return i;
+        }
+
+        pub fn header(i: *I) *Header {
+            return @ptrCast(&i.bytes);
+        }
+
+        /// Sets its type from `r` (once the registry knows `C`).
+        pub fn bind(i: *I, r: *const Registry) void {
+            i.header().* = .{ .type = r.idOf(C).? };
+        }
+
+        /// Class `P`'s part (`C` or a class above it).
+        pub fn part(i: *I, comptime P: type) *P {
+            inline for (L.chain, L.offsets) |Q, off| {
+                if (Q == P) return @ptrCast(@alignCast(&i.bytes[off]));
+            }
+            @compileError(@typeName(P) ++ " is not " ++ @typeName(C) ++ " or above it");
+        }
+    };
+}
+
 /// Whether `T` declares itself an object of the model.
 pub fn isClass(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "object") and !@hasDecl(T, "gom_ref_target");
@@ -855,4 +922,37 @@ test "a class defined at run time extends a Zig one, named in its namespace" {
     defer r.destroy(al, o);
     @as(*f64, @ptrCast(@alignCast(r.part(o, bin).?.ptr))).* = 42;
     try std.testing.expectEqual(bin, o.type);
+}
+
+var global_frame: Instance(Frame) = .{};
+
+test "objects are structs: static, on the stack, by an allocator" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const frame = try r.class(al, Frame);
+    // The same layout as the registry's.
+    const L = comptime layoutOf(Frame);
+    try std.testing.expectEqual(@as(usize, r.get(frame).?.size), L.size);
+    try std.testing.expectEqual(@as(usize, r.get(frame).?.kind.class.part_offset), L.offsets[2]);
+    // On the stack.
+    var local: Instance(Frame) = .init(.{ Space{ .id = 1, .name = "OnStack" }, Canvas{ .units = .in }, Frame{} });
+    local.bind(&r);
+    try std.testing.expectEqualStrings("OnStack", r.partAs(Space, local.header()).?.name);
+    try std.testing.expect(r.isA(local.header().type, r.idOf(Canvas).?));
+    // In static memory (zeroed at start, its parts set at run time).
+    global_frame = .init(.{ Space{ .id = 3, .name = "InData" }, Canvas{}, Frame{ .margin = 5 } });
+    global_frame.bind(&r);
+    try std.testing.expectEqual(@as(u8, 5), r.partAs(Frame, global_frame.header()).?.margin);
+    try std.testing.expectEqual(@as(u8, 5), global_frame.part(Frame).margin);
+    // One refers to another wherever each lives.
+    local.part(Frame).shown_in = .{ .obj = global_frame.header() };
+    var n: usize = 0;
+    r.eachRef(local.header(), &n, struct {
+        fn f(c: *usize, t: *Header) void {
+            _ = t;
+            c.* += 1;
+        }
+    }.f);
+    try std.testing.expectEqual(@as(usize, 1), n);
 }

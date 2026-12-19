@@ -10,6 +10,8 @@ pub const Kind = model.Kind;
 pub const Field = model.Field;
 pub const Ref = model.Ref;
 pub const isClass = model.isClass;
+pub const Instance = model.Instance;
+pub const layoutOf = model.layoutOf;
 
 test {
     _ = model;
