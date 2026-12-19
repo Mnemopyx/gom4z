@@ -1188,6 +1188,7 @@ pub const React = struct {
         for (rec.changes) |c| switch (c) {
             .created => |o| try rt.track(o),
             .ref => |x| try rt.rewire(x.holder),
+            .refs => |o| try rt.rewire(o),
             .destroyed => |o| rt.untrack(o),
         };
         for (rec.writes) |w| {
@@ -2535,4 +2536,35 @@ fn loopPair(comptime opt_in: bool) !void {
 test "react: one step on a loop that can end the calculation is enough to iterate" {
     try loopPair(true);
     try loopPair(false);
+}
+
+test "react: a slice of references replaced by hand and reported rewires the steps reading through it" {
+    var f: Fixture = .{};
+    try f.init(.{Sheet});
+    defer f.deinit();
+    try f.rt.register(Sheet);
+    const rt = &f.rt;
+    _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
+    f.t.begin();
+    const a = try f.t.createAs(Sheet);
+    const b = try f.t.createAs(Sheet);
+    try rt.set(a, Sheet, "input", 5);
+    try rt.set(b, Sheet, "input", 1);
+    f.t.end();
+    try testing.expectEqual(@as(i64, 1), try rt.get(b, Sheet, "values"));
+    var src = [_]model.Ref(Sheet){.{ .obj = a }};
+    f.t.begin();
+    f.r.partAs(Sheet, b).?.sources = &src;
+    try f.t.rewired(b);
+    f.t.end();
+    try testing.expectEqual(@as(i64, 6), try rt.get(b, Sheet, "values"));
+    f.t.begin();
+    try rt.set(a, Sheet, "input", 7);
+    f.t.end();
+    try testing.expectEqual(@as(i64, 8), try rt.get(b, Sheet, "values"));
+    f.t.begin();
+    f.r.partAs(Sheet, b).?.sources = &.{};
+    try f.t.destroy(a);
+    try f.t.destroy(b);
+    f.t.end();
 }

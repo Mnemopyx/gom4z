@@ -53,6 +53,9 @@ pub const Change = union(enum) {
     destroyed: *Header,
     /// A reference slot `holder` holds was set to `new` (was `old`).
     ref: struct { holder: *Header, slot: *?*Header, old: ?*Header, new: ?*Header },
+    /// `holder`'s references changed wholesale (a slice of references
+    /// replaced): read again.
+    refs: *Header,
 };
 
 /// What one transaction did, given to the hooks at its end.
@@ -225,6 +228,13 @@ pub const Txns = struct {
         slot.* = new;
     }
 
+    /// `holder`'s references changed other than through `setRef` (a slice
+    /// of references replaced, set by hand): read again at the end.
+    pub fn rewired(t: *Txns, holder: *Header) Allocator.Error!void {
+        t.requireOpen();
+        try t.changes.append(t.al, .{ .refs = holder });
+    }
+
     /// A field of class `class`'s part of `obj` was written (`offset`,
     /// `size` within the part).
     pub fn wrote(t: *Txns, obj: *Header, class: TypeId, offset: u32, size: u32) Allocator.Error!void {
@@ -264,6 +274,9 @@ pub const Txns = struct {
                     t.last_error = e;
                 },
                 .ref => |rc| u.update(t.r, t.al, rc.holder) catch |e| {
+                    t.last_error = e;
+                },
+                .refs => |o| u.update(t.r, t.al, o) catch |e| {
                     t.last_error = e;
                 },
                 .destroyed => |o| u.remove(o),
