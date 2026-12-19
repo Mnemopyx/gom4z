@@ -1,0 +1,8 @@
+.{
+    .name = .gom4z,
+    .version = "0.1.0",
+    .fingerprint = 0xc58088b3514bc010,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "docs", "LICENSE", "README.md" },
+}

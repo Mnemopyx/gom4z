@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 the Graven authors. MIT-licensed, as Zig's runtime is (Mnemopyx, 2026-12-19): see LICENSES/MIT.txt.
+// Copyright (c) 2026 the Graven authors. MIT-licensed, as Zig's runtime is (Mnemopyx, 2026-12-19): see LICENSE.
 
 //! The Graven Object Model's type information (Mnemopyx, 2026-12-19): a
 //! run-time type system for Zig, opt-in, single inheritance.
