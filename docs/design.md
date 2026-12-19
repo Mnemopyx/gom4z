@@ -318,6 +318,27 @@ The goal (Mnemopyx, 2026-12-19): sheet calculation moves onto this layer, formul
 
 The same pattern later carries the sketch solver: a sketch’s constraints and parameters as `$state`, `sketch.solve` a step writing the solved geometry.
 
+### The dependency graph, made explicit
+
+The reference dependency tree must be explicit and well understood (Mnemopyx, 2026-12-19). The layer keeps it as data, at two levels, and shows it rather than leaving it implied by code:
+
+- **Class level** (built at registration, fixed until a class or step is added): for each class, its `$state`, derived and step-written fields; which steps read and write them; which reference fields lead to which classes. Steps are ordered from it and class-level cycles are refused from it. `react.graph()` returns it, and it prints as text or Graphviz.
+- **Object level** (kept at safepoints): nodes are (object, field) and (step, object); edges come from the pointer maps through `Uses`, from steps’ `reads`/`via`, and from dynamic reads recorded by `ctx.read`. `react.upstream(obj)` and `react.downstream(obj)` walk it.
+- **In the inspector:** for the chosen object, what it reads and what reads it, by field and step, with each node’s version, stale mark, last run time and the thread that ran it. A trace per safepoint answers “why did this change?”: the action’s writes, then each step run, its writes and the cutoffs that stopped the spread.
+- **Checked:** in debug builds `react.check()` compares the object graph with a fresh walk of the pointer maps, as `Uses.check` does.
+
+### Concurrent propagation
+
+Block updates to independent parts of the model propagate on separate threads; each waits at a rendezvous for the dependents downstream of it to deliver before it proceeds (Mnemopyx, 2026-12-19).
+
+- **Partitioning.** At the safepoint the written (object, field) pairs are the roots. The layer walks downstream from them through the object graph and splits what it reaches into partitions: connected parts sharing no object. Partitions run on separate threads and never touch the same object. A partition too small to repay a thread (a threshold in nodes) runs on the calling thread.
+- **Scheduling.** Within a partition the (step, object) nodes form a graph in class-level step order. Each node counts its upstream nodes still to deliver; it becomes ready at zero and goes to a work-stealing pool (`std.Thread.Pool`). A node with several dirty downstream nodes fans out; one with several upstream nodes is a join.
+- **Rendezvous.** The action that made the block update is the origin: it fans out to its partitions and waits at a rendezvous until every one has delivered, so the action’s safepoint ends only when all propagation inside it has. Joins inside a partition are smaller rendezvous of the same kind: a step on a sheet that reads two other sheets runs once both have delivered.
+- **What a thread may touch.** A node writes only fields of the object it runs on, and only fields its step declares; each field has one writing step (two steps declaring the same field are refused at registration), so writes never overlap. It reads its own object, upstream nodes’ outputs (finished, ordered by the join) and fields not dirty in this safepoint (stable until it ends). A dynamic read of a dirty object not yet delivered waits for it, adding a join at run time; a wait that would close a loop is the run-time cycle and is flagged. Steps do not create or destroy objects or change references: structure changes are actions, so the graph does not change while propagation runs. Scratch memory is per thread.
+- **Safepoints and moves.** Propagation runs inside the safepoint window: no action runs, objects are not moved or compacted, and `Uses` is only read. Moves, compaction and the reverse index’s updates happen before propagation starts or after it ends. Readers (a frame being drawn, an export) see the state before the action or the state after all of it, never a partition half done.
+- **Determinism.** The result does not depend on thread timing: a node runs only when all its inputs are final, and writes are disjoint, so the values equal those of running the graph in order on one thread. Traces, problem flags and error lists are merged at the rendezvous in graph order (step order, then object index), so two runs give the same trace. A single-threaded build or target runs the same graph in that order.
+- **Costly steps.** A step marked `.cost = .deferred` (the sketch solver, OCCT solids) is not waited for. At the safepoint it is given its inputs’ versions and runs on a background thread; its output fields are marked pending, and readers see the previous value marked pending. When it finishes, its writes are committed at the next safepoint if the inputs’ versions still match, and propagate on from there like any write; if an input changed meanwhile, the result is dropped and the step runs again with the newer inputs. Inline steps (the default) are waited for at the rendezvous.
+
 ### Differences from Svelte’s runes
 
 - No proxies: a `$state` field is a plain struct field, its change found by the type table.
@@ -337,6 +358,9 @@ The same pattern later carries the sketch solver: a sketch’s constraints and p
 | `Ctx`: read, write, mark, changed; dynamic edges; run-time cycle and error flags | `react.zig` | medium |
 | Memo table (object, field) → value, input versions; pull with early cutoff | `react.zig` | medium |
 | Steps and derivations for an extension’s classes (a Wasm export as `run`) | with Extensions and scripting | later |
+| Graph as data: react.graph(), upstream/downstream, text and Graphviz dumps, per-safepoint trace, react.check() | react.zig (shown by Graven’s inspector) | medium |
+| Partitioner, ready counts, work-stealing pool, rendezvous and joins, merge in graph order | react\_sched.zig | large |
+| Deferred steps: pending marks, version check on commit, rerun | react\_sched.zig | medium |
 
 ### Open questions
 
@@ -344,7 +368,10 @@ The same pattern later carries the sketch solver: a sketch’s constraints and p
 - May a whole class be marked `$state` (every field a source), or only fields?
 - Can an object ID (through the identity layer, when both layers are on) count as a dependency edge, or only references?
 - At a run-time cycle, should the values written so far stand (proposed) or the whole safepoint’s step writes be dropped?
-- Should a step be able to say it is costly (the solver, OCCT) and run later, off the action’s safepoint?
+- Should only actions change structure (create or destroy objects, change references), as proposed, or may a step create objects that are published at its join?
+- While an inline propagation runs long, does a frame wait for it (proposed), or draw the state before it, which needs that state kept?
+- A deferred step’s result that is stale on arrival: dropped and rerun (proposed), or committed, then rerun?
+- Does the propagation pool share threads with Graven’s other jobs (3D mesh jobs, glyph fields), or have its own?
 
 ## Status and open questions
 
