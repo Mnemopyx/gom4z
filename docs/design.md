@@ -339,12 +339,48 @@ Block updates to independent parts of the model propagate on separate threads; e
 - **Determinism.** The result does not depend on thread timing: a node runs only when all its inputs are final, and writes are disjoint, so the values equal those of running the graph in order on one thread. Traces, problem flags and error lists are merged at the rendezvous in graph order (step order, then object index), so two runs give the same trace. A single-threaded build or target runs the same graph in that order.
 - **Costly steps.** A step marked `.cost = .deferred` (the sketch solver, OCCT solids) is not waited for. At the safepoint it is given its inputs’ versions and runs on a background thread; its output fields are marked pending, and readers see the previous value marked pending. When it finishes, its writes are committed at the next safepoint if the inputs’ versions still match, and propagate on from there like any write; if an input changed meanwhile, the result is dropped and the step runs again with the newer inputs. Inline steps (the default) are waited for at the rendezvous.
 
-### Differences from Svelte’s runes
+### Effects
 
-- No proxies: a `$state` field is a plain struct field, its change found by the type table.
-- Static dependencies where the types show them; dynamic ones only for lookups.
-- Effects that write state exist, but only as declared steps, ordered, refused when cyclic, never recorded as actions.
-- Cutoff predicates and boundaries, beyond identity.
+The GOM’s reactivity shares most of the goals of Svelte 5’s, so it has effects too: functions run because state they read changed, for what lies outside the object graph (Mnemopyx, 2026-12-19). A step writes state and is part of the propagation; an effect writes nothing in the graph.
+
+```zig
+const redraw = react.effect(.{
+    .name = "canvas.invalidate",
+    .on = Canvas,                    // per object of this class; null: one effect for the whole model (an effect root)
+    .reads = .{ "panels" },
+    .via = .{ .{ "sheets", "values" } },
+    .when = .post,                   // .pre: before propagation applies; .post: after the rendezvous
+    .thread = .main,                 // .main (default) or .pool
+    .run = invalidateCanvas,         // fn (ctx: *react.EffectCtx, c: *Canvas) ?react.Teardown
+});
+```
+
+- **Pre-update effects** (`.when = .pre`, Svelte’s `$effect.pre`) run at the safepoint after the action’s writes are logged and before any step runs. They see the action’s new `$state` and the previous outputs of steps and derived fields. Uses: keep what is about to change (old bounds for an animation, a scroll or caret position to restore, an old value for the trace), and cancel deferred jobs whose inputs just changed.
+- **Post-update effects** (`.when = .post`, Svelte’s `$effect`) run after the rendezvous and the merge, when every inline step has delivered, so they see one consistent state. Uses: invalidate render caches (glyph atlas entries, 3D meshes, MSDF fields, sheet cell layouts) and ask for a redraw; notify extensions, scripts and MCP clients that subscribed to objects; mark the document changed for autosave; refresh the Browser. A deferred step’s results bring their post effects at the safepoint where they are committed.
+- **Dependencies** are declared like a step’s (`reads`, `via`), with dynamic reads recorded by `ctx.read`. `ctx.untrack(fn)` (Svelte’s `untrack`) reads without making a dependency, and `ctx.peek(obj, field)` reads one field that way.
+- **No writes to state.** An effect’s context has no `write`. `ctx.dispatch(action)` queues an action instead, run after the current safepoint as an action of its own, with its own undo entry and its own propagation. A chain of dispatches deeper than a limit (default 8) is stopped and flagged, as Svelte stops an effect loop.
+- **Teardown.** `run` may return a `Teardown` (a function and its context). It runs before the effect runs again for that object, when the object is destroyed, and when the effect is unregistered (an extension unloaded). All teardowns due at a safepoint run before any of that safepoint’s effects.
+- **Threads.** Pre effects run on the action’s thread, before the fan-out. Post effects run on the main thread by default, since render caches, the UI and extension calls live there; `.thread = .pool` lets an effect that touches only its own object’s cache run in the pool, joined before the safepoint ends.
+- **Ordering.** Effects run in graph order: upstream objects before downstream, then by class-level order, then by object index, so their order is the same every run. Pre effects all run before any step, post effects all after the last inline step. Effects never run while a partition is half done.
+
+### Svelte 5 terms in the GOM
+
+| Svelte 5 | GOM | Difference |
+| --- | --- | --- |
+| `$state` | `_react.state` field | A plain struct field, no proxy; written by actions and steps, found by the type table. |
+| `$state.raw` | every `$state` field | No deep proxies: depth comes from reference fields to other objects, each with its own state. |
+| `$derived`, `$derived.by` | `_react.derived` field → `fn` | The same lazy memo; a `.cutoff` predicate besides equality. |
+| (none; writing state in `$effect` is discouraged) | reactive step | A declared, ordered writer of state, part of the propagation, refused when cyclic. |
+| `$effect.pre` | `react.effect(.{ .when = .pre })` | Before steps run, on the action’s thread. |
+| `$effect` | `react.effect(.{ .when = .post })` | After the rendezvous; main thread by default. |
+| teardown returned from `$effect` | `Teardown` returned by `run` | Also on object destroy and extension unload. |
+| `$effect.root` | `react.effect(.{ .on = null })` | One effect for the model, torn down when unregistered. |
+| `$effect.tracking()` | `ctx.tracking()` | Whether a read now makes a dependency. |
+| `untrack` | `ctx.untrack(fn)`, `ctx.peek` | Same. |
+| batching until a microtask; `flushSync` | one action = one batch; its safepoint flushes; `react.flush()` forces one (tests) | Batches are actions, so undo and the action program follow them. |
+| `tick()` | `react.settled()` | Returns when the safepoint and its post effects are done (deferred steps aside). |
+| `$inspect` | the inspector and the per-safepoint trace | The graph itself is shown, not only values. |
+| dependencies tracked at run time | static from the type table, dynamic only for lookups | Known before anything runs, so partitions and order can be planned. |
 
 ### What gom4z needs
 
@@ -361,6 +397,7 @@ Block updates to independent parts of the model propagate on separate threads; e
 | Graph as data: react.graph(), upstream/downstream, text and Graphviz dumps, per-safepoint trace, react.check() | react.zig (shown by Graven’s inspector) | medium |
 | Partitioner, ready counts, work-stealing pool, rendezvous and joins, merge in graph order | react\_sched.zig | large |
 | Deferred steps: pending marks, version check on commit, rerun | react\_sched.zig | medium |
+| Effects: pre and post queues in graph order, teardowns, untrack/peek, dispatch queue with a depth limit, flush/settled | react.zig | medium |
 
 ### Open questions
 
@@ -372,6 +409,8 @@ Block updates to independent parts of the model propagate on separate threads; e
 - While an inline propagation runs long, does a frame wait for it (proposed), or draw the state before it, which needs that state kept?
 - A deferred step’s result that is stale on arrival: dropped and rerun (proposed), or committed, then rerun?
 - Does the propagation pool share threads with Graven’s other jobs (3D mesh jobs, glyph fields), or have its own?
+- Is a dispatched action from an effect its own undo step (proposed), or folded into the action that caused it?
+- Should post effects run before the safepoint closes (proposed: yes, so `react.settled()` covers them) or after, overlapping the next action?
 
 ## Status and open questions
 
