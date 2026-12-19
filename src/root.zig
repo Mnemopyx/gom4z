@@ -28,6 +28,9 @@ pub const Uses = uses.Uses;
 /// structure changes.
 pub const txn = @import("txn.zig");
 pub const Txns = txn.Txns;
+/// The reactive layer: $state, derived values, steps, push-pull.
+pub const react = @import("react.zig");
+pub const React = react.React;
 pub const Segment = model.Segment;
 pub const segmentOf = model.segmentOf;
 pub const layoutOf = model.layoutOf;
@@ -43,4 +46,5 @@ test {
     _ = identity;
     _ = uses;
     _ = txn;
+    _ = react;
 }
