@@ -516,7 +516,7 @@ pub const Seen = struct {
     /// Object `o`'s number in the set, if it is saved in another file.
     pub fn elsewhere(x: Seen, o: *Header) ?u32 {
         const os = x.outside orelse return null;
-        if (x.index.contains(o)) return null;
+        if (!os.away(o, x.index)) return null;
         return os.at.get(o);
     }
 
