@@ -44,6 +44,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const rules = @import("layout.zig");
+const native_endian = @import("builtin").cpu.arch.endian();
 const log = std.log.scoped(.gom);
 pub const Layout = rules.Layout;
 
@@ -315,6 +316,55 @@ pub const Union = struct {
     tag: TypeId,
     fields: []const Field,
     access: ?*const UnionAccess,
+    /// For one defined at run time (`access` null): where its tag and
+    /// payload lie, the tag's width in bytes (0: not one), the payload's
+    /// size, and each field's tag value.
+    tag_at: u32 = 0,
+    tag_size: u8 = 0,
+    payload_at: u32 = 0,
+    payload_size: u32 = 0,
+    tag_values: []const i64 = &.{},
+
+    /// Whether its active field can be reached (a tagged union).
+    pub fn reachable(u: Union) bool {
+        return u.access != null or u.tag_size != 0;
+    }
+
+    /// Its active field's index.
+    pub fn active(u: Union, ptr: *const anyopaque) u32 {
+        if (u.access) |a| return a.active(ptr);
+        const b: [*]const u8 = @ptrCast(ptr);
+        const v = std.mem.readVarInt(u64, b[u.tag_at..][0..u.tag_size], native_endian);
+        const mask: u64 = if (u.tag_size >= 8) std.math.maxInt(u64) else (@as(u64, 1) << @as(u6, @intCast(8 * @as(u32, u.tag_size)))) - 1;
+        for (u.tag_values, 0..) |x, k| {
+            const w: u64 = @bitCast(x);
+            if (w & mask == v) return @intCast(k);
+        }
+        return 0;
+    }
+
+    /// Its active field's payload.
+    pub fn payload(u: Union, ptr: *anyopaque) *anyopaque {
+        if (u.access) |a| return a.payload(ptr);
+        const b: [*]u8 = @ptrCast(ptr);
+        return b + u.payload_at;
+    }
+
+    /// Makes field `i` the active one, its payload zeroed: the payload.
+    pub fn activate(u: Union, ptr: *anyopaque, i: u32) *anyopaque {
+        if (u.access) |a| return a.activate(ptr, i);
+        const b: [*]u8 = @ptrCast(ptr);
+        @memset(b[u.payload_at..][0..u.payload_size], 0);
+        const v: u64 = @bitCast(u.tag_values[i]);
+        const t = b[u.tag_at..][0..u.tag_size];
+        switch (u.tag_size) {
+            1 => t[0] = @truncate(v),
+            2 => std.mem.writeInt(u16, t[0..2], @truncate(v), native_endian),
+            4 => std.mem.writeInt(u32, t[0..4], @truncate(v), native_endian),
+            else => std.mem.writeInt(u64, t[0..8], v, native_endian),
+        }
+        return b + u.payload_at;
+    }
 };
 
 /// Comptime-made functions reaching a tagged union's active field.
@@ -440,7 +490,13 @@ pub const Registry = struct {
             }
             switch (inf.type) {
                 .@"struct" => |s| al.free(s.fields),
-                .@"union" => |u| al.free(u.fields),
+                .@"union" => |u| {
+                    if (inf.from_file) {
+                        for (u.fields) |f| al.free(f.name);
+                        al.free(u.tag_values);
+                    }
+                    al.free(u.fields);
+                },
                 else => {},
             }
         }
@@ -1002,10 +1058,10 @@ pub const Registry = struct {
                 const x: Visit = .{ .name = v.name, .type = o.child, .ptr = pp, .depth = d };
                 if (f(ctx, x)) r.walkInside(x, ctx, f);
             },
-            .@"union" => |u| if (u.access) |acc| {
-                const i = acc.active(v.ptr);
+            .@"union" => |u| if (u.reachable()) {
+                const i = u.active(v.ptr);
                 const fd = u.fields[i];
-                const x: Visit = .{ .name = fd.name, .type = fd.type, .ptr = acc.payload(v.ptr), .depth = d };
+                const x: Visit = .{ .name = fd.name, .type = fd.type, .ptr = u.payload(v.ptr), .depth = d };
                 if (f(ctx, x)) r.walkInside(x, ctx, f);
             },
             else => {},
@@ -1495,7 +1551,14 @@ fn OptionalAccessOf(comptime O: type) type {
                 x.* = null;
                 return null;
             }
-            x.* = @as(@typeInfo(O).optional.child, undefined);
+            const C = @typeInfo(O).optional.child;
+            // A pointer's or slice's: null is the zero address, the
+            // payload the optional itself (set by whoever fills it).
+            if (comptime rules.zeroNull(C)) {
+                @memset(std.mem.asBytes(x), 0);
+                return p;
+            }
+            x.* = @as(C, undefined);
             const v = &x.*.?;
             @memset(std.mem.asBytes(v), 0);
             return @ptrCast(v);

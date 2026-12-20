@@ -366,11 +366,10 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
             try writeValue(r, o, seen, op.child, pl);
         } else try o.int(u8, 0),
         .@"union" => |u| {
-            const acc = u.access.?;
-            const i = acc.active(ptr);
+            const i = u.active(ptr);
             try o.int(u32, i);
             const fd = u.fields[i];
-            if (serial.writable(r, fd.type)) try writeValue(r, o, seen, fd.type, acc.payload(ptr));
+            if (serial.writable(r, fd.type)) try writeValue(r, o, seen, fd.type, u.payload(ptr));
         },
         .ref => {
             const p: *const ?*Header = @ptrCast(@alignCast(ptr));
@@ -697,6 +696,48 @@ const Define = struct {
                 };
                 break :blk try d.add(ft, st, .{ .@"struct" = .{ .fields = fields, .list = ft.list } });
             },
+            .@"union" => blk: {
+                // Tagged only: an untagged one's active field is unknown.
+                const tf = ft.tag orelse return null;
+                const tag = try d.typeOf(tf) orelse return null;
+                const te = switch (d.r.get(tag).?.type) {
+                    .@"enum" => |e| e,
+                    else => return null,
+                };
+                const tl = d.layoutOf(tag);
+                const fields = try d.al.alloc(model.Field, ft.fields.len);
+                const values = try d.al.alloc(i64, ft.fields.len);
+                var made: usize = 0;
+                errdefer {
+                    for (fields[0..made]) |x| d.al.free(x.name);
+                    d.al.free(fields);
+                    d.al.free(values);
+                }
+                var ps: u64 = 0;
+                var pa: u64 = 1;
+                for (ft.fields, fields, values) |ff, *o, *v| {
+                    const t = try d.typeOf(ff.type) orelse {
+                        for (fields[0..made]) |x| d.al.free(x.name);
+                        d.al.free(fields);
+                        d.al.free(values);
+                        return null;
+                    };
+                    const l = d.layoutOf(t);
+                    ps = @max(ps, l.size);
+                    pa = @max(pa, l.alignment);
+                    o.* = .{ .name = try d.al.dupe(u8, ff.name), .type = t, .offset = 0 };
+                    made += 1;
+                    v.* = for (te.names, te.values) |n, x| {
+                        if (std.mem.eql(u8, n, ff.name)) break x;
+                    } else return error.BadFile;
+                }
+                ps = std.mem.alignForward(u64, ps, pa);
+                const lay = rules.unionOf(&.{.{ .size = ps, .alignment = pa }}, tl);
+                var tag_at: u64 = 0;
+                var payload_at: u64 = 0;
+                if (tl.alignment >= pa) payload_at = std.mem.alignForward(u64, tl.size, pa) else tag_at = std.mem.alignForward(u64, ps, tl.alignment);
+                break :blk try d.add(ft, lay, .{ .@"union" = .{ .tag = tag, .fields = fields, .access = null, .tag_at = @intCast(tag_at), .tag_size = @intCast(tl.size), .payload_at = @intCast(payload_at), .payload_size = @intCast(ps), .tag_values = values } });
+            },
             .optional => blk: {
                 const child = try d.typeOf(ft.child orelse return null) orelse return null;
                 const cl = d.layoutOf(child);
@@ -1004,14 +1045,14 @@ const Ctx = struct {
                 try c.readValue(f, o.child, pl);
             },
             .@"union" => |u| {
-                const acc = u.access orelse return c.skip(f);
+                if (!u.reachable()) return c.skip(f);
                 if (ftype.kind != .@"union") return c.skip(f);
                 const i = try c.in.int(u32);
                 if (i >= ftype.fields.len) return error.BadFile;
                 const fd = ftype.fields[i];
                 const fw = c.ft(fd.type).writable;
                 for (u.fields, 0..) |of, k| if (std.mem.eql(u8, of.name, fd.name)) {
-                    const pl = acc.activate(ptr, @intCast(k));
+                    const pl = u.activate(ptr, @intCast(k));
                     initValue(r, of.type, pl);
                     if (fw) try c.readValue(fd.type, of.type, pl);
                     return;
@@ -1745,6 +1786,7 @@ test "a class the reader lacks: defined from the file's types, read and written 
         corners: []const Pt = &.{},
         label: ?[]const u8 = null,
         base: model.Ref(Composite) = .{},
+        shape: union(enum) { none, round: f64, notched: struct { depth: f64 = 0, count: u16 = 0 } } = .none,
     };
     // The newer app: knows Star.
     var rn: Registry = .{ .track = false };
@@ -1756,7 +1798,7 @@ test "a class the reader lacks: defined from the file's types, read and written 
     const o = try N.create(&rn, aa, Star);
     N.partAs(&rn, Composite, o).?.name = "star";
     const sp = N.partAs(&rn, Star, o).?;
-    sp.* = .{ .points = 7, .r = 12.5, .inner = 4, .mode = .circumscribed, .corners = &.{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 } }, .label = "S", .base = .{ .obj = plain } };
+    sp.* = .{ .points = 7, .r = 12.5, .inner = 4, .mode = .circumscribed, .corners = &.{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 } }, .label = "S", .base = .{ .obj = plain }, .shape = .{ .notched = .{ .depth = 0.5, .count = 3 } } };
     var f: std.Io.Writer.Allocating = .init(al);
     defer f.deinit();
     try write(&rn, al, &.{ o, plain }, &f.writer);
@@ -1788,4 +1830,6 @@ test "a class the reader lacks: defined from the file's types, read and written 
     try std.testing.expectEqual(@as(f64, 4), b.corners[1].y);
     try std.testing.expectEqualStrings("S", b.label.?);
     try std.testing.expectEqualStrings("plain", N.partAs(&rn, Composite, b.base.obj.?).?.name);
+    try std.testing.expectEqual(@as(u16, 3), b.shape.notched.count);
+    try std.testing.expectEqual(@as(f64, 0.5), b.shape.notched.depth);
 }

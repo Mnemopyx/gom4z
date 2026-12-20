@@ -501,7 +501,7 @@ pub fn writable(r: *const Registry, t: TypeId) bool {
     return switch (r.get(t).?.type) {
         .void, .namespace, .@"opaque", .class => false,
         .pointer => |p| p.size == .slice and p.child != .none and writable(r, p.child),
-        .@"union" => |u| u.access != null,
+        .@"union" => |u| u.reachable(),
         .optional => |o| (o.some != null or o.payload_size != 0) and writable(r, o.child),
         .array => |a| writable(r, a.child),
         else => true,
@@ -597,11 +597,10 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId
         },
         .optional => |o| if (o.get(ptr)) |pl| try writeValue(r, s, index, o.child, pl) else try s.write(null),
         .@"union" => |u| {
-            const acc = u.access.?;
-            const fd = u.fields[acc.active(ptr)];
+            const fd = u.fields[u.active(ptr)];
             try s.beginObject();
             try s.objectField(fd.name);
-            if (writable(r, fd.type)) try writeValue(r, s, index, fd.type, acc.payload(ptr)) else try s.write(null);
+            if (writable(r, fd.type)) try writeValue(r, s, index, fd.type, u.payload(ptr)) else try s.write(null);
             try s.endObject();
         },
         .ref => {
@@ -1000,11 +999,11 @@ const Ctx = struct {
                 }
             },
             .@"union" => |u| {
-                const acc = u.access orelse return;
+                if (!u.reachable()) return;
                 if (v != .object or v.object.count() != 1) return error.BadFile;
                 const name = v.object.keys()[0];
                 for (u.fields, 0..) |f, k| if (std.mem.eql(u8, f.name, name)) {
-                    const pl = acc.activate(ptr, @intCast(k));
+                    const pl = u.activate(ptr, @intCast(k));
                     c.initValue(f.type, pl);
                     const x = v.object.values()[0];
                     if (x != .null or r.get(f.type).?.type == .optional) try c.readValue(f.type, pl, x);
