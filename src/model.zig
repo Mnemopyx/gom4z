@@ -84,6 +84,12 @@ pub const Obj = struct {
     pub fn addr(o: Obj) usize {
         return @intFromPtr(o.ptr);
     }
+
+    /// Where `o` is in `list` (by address), if it is.
+    pub fn indexIn(o: Obj, list: []const Obj) ?usize {
+        for (list, 0..) |x, i| if (x.ptr == o.ptr) return i;
+        return null;
+    }
 };
 
 /// A reference as objects hold it: the address and the exact class (a
