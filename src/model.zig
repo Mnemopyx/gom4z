@@ -275,6 +275,21 @@ pub const Type = union(enum) {
     namespace,
     /// Known by size alone (a function pointer, an opaque type).
     @"opaque",
+    /// A function's type: its parameters, its result, whether it may
+    /// fail (a Zig `fn` type; no size: values are `function`s).
+    signature: Signature,
+    /// A function as a value (`fns.Fn(F)`): a thunk and its context,
+    /// of the signature named (two pointers).
+    function: TypeId,
+};
+
+/// A function's type as the table holds it.
+pub const Signature = struct {
+    params: []const TypeId,
+    /// The result (its payload when it may fail).
+    ret: TypeId,
+    /// Whether it may return an error.
+    fallible: bool,
 };
 
 pub const Int = struct { signedness: std.builtin.Signedness, bits: u16 };
@@ -556,6 +571,7 @@ pub const Registry = struct {
             }
             switch (inf.type) {
                 .@"struct" => |s| al.free(s.fields),
+                .signature => |g| al.free(g.params),
                 .@"union" => |u| {
                     if (inf.from_file) {
                         for (u.fields) |f| al.free(f.name);
@@ -582,6 +598,14 @@ pub const Registry = struct {
     pub fn add(r: *Registry, al: Allocator, inf: Info) Allocator.Error!TypeId {
         try r.infos.append(al, inf);
         return @enumFromInt(r.infos.items.len - 1);
+    }
+
+    /// A function type made at run time (a function a script defines):
+    /// `params` are copied.
+    pub fn signature(r: *Registry, al: Allocator, params: []const TypeId, ret: TypeId, fallible: bool) Allocator.Error!TypeId {
+        const ps = try al.dupe(TypeId, params);
+        errdefer al.free(ps);
+        return r.add(al, .{ .name = "fn", .size = 0, .alignment = .@"1", .type = .{ .signature = .{ .params = ps, .ret = ret, .fallible = fallible } } });
     }
 
     fn nameKey(buf: []u8, scope: TypeId, name: []const u8) []const u8 {
@@ -685,8 +709,20 @@ pub const Registry = struct {
                 .names = &EnumNames(T).names,
                 .values = &EnumNames(T).values,
             } },
+            .@"fn" => |f| blk: {
+                const params = try al.alloc(TypeId, f.param_types.len);
+                inline for (f.param_types, 0..) |P, i| params[i] = try r.zigType(al, P orelse @compileError(@typeName(T) ++ ": a generic parameter has no type in the table (instantiate it: fns.at)"));
+                const R = f.return_type orelse @compileError(@typeName(T) ++ ": a generic result has no type in the table");
+                const fallible = @typeInfo(R) == .error_union;
+                break :blk .{ .signature = .{
+                    .params = params,
+                    .ret = try r.zigType(al, if (fallible) @typeInfo(R).error_union.payload else R),
+                    .fallible = fallible,
+                } };
+            },
             .@"struct" => |s| blk: {
                 if (comptime @hasDecl(T, "gom_ref_target")) break :blk .{ .ref = try r.zigType(al, T.gom_ref_target) };
+                if (comptime @hasDecl(T, "gom_fn")) break :blk .{ .function = try r.zigType(al, T.gom_fn) };
                 const fields = try al.alloc(Field, s.field_names.len);
                 const list = comptime isList(T);
                 inline for (s.field_names, s.field_types, s.field_attrs, 0..) |fname, ftype, at, i| {
@@ -894,6 +930,8 @@ pub const Registry = struct {
             .pointer => |p| if (p.size == .slice) rules.slice else rules.pointer,
             .optional => |o| rules.optional(r.layout(o.child) orelse return null, o.zero_null or r.get(o.child).?.type == .pointer),
             .ref => rules.ref,
+            .signature => rules.zero,
+            .function => rules.slice,
             .@"struct" => |s| blk: {
                 var at: u64 = 0;
                 var a: u64 = 1;

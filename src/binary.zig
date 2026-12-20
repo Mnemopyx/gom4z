@@ -82,6 +82,8 @@ const Kind = enum(u8) {
     class = 11,
     namespace = 12,
     @"opaque" = 13,
+    signature = 14,
+    function = 15,
     _,
 };
 
@@ -304,6 +306,13 @@ fn writeDescriptor(r: *const Registry, o: *Out, at: *const std.AutoHashMapUnmana
             try o.int(u32, plusOne(at, p.child));
         },
         .ref => |target| try o.int(u32, at.get(target).?),
+        .signature => |g| {
+            try o.int(u32, @intCast(g.params.len));
+            for (g.params) |p| try o.int(u32, at.get(p).?);
+            try o.int(u32, at.get(g.ret).?);
+            try o.int(u8, @intFromBool(g.fallible));
+        },
+        .function => |g| try o.int(u32, at.get(g).?),
         .class => |c| {
             try o.int(u32, plusOne(at, c.parent));
             try o.int(u32, at.get(c.part).?);
@@ -558,6 +567,18 @@ fn readDescriptors(a: Allocator, in_: *In) ReadError![]FType {
                 t.parent = optIndex(try in.int(u32));
                 t.part = try in.int(u32);
             },
+            // A function's type (never a value in files): its parameters
+            // as nameless fields, its result as the child.
+            .signature => {
+                const n = try in.int(u32);
+                if (n > bytes.len) return error.BadFile;
+                const fs = try a.alloc(FField, n);
+                for (fs) |*f| f.* = .{ .name = "", .type = try in.int(u32) };
+                t.fields = fs;
+                t.child = try in.int(u32);
+                t.list = (try in.int(u8)) != 0;
+            },
+            .function => t.child = try in.int(u32),
             .void, .bool, .namespace, .@"opaque" => {},
             _ => return error.BadFile,
         }

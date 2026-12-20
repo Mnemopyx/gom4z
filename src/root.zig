@@ -58,3 +58,6 @@ test {
 /// called through generated thunks.
 pub const fns = @import("fns.zig");
 pub const Functions = fns.Functions;
+pub const Fn = fns.Fn;
+pub const Dyn = fns.Dyn;
+pub const Signature = model.Signature;

@@ -83,3 +83,40 @@ pub fn isPrime(n: u64) bool {
     while (d * d <= n) : (d += 1) if (n % d == 0) return false;
     return true;
 }
+
+/// Functions taking a function: handed one made in Zig or typed at the
+/// prompt (`f(x) = x^2`), each call going through its thunk.
+const Fn = @import("gom4z").Fn;
+pub const Unary = Fn(fn (f64) f64);
+
+/// The integral of `f` from `a` to `b` (Simpson's rule, 1000 intervals).
+pub fn integrate(f: Unary, a: f64, b: f64) !f64 {
+    const n = 1000;
+    const h = (b - a) / n;
+    var s = try f.call(.{a}) + try f.call(.{b});
+    for (1..n) |i| s += (if (i % 2 == 1) @as(f64, 4) else 2) * try f.call(.{a + h * @as(f64, @floatFromInt(i))});
+    return s * h / 3;
+}
+
+/// A root of `f` between `a` and `b`, where `f` changes sign (bisection).
+pub fn root(f: Unary, a: f64, b: f64) !f64 {
+    var lo = a;
+    var hi = b;
+    var flo = try f.call(.{lo});
+    if (flo * try f.call(.{hi}) > 0) return error.NoSignChange;
+    for (0..200) |_| {
+        const mid = (lo + hi) / 2;
+        const fm = try f.call(.{mid});
+        if ((fm < 0) == (flo < 0)) {
+            lo = mid;
+            flo = fm;
+        } else hi = mid;
+    }
+    return (lo + hi) / 2;
+}
+
+/// The slope of `f` at `x` (central difference).
+pub fn slope(f: Unary, x: f64) !f64 {
+    const h = 1e-6 * @max(1, @abs(x));
+    return (try f.call(.{x + h}) - try f.call(.{x - h})) / (2 * h);
+}

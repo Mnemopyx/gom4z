@@ -416,6 +416,11 @@ pub fn collect(r: *const Registry, al: Allocator, t: TypeId, list: *std.ArrayLis
         .array => |a| try collect(r, al, a.child, list, at),
         .pointer => |p| try collect(r, al, p.child, list, at),
         .ref => |target| try collect(r, al, target, list, at),
+        .signature => |sg| {
+            for (sg.params) |p| try collect(r, al, p, list, at);
+            try collect(r, al, sg.ret, list, at);
+        },
+        .function => |sg| try collect(r, al, sg, list, at),
         .class => |c| {
             try collect(r, al, c.parent, list, at);
             try collect(r, al, c.part, list, at);
@@ -480,6 +485,20 @@ fn shapeInto(r: *const Registry, t: TypeId, h: *std.hash.Wyhash, top: bool) void
             shapeInto(r, p.child, h, false);
         },
         .ref => |target| shapeInto(r, target, h, false),
+        // A function's type: its parameters and result by shape (named
+        // types by name), so code compiled elsewhere hashes it the same.
+        .signature => |g| {
+            var n: [4]u8 = undefined;
+            std.mem.writeInt(u32, &n, @intCast(g.params.len), .little);
+            h.update(&n);
+            for (g.params) |p| shapeInto(r, p, h, false);
+            // Not whether it may fail: every call through a thunk may
+            // (`Fn.call` returns an error union), so a function that never
+            // fails fits where one that may is expected, and the other way.
+            h.update("->");
+            shapeInto(r, g.ret, h, false);
+        },
+        .function => |g| shapeInto(r, g, h, false),
         .class => |c| {
             shapeInto(r, c.parent, h, false);
             shapeInto(r, c.part, h, false);
@@ -500,7 +519,7 @@ pub fn reach(r: *const Registry, al: Allocator, o: Obj, order: *std.ArrayList(Ob
 /// Whether a value of `t` is written at all.
 pub fn writable(r: *const Registry, t: TypeId) bool {
     return switch (r.get(t).?.type) {
-        .void, .namespace, .@"opaque", .class => false,
+        .void, .namespace, .@"opaque", .class, .signature, .function => false,
         .pointer => |p| p.child != .none and (p.size == .slice or (p.size == .one and p.is_const and r.get(p.child).?.type != .class and !r.get(p.child).?.is_part)) and writable(r, p.child),
         .@"union" => |u| u.reachable(),
         .optional => |o| (o.some != null or o.payload_size != 0) and writable(r, o.child),
