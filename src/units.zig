@@ -299,7 +299,7 @@ const builtin_units = [_]UnitDef{
     .{ .name = "radian", .symbol = "rad", .dim = .{ .angle = 1 }, .factor = 1, .si = true },
     .{ .name = "milliradian", .symbol = "mrad", .dim = .{ .angle = 1 }, .factor = 1e-3 },
     .{ .name = "microradian", .symbol = "µrad", .aliases = &.{"urad"}, .dim = .{ .angle = 1 }, .factor = 1e-6 },
-    .{ .name = "percent", .symbol = "%", .dim = .none, .factor = 0.01 },
+    .{ .name = "percent", .symbol = "%", .aliases = &.{"percent"}, .dim = .none, .factor = 0.01 },
     .{ .name = "gram", .symbol = "g", .dim = M, .factor = 1e-3, .si = true },
     .{ .name = "kilogram", .symbol = "kg", .dim = M, .factor = 1 },
     .{ .name = "second", .symbol = "s", .aliases = &.{"sec"}, .dim = T, .factor = 1, .si = true },
