@@ -1477,3 +1477,40 @@ test "values in a list that holds references now: each made an object holding it
     try std.testing.expectEqual(@as(i32, 5), S1.partAs(&r1, PinObj, pins[1].obj.?).?.data.x);
     try std.testing.expectEqualStrings("a", S1.partAs(&r1, PinObj, pins[0].obj.?).?.data.name);
 }
+
+test "a class held by value inside another keeps its fields" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const ProbeFormula = struct {
+        pub const _class = .{};
+        pub const _fields = .{ .code = .unsaved };
+        source: []const u8 = "",
+        code: []const u8 = "",
+    };
+    const BindProbe = struct {
+        pub const _class = .{};
+        target: union(enum) { other: u64, field: struct { object: u128, name: []const u8 } } = .{ .other = 0 },
+        formula: ProbeFormula = .{},
+        applied: ?f64 = null,
+    };
+    var r: Registry = .{ .track = false };
+    defer r.deinit(al);
+    const S = model.Static(.{ ProbeFormula, BindProbe });
+    try S.register(&r, al);
+    const o = try S.create(&r, aa, BindProbe);
+    const p = S.partAs(&r, BindProbe, o).?;
+    p.target = .{ .field = .{ .object = 9, .name = "w" } };
+    p.formula = .{ .source = "=4*u", .code = "xx" };
+    p.applied = 2.5;
+    var f: std.Io.Writer.Allocating = .init(al);
+    defer f.deinit();
+    try write(&r, al, &.{o}, &f.writer);
+    const t = try serial.readWith(&r, aa, aa, f.written(), .{});
+    const b = S.partAs(&r, BindProbe, t.roots[0]).?;
+    try std.testing.expectEqualStrings("=4*u", b.formula.source);
+    try std.testing.expectEqualStrings("", b.formula.code);
+    try std.testing.expectEqualStrings("w", b.target.field.name);
+    try std.testing.expectEqual(@as(?f64, 2.5), b.applied);
+}

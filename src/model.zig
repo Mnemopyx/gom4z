@@ -493,6 +493,15 @@ pub const Registry = struct {
         return r.zig.get(zigKey(T));
     }
 
+    /// The type of a value of Zig type `T` held in place (a field, an
+    /// element, a pointer's target): `zigType`, but a class held by value
+    /// is its part (the struct's own bytes, no header before them).
+    pub fn valueType(r: *Registry, al: Allocator, comptime T: type) Error!TypeId {
+        if (comptime !isClass(T)) return r.zigType(al, T);
+        const t = try r.class(al, T);
+        return r.get(t).?.type.class.part;
+    }
+
     /// Zig type `T` in the table (and every type it is made of): its ID. A
     /// tagged struct comes in as a class.
     pub fn zigType(r: *Registry, al: Allocator, comptime T: type) Error!TypeId {
@@ -520,7 +529,7 @@ pub const Registry = struct {
                 const fields = try al.alloc(Field, s.field_names.len);
                 const list = comptime isList(T);
                 inline for (s.field_names, s.field_types, s.field_attrs, 0..) |fname, ftype, at, i| {
-                    fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname), .alignment = if (at.@"align") |x| @intCast(x) else 0, .default = at.default_value_ptr };
+                    fields[i] = .{ .name = fname, .type = try r.valueType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname), .alignment = if (at.@"align") |x| @intCast(x) else 0, .default = at.default_value_ptr };
                     if (list and comptime std.mem.eql(u8, fname, "capacity")) fields[i].notes.unsaved = true;
                 }
                 if (comptime hasCodec(T)) {
@@ -539,7 +548,7 @@ pub const Registry = struct {
             .@"union" => |u| blk: {
                 const fields = try al.alloc(Field, u.field_names.len);
                 inline for (u.field_names, u.field_types, 0..) |fname, ftype, i| {
-                    fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = 0 };
+                    fields[i] = .{ .name = fname, .type = try r.valueType(al, ftype), .offset = 0 };
                 }
                 break :blk .{ .@"union" = .{
                     .tag = if (u.tag_type) |Tag| try r.zigType(al, Tag) else .none,
@@ -547,12 +556,12 @@ pub const Registry = struct {
                     .access = if (u.tag_type != null) &UnionAccessOf(T).access else null,
                 } };
             },
-            .optional => |o| .{ .optional = .{ .child = try r.zigType(al, o.child), .some = &OptionalAccessOf(T).some, .set = &OptionalAccessOf(T).set, .zero_null = comptime rules.zeroNull(o.child) } },
+            .optional => |o| .{ .optional = .{ .child = try r.valueType(al, o.child), .some = &OptionalAccessOf(T).some, .set = &OptionalAccessOf(T).set, .zero_null = comptime rules.zeroNull(o.child) } },
             // An error set: its value, an error's number.
             .error_set => .{ .int = .{ .signedness = .unsigned, .bits = @bitSizeOf(anyerror) } },
-            .array => |a| .{ .array = .{ .child = try r.zigType(al, a.child), .len = a.len, .sentinel = a.sentinel_ptr != null } },
+            .array => |a| .{ .array = .{ .child = try r.valueType(al, a.child), .len = a.len, .sentinel = a.sentinel_ptr != null } },
             .pointer => |p| .{ .pointer = .{
-                .child = if (comptime hasSize(p.child)) try r.zigType(al, p.child) else .none,
+                .child = if (comptime hasSize(p.child)) try r.valueType(al, p.child) else .none,
                 .size = p.size,
                 .is_const = p.attrs.@"const",
             } },
@@ -641,7 +650,7 @@ pub const Registry = struct {
         const s = @typeInfo(T).@"struct";
         const fields = try al.alloc(Field, s.field_names.len);
         inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
-            fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
+            fields[i] = .{ .name = fname, .type = try r.valueType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
         }
         const pk: Type = .{ .@"struct" = .{ .fields = fields, .upgrade = upgradeOf(T), .saved = savedOf(T) } };
         r.infos.items[part_t.index()].type = pk;
