@@ -823,6 +823,13 @@ pub fn Measure(comptime i: Iface) type {
             return from(try Quantity.parse(text, default));
         }
 
+        /// A bare number a file held where this was a plain float before:
+        /// in the unit the host says such numbers were in (`setBareUnit`;
+        /// none set: the interface's first built-in unit).
+        pub fn fromNumber(v: f64) Self {
+            return .{ .v = v, .unit = bareUnit(i) };
+        }
+
         pub const File = Quantity.File;
         pub fn toFile(x: Self, a: Allocator) Allocator.Error!File {
             return x.quantity().toFile(a);
@@ -831,6 +838,26 @@ pub fn Measure(comptime i: Iface) type {
             return from(try Quantity.fromFile(f, a));
         }
     };
+}
+
+var bare_units: [64]Unit = @splat(.one);
+
+/// The unit a bare number read where a measure is now (a file from before
+/// it kept its unit) is taken to be in, for interface `i`: Graven's are
+/// millimetres and degrees.
+pub fn setBareUnit(i: Iface, x: Unit) void {
+    const k = @intFromEnum(i);
+    if (k < bare_units.len) bare_units[k] = x;
+}
+
+pub fn bareUnit(i: Iface) Unit {
+    const k = @intFromEnum(i);
+    if (k < bare_units.len and bare_units[k] != .one) return bare_units[k];
+    for (1..builtin_units.len) |n| {
+        const x: Unit = @enumFromInt(n);
+        if (!builtin_units[n].context and x.implements(i)) return x;
+    }
+    return .one;
 }
 
 pub const Length = Measure(.length);
@@ -1038,11 +1065,44 @@ test "typed fields and the saved form" {
 }
 
 const Panel = struct {
-    pub const _class = .{};
+    pub const _class = .{ .name = "UnitsPanel" };
     width: Length = .{ .v = 10, .unit = mm },
     turn: Angle = .{ .v = 0, .unit = deg },
     feed: Speed = .{ .v = 1, .unit = .one },
 };
+
+const OldPanel = struct {
+    pub const _class = .{ .name = "UnitsPanel" };
+    width: f64 = 0,
+};
+
+test "a bare number from before a field kept its unit: the host's unit" {
+    const model = @import("model.zig");
+    const serial = @import("serial.zig");
+    const al = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(al);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var old: model.Registry = .{ .track = false };
+    defer old.deinit(al);
+    _ = try old.class(al, OldPanel);
+    const o = try old.create(a, old.idOf(OldPanel).?);
+    old.partAs(OldPanel, o).?.* = .{ .width = 12.5 };
+    var json: std.Io.Writer.Allocating = .init(al);
+    defer json.deinit();
+    try serial.writeJson(&old, al, &.{o}, &json.writer);
+    var bin: std.Io.Writer.Allocating = .init(al);
+    defer bin.deinit();
+    try serial.binary.write(&old, al, &.{o}, &bin.writer);
+    var now: model.Registry = .{ .track = false };
+    defer now.deinit(al);
+    _ = try now.class(al, Panel);
+    setBareUnit(.length, mm);
+    const j = now.partAs(Panel, (try serial.read(&now, a, a, json.written())).roots[0]).?;
+    try testing.expectEqual(Length{ .v = 12.5, .unit = mm }, j.width);
+    const b = now.partAs(Panel, (try serial.binary.read(&now, a, a, bin.written())).roots[0]).?;
+    try testing.expectEqual(Length{ .v = 12.5, .unit = mm }, b.width);
+}
 
 test "quantity fields through the GOM's JSON and binary files" {
     const model = @import("model.zig");

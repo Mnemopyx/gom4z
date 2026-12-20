@@ -678,6 +678,17 @@ const Ctx = struct {
         const ftype = c.ft(f);
         // Forms of their own: read the file's form into the reader's.
         if (inf.codec) |cd| {
+            // A bare number where the type was a plain float before.
+            if (cd.from_number) |num| if (ftype.kind == .float and ftype.codec == null) {
+                const s = try c.in.take(floatBytes(ftype.bits));
+                const v: f64 = switch (ftype.bits) {
+                    64 => @bitCast(std.mem.readInt(u64, s[0..8], .little)),
+                    32 => @as(f32, @bitCast(std.mem.readInt(u32, s[0..4], .little))),
+                    else => return,
+                };
+                num(v, ptr);
+                return;
+            };
             const fi = r.get(cd.file).?;
             const tmp = (c.data.rawAlloc(@max(1, fi.size), fi.alignment, @returnAddress()) orelse return error.OutOfMemory);
             initValue(r, cd.file, @ptrCast(tmp));

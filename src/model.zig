@@ -257,6 +257,10 @@ pub const Codec = struct {
     to: *const fn (al: Allocator, src: *const anyopaque, dst: *anyopaque) Allocator.Error!void,
     /// Fills `dst` (a value of the type) from `src` (a `File`).
     from: *const fn (al: Allocator, src: *const anyopaque, dst: *anyopaque) anyerror!void,
+    /// Fills `dst` from a bare number a file held where the type was a
+    /// plain float before (`fromNumber`: a length saved before it kept its
+    /// unit); null when the type takes none.
+    from_number: ?*const fn (v: f64, dst: *anyopaque) void = null,
 };
 
 pub const Union = struct {
@@ -548,8 +552,14 @@ pub const Registry = struct {
                 out.* = try T.fromFile(f.*, a);
             }
         };
+        const N = struct {
+            fn num(v: f64, dst: *anyopaque) void {
+                const out: *T = @ptrCast(@alignCast(dst));
+                out.* = T.fromNumber(v);
+            }
+        };
         const c = try al.create(Codec);
-        c.* = .{ .file = try r.zigType(al, T.File), .to = F.to, .from = F.from };
+        c.* = .{ .file = try r.zigType(al, T.File), .to = F.to, .from = F.from, .from_number = if (comptime @hasDecl(T, "fromNumber")) &N.num else null };
         return c;
     }
 
