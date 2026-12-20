@@ -882,7 +882,7 @@ const Ctx = struct {
                     const v = try c.in.num(intBytes(src.bits), src.signed);
                     const p: *?*Header = @ptrCast(@alignCast(ptr));
                     p.* = null;
-                    if (v > 0) if (c.later) |l| try l.ids.append(c.later_al.?, .{ .slot = p, .id = @intCast(v) });
+                    if (v > 0) if (c.later) |l| try l.ids.append(c.later_al.?, .{ .slot = p, .id = @intCast(v), .target = inf.type.ref });
                     return;
                 }
                 if (ftype.kind != .ref) return c.skip(f);
@@ -1396,7 +1396,8 @@ test "a field that held an ID and is a reference now: resolved by ID" {
     try std.testing.expectEqual(@as(usize, 1), later.ids.items.len);
     const Find = struct {
         h: *Header,
-        fn find(c: @This(), id: u128) ?*Header {
+        fn find(c: @This(), target: TypeId, id: u128) ?*Header {
+            _ = target;
             return if (id == 77) c.h else null;
         }
     };

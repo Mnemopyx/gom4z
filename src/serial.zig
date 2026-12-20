@@ -86,7 +86,8 @@ pub const Later = struct {
     ids: std.ArrayList(IdSlot) = .empty,
 
     pub const Slot = struct { slot: *?*Header, n: u32 };
-    pub const IdSlot = struct { slot: *?*Header, id: u128 };
+    /// `target`: the class the reference is to.
+    pub const IdSlot = struct { slot: *?*Header, id: u128, target: TypeId };
 
     pub fn deinit(l: *Later, al: Allocator) void {
         l.list.deinit(al);
@@ -94,9 +95,10 @@ pub const Later = struct {
     }
 
     /// Points every slot that held an ID at the object `find` gives for
-    /// it (`find(ctx, id)`); one it finds none for stays none.
-    pub fn resolveIds(l: *const Later, ctx: anytype, comptime find: fn (@TypeOf(ctx), u128) ?*Header) void {
-        for (l.ids.items) |x| x.slot.* = find(ctx, x.id);
+    /// it (`find(ctx, class referred to, id)`: IDs may repeat across
+    /// classes); one it finds none for stays none.
+    pub fn resolveIds(l: *const Later, ctx: anytype, comptime find: fn (@TypeOf(ctx), TypeId, u128) ?*Header) void {
+        for (l.ids.items) |x| x.slot.* = find(ctx, x.target, x.id);
     }
 
     /// Points every slot at its object: `objects[n]`, the set's object
