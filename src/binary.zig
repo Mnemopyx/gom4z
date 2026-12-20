@@ -877,11 +877,14 @@ const Ctx = struct {
                 // An ID where a reference now is (a file from before the
                 // field became one): resolved by ID once the set is read
                 // (`Later.ids`, `resolveIds`); else none.
-                if (ftype.kind == .int or ftype.kind == .@"enum") {
-                    const src = if (ftype.kind == .int) ftype else c.ft(ftype.tag.?);
-                    const v = try c.in.num(intBytes(src.bits), src.signed);
+                // An optional ID too (none when absent).
+                const idt = if (ftype.kind == .optional) c.ft(ftype.child.?) else ftype;
+                if (idt.kind == .int or idt.kind == .@"enum") {
                     const p: *?*Header = @ptrCast(@alignCast(ptr));
                     p.* = null;
+                    if (ftype.kind == .optional and try c.in.int(u8) == 0) return;
+                    const src = if (idt.kind == .int) idt else c.ft(idt.tag.?);
+                    const v = try c.in.num(intBytes(src.bits), src.signed);
                     if (v > 0) if (c.later) |l| try l.ids.append(c.later_al.?, .{ .slot = p, .id = @intCast(v), .target = inf.type.ref });
                     return;
                 }
@@ -1370,10 +1373,14 @@ test "a field that held an ID and is a reference now: resolved by ID" {
     const Old = struct {
         pub const _class = .{ .name = "Holder" };
         target: enum(u128) { none = 0, _ } = .none,
+        maybe: ?u128 = null,
+        absent: ?u128 = null,
     };
     const New = struct {
         pub const _class = .{ .name = "Holder" };
         target: model.Ref(Space) = .{},
+        maybe: model.Ref(Space) = .{},
+        absent: model.Ref(Space) = .{},
     };
     var r0: Registry = .{ .track = false };
     defer r0.deinit(al);
@@ -1381,6 +1388,7 @@ test "a field that held an ID and is a reference now: resolved by ID" {
     try S0.register(&r0, al);
     const o = try S0.create(&r0, aa, Old);
     S0.partAs(&r0, Old, o).?.target = @enumFromInt(77);
+    S0.partAs(&r0, Old, o).?.maybe = 77;
     var f: std.Io.Writer.Allocating = .init(al);
     defer f.deinit();
     try write(&r0, al, &.{o}, &f.writer);
@@ -1393,7 +1401,7 @@ test "a field that held an ID and is a reference now: resolved by ID" {
     var later: serial.Later = .{};
     defer later.deinit(al);
     const t = try serial.readWith(&r1, aa, aa, f.written(), .{ .later = &later, .later_al = al });
-    try std.testing.expectEqual(@as(usize, 1), later.ids.items.len);
+    try std.testing.expectEqual(@as(usize, 2), later.ids.items.len);
     const Find = struct {
         h: *Header,
         fn find(c: @This(), target: TypeId, id: u128) ?*Header {
@@ -1403,4 +1411,6 @@ test "a field that held an ID and is a reference now: resolved by ID" {
     };
     later.resolveIds(Find{ .h = sp }, Find.find);
     try std.testing.expectEqual(sp, S1.partAs(&r1, New, t.roots[0]).?.target.obj.?);
+    try std.testing.expectEqual(sp, S1.partAs(&r1, New, t.roots[0]).?.maybe.obj.?);
+    try std.testing.expect(S1.partAs(&r1, New, t.roots[0]).?.absent.obj == null);
 }
