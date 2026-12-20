@@ -888,6 +888,29 @@ const Ctx = struct {
                     if (v > 0) if (c.later) |l| try l.ids.append(c.later_al.?, .{ .slot = p, .id = @intCast(v), .target = inf.type.ref });
                     return;
                 }
+                // A value where a reference now is (an element made an
+                // object of its own): an object of the class referred to
+                // is made holding it, read into its part (or into the
+                // part's one field, where the part only wraps the value).
+                if (ftype.kind == .@"struct") {
+                    const p: *?*Header = @ptrCast(@alignCast(ptr));
+                    const obj = c.r.create(c.data, inf.type.ref) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadFile;
+                    const cl = r.get(inf.type.ref).?.type.class;
+                    const ob: [*]u8 = @ptrCast(obj);
+                    const part = ob + cl.part_offset;
+                    initPart(r, cl, part);
+                    const pst = r.get(cl.part).?.type.@"struct";
+                    // The part itself when the file's value has its one
+                    // field (the part's own shape), else the field.
+                    const whole = pst.fields.len != 1 or for (ftype.fields) |ff| {
+                        if (std.mem.eql(u8, ff.name, pst.fields[0].name)) break true;
+                    } else false;
+                    if (!whole) {
+                        try c.readValue(f, pst.fields[0].type, @ptrCast(part + pst.fields[0].offset));
+                    } else try c.readValue(f, cl.part, @ptrCast(part));
+                    p.* = obj;
+                    return;
+                }
                 if (ftype.kind != .ref) return c.skip(f);
                 const x = try c.in.int(u32);
                 const p: *?*Header = @ptrCast(@alignCast(ptr));
@@ -1413,4 +1436,44 @@ test "a field that held an ID and is a reference now: resolved by ID" {
     try std.testing.expectEqual(sp, S1.partAs(&r1, New, t.roots[0]).?.target.obj.?);
     try std.testing.expectEqual(sp, S1.partAs(&r1, New, t.roots[0]).?.maybe.obj.?);
     try std.testing.expect(S1.partAs(&r1, New, t.roots[0]).?.absent.obj == null);
+}
+
+test "values in a list that holds references now: each made an object holding it" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const Pin = struct { x: i32 = 0, name: []const u8 = "" };
+    const Old = struct {
+        pub const _class = .{ .name = "Board" };
+        pins: []const Pin = &.{},
+    };
+    // The element's class wraps the value (its part's one field).
+    const PinObj = struct {
+        pub const _class = .{ .name = "Pin" };
+        data: Pin = .{},
+    };
+    const New = struct {
+        pub const _class = .{ .name = "Board" };
+        pins: []const model.Ref(PinObj) = &.{},
+    };
+    var r0: Registry = .{ .track = false };
+    defer r0.deinit(al);
+    const S0 = model.Static(.{Old});
+    try S0.register(&r0, al);
+    const o = try S0.create(&r0, aa, Old);
+    S0.partAs(&r0, Old, o).?.pins = &.{ .{ .x = 3, .name = "a" }, .{ .x = 5, .name = "b" } };
+    var f: std.Io.Writer.Allocating = .init(al);
+    defer f.deinit();
+    try write(&r0, al, &.{o}, &f.writer);
+
+    var r1: Registry = .{ .track = false };
+    defer r1.deinit(al);
+    const S1 = model.Static(.{ New, PinObj });
+    try S1.register(&r1, al);
+    const t = try serial.readWith(&r1, aa, aa, f.written(), .{});
+    const pins = S1.partAs(&r1, New, t.roots[0]).?.pins;
+    try std.testing.expectEqual(@as(usize, 2), pins.len);
+    try std.testing.expectEqual(@as(i32, 5), S1.partAs(&r1, PinObj, pins[1].obj.?).?.data.x);
+    try std.testing.expectEqualStrings("a", S1.partAs(&r1, PinObj, pins[0].obj.?).?.data.name);
 }
