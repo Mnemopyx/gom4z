@@ -214,7 +214,26 @@ pub const Struct = struct {
     /// gom4z.serial.Old) !void`): called after its fields are read, with
     /// the value as the file held it.
     upgrade: ?*const fn (value: *anyopaque, old: *const anyopaque) anyerror!void = null,
+    /// What of a value is saved (`pub fn _saved(self: T) T`): a copy
+    /// with what is made again on reading (a cache, derived geometry)
+    /// left out; written in its place.
+    saved: ?*const fn (value: *const anyopaque, out: *anyopaque) void = null,
 };
+
+/// `T._saved` behind pointers that do not name `T`.
+fn SavedOf(comptime T: type) type {
+    return struct {
+        fn f(value: *const anyopaque, out: *anyopaque) void {
+            const v: *const T = @ptrCast(@alignCast(value));
+            const o: *T = @ptrCast(@alignCast(out));
+            o.* = v._saved();
+        }
+    };
+}
+
+fn savedOf(comptime T: type) ?*const fn (*const anyopaque, *anyopaque) void {
+    return if (comptime @hasDecl(T, "_saved")) &SavedOf(T).f else null;
+}
 
 /// `T._upgrade` behind a pointer that does not name `T`.
 fn UpgradeOf(comptime T: type) type {
@@ -467,6 +486,7 @@ pub const Registry = struct {
                     .defaults = if (comptime allDefaults(T)) @ptrCast(&DefaultOf(T).value) else null,
                     .list = list,
                     .upgrade = upgradeOf(T),
+                    .saved = savedOf(T),
                 } };
             },
             .@"union" => |u| blk: {
@@ -570,7 +590,7 @@ pub const Registry = struct {
         inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
             fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
         }
-        const pk: Type = .{ .@"struct" = .{ .fields = fields, .upgrade = upgradeOf(T) } };
+        const pk: Type = .{ .@"struct" = .{ .fields = fields, .upgrade = upgradeOf(T), .saved = savedOf(T) } };
         r.infos.items[part_t.index()].type = pk;
         r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
         r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);

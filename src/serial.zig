@@ -407,7 +407,7 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId
     switch (inf.type) {
         .bool => try s.write(bytes[0] != 0),
         .int => |i| try writeInt(s, bytes[0..inf.size], i),
-        .float => |bits| try s.write(readFloat(bytes, bits)),
+        .float => |bits| try writeFloat(s, readFloat(bytes, bits)),
         .@"enum" => |e| {
             const tag = r.get(e.tag).?;
             const v = loadInt(bytes[0..tag.size], tag.type.int);
@@ -422,11 +422,20 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId
                 } else unreachable;
                 return writeValue(r, s, index, items.type, @ptrCast(bytes + items.offset));
             }
+            // What of it is saved (`_saved`): a copy, written instead.
+            var arena: ?std.heap.ArenaAllocator = null;
+            defer if (arena) |*x| x.deinit();
+            const from: [*]u8 = if (st.saved) |sv| blk: {
+                arena = .init(std.heap.page_allocator);
+                const tmp = arena.?.allocator().rawAlloc(@max(1, inf.size), inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
+                sv(ptr, @ptrCast(tmp));
+                break :blk tmp;
+            } else bytes;
             try s.beginObject();
             for (st.fields) |f| {
                 if (f.notes.unsaved or !writable(r, f.type)) continue;
                 try s.objectField(f.name);
-                try writeValue(r, s, index, f.type, @ptrCast(bytes + f.offset));
+                try writeValue(r, s, index, f.type, @ptrCast(from + f.offset));
             }
             try s.endObject();
         },
@@ -439,7 +448,7 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId
         .pointer => |p| {
             const sl: *const []u8 = @ptrCast(@alignCast(ptr));
             const ci = r.get(p.child).?;
-            if (ci.type == .int and ci.size == 1) return s.write(sl.ptr[0..sl.len]);
+            if (ci.type == .int and ci.size == 1) return writeBytes(s, sl.ptr[0..sl.len]);
             try s.beginArray();
             for (0..sl.len) |k| try writeValue(r, s, index, p.child, @ptrCast(sl.ptr + k * ci.size));
             try s.endArray();
@@ -482,6 +491,40 @@ fn storeInt(b: []u8, v: i129) void {
 fn writeInt(s: *std.json.Stringify, b: []const u8, i: model.Int) std.Io.Writer.Error!void {
     if (b.len > 16) return s.write(null);
     try s.print("{d}", .{loadInt(b, i)});
+}
+
+/// A float as JSON: a number that reads back bit for bit; what JSON has
+/// no number for as a string ("nan", "inf", "-inf"), and negative zero as
+/// "-0.0" (a bare -0 reads as the integer 0).
+fn writeFloat(s: *std.json.Stringify, v: f64) WriteError!void {
+    if (std.math.isNan(v)) return s.write("nan");
+    if (std.math.isInf(v)) return s.write(if (v > 0) "inf" else "-inf");
+    if (v == 0 and std.math.signbit(v)) return s.print("-0.0", .{});
+    return s.write(v);
+}
+
+fn floatOf(v: std.json.Value) ReadError!f64 {
+    return switch (v) {
+        .float => |f| f,
+        .integer => |n| @floatFromInt(n),
+        .number_string => |x| std.fmt.parseFloat(f64, x) catch error.BadFile,
+        .string => |x| if (std.mem.eql(u8, x, "nan")) std.math.nan(f64) else if (std.mem.eql(u8, x, "inf")) std.math.inf(f64) else if (std.mem.eql(u8, x, "-inf")) -std.math.inf(f64) else error.BadFile,
+        else => error.BadFile,
+    };
+}
+
+/// Bytes as a string when they are UTF-8 text, else as `{ "base64": … }`
+/// (an image's, a font's).
+fn writeBytes(s: *std.json.Stringify, b: []const u8) WriteError!void {
+    if (std.unicode.utf8ValidateSlice(b)) return s.write(b);
+    const enc = std.base64.standard.Encoder;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const out = try arena.allocator().alloc(u8, enc.calcSize(b.len));
+    try s.beginObject();
+    try s.objectField("base64");
+    try s.write(enc.encode(out, b));
+    try s.endObject();
 }
 
 fn readFloat(b: [*]const u8, bits: u16) f64 {
@@ -726,12 +769,7 @@ const Ctx = struct {
                 else => return error.BadFile,
             }),
             .int => if (inf.size <= 16) storeInt(bytes[0..inf.size], try intOf(v)),
-            .float => |bits| storeFloat(bytes, bits, switch (v) {
-                .float => |f| f,
-                .integer => |n| @floatFromInt(n),
-                .number_string => |s| std.fmt.parseFloat(f64, s) catch return error.BadFile,
-                else => return error.BadFile,
-            }),
+            .float => |bits| storeFloat(bytes, bits, try floatOf(v)),
             .@"enum" => |e| {
                 const tag = r.get(e.tag).?;
                 const n: i129 = switch (v) {
@@ -790,6 +828,16 @@ const Ctx = struct {
                 const sl: *[]u8 = @ptrCast(@alignCast(ptr));
                 if (v == .string and ci.type == .int and ci.size == 1) {
                     const m = try c.data.dupe(u8, v.string);
+                    sl.* = m;
+                    return;
+                }
+                if (v == .object and ci.type == .int and ci.size == 1) {
+                    const b64 = v.object.get("base64") orelse return error.BadFile;
+                    if (b64 != .string) return error.BadFile;
+                    const dec = std.base64.standard.Decoder;
+                    const n = dec.calcSizeForSlice(b64.string) catch return error.BadFile;
+                    const m = try c.data.alloc(u8, n);
+                    dec.decode(m, b64.string) catch return error.BadFile;
                     sl.* = m;
                     return;
                 }
@@ -1131,4 +1179,45 @@ test "a file carries its type descriptors: renamed fields, changed types and upg
     const again = try read(&r2, al, arena.allocator(), buf2.written());
     defer again.deinit(&r2, al);
     try std.testing.expectEqualStrings("kept", r2.partAs(NewNote, again.roots[0]).?.content.text);
+}
+
+const Picture = struct {
+    pub const _class = .{};
+    bytes: []const u8 = "",
+    scale: f64 = 1,
+    lo: f64 = 0,
+    hi: f64 = 0,
+    zero: f64 = 0,
+    cache: []const u8 = "",
+    pub fn _saved(p: Picture) Picture {
+        var v = p;
+        v.cache = "";
+        return v;
+    }
+};
+
+test "bytes that are not text, floats JSON has no number for, and what of a value is saved" {
+    const al = std.testing.allocator;
+    var r: Registry = .{ .track = false };
+    defer r.deinit(al);
+    _ = try r.class(al, Picture);
+    var arena = std.heap.ArenaAllocator.init(al);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = try r.create(a, r.idOf(Picture).?);
+    const p = r.partAs(Picture, o).?;
+    p.* = .{ .bytes = "\x89PNG\x00\xff", .scale = std.math.nan(f64), .lo = -std.math.inf(f64), .hi = std.math.inf(f64), .zero = -0.0, .cache = "made again" };
+    var out: std.Io.Writer.Allocating = .init(al);
+    defer out.deinit();
+    try write(&r, al, &.{o}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "made again") == null);
+    try std.testing.expectEqualStrings("made again", p.cache);
+    const back = try read(&r, a, a, out.written());
+    const q = r.partAs(Picture, back.roots[0]).?;
+    try std.testing.expectEqualSlices(u8, p.bytes, q.bytes);
+    try std.testing.expect(std.math.isNan(q.scale));
+    try std.testing.expectEqual(-std.math.inf(f64), q.lo);
+    try std.testing.expectEqual(std.math.inf(f64), q.hi);
+    try std.testing.expect(q.zero == 0 and std.math.signbit(q.zero));
+    try std.testing.expectEqualStrings("", q.cache);
 }
