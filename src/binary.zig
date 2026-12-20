@@ -52,7 +52,8 @@ const model = @import("model.zig");
 const serial = @import("serial.zig");
 const identity = @import("identity.zig");
 const Registry = model.Registry;
-const Header = model.Header;
+const Obj = model.Obj;
+const RefSlot = model.RefSlot;
 const TypeId = model.TypeId;
 
 pub const magic = "GOM\x00bin\x01";
@@ -135,15 +136,15 @@ const Out = struct {
 pub const WriteError = serial.WriteError;
 
 /// Writes the objects reachable from `roots` (through `Ref`s) to `w`.
-pub fn write(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer) WriteError!void {
+pub fn write(r: *const Registry, al: Allocator, roots: []const Obj, w: *std.Io.Writer) WriteError!void {
     return writeWith(r, al, roots, w, .{});
 }
 
 /// `write`, with options (the identity layer's IDs).
-pub fn writeWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer, opts: serial.WriteOptions) WriteError!void {
-    var order: std.ArrayList(*Header) = .empty;
+pub fn writeWith(r: *const Registry, al: Allocator, roots: []const Obj, w: *std.Io.Writer, opts: serial.WriteOptions) WriteError!void {
+    var order: std.ArrayList(Obj) = .empty;
     defer order.deinit(al);
-    var index: std.AutoHashMapUnmanaged(*Header, u32) = .empty;
+    var index: std.AutoHashMapUnmanaged(Obj, u32) = .empty;
     defer index.deinit(al);
     try serial.gatherWith(r, al, roots, &order, &index, opts.outside);
 
@@ -158,7 +159,7 @@ pub fn writeWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *
         var cb: [32]TypeId = undefined;
         for (r.chain(o.type, &cb)) |lv| {
             const c = r.get(lv).?.type.class;
-            const p: [*]u8 = @ptrCast(o);
+            const p = o.bytes();
             try writeValue(r, &body, seen, c.part, @ptrCast(p + c.part_offset));
         }
     }
@@ -377,10 +378,10 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
             if (serial.writable(r, fd.type)) try writeValue(r, o, seen, fd.type, u.payload(ptr));
         },
         .ref => {
-            const p: *const ?*Header = @ptrCast(@alignCast(ptr));
+            const p: *const RefSlot = @ptrCast(@alignCast(ptr));
             // 0 none, then this file's objects (plus one); with the top
             // bit, an object saved in another file of the set, by number.
-            try o.int(u32, if (p.*) |to| if (seen.elsewhere(to)) |n| outside_bit | n else try seen.get(to) + 1 else 0);
+            try o.int(u32, if (p.get()) |to| if (seen.elsewhere(to)) |n| outside_bit | n else try seen.get(to) + 1 else 0);
         },
         else => {},
     }
@@ -597,7 +598,7 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8,
     defer arena.deinit();
     const sa = arena.allocator();
     var h = try readHead(sa, bytes, opts.types);
-    const out = try al.alloc(*Header, h.classes.len);
+    const out = try al.alloc(Obj, h.classes.len);
     var made: usize = 0;
     errdefer {
         for (out[0..made]) |o| r.destroy(al, o);
@@ -627,7 +628,7 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8,
             } else null;
             if (lv) |x| {
                 const cl = r.get(x).?.type.class;
-                const p: [*]u8 = @ptrCast(obj);
+                const p = obj.bytes();
                 // From real values: a part's fields may default to
                 // `undefined` (data set after `create`).
                 initPart(r, cl, p + cl.part_offset);
@@ -635,7 +636,7 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8,
             } else try ctx.skip(fpart);
         }
     }
-    const roots = try al.alloc(*Header, h.roots.len);
+    const roots = try al.alloc(Obj, h.roots.len);
     for (h.roots, roots) |x, *o| o.* = out[x];
     return .{ .objects = out, .roots = roots };
 }
@@ -671,7 +672,7 @@ const Define = struct {
     }
 
     fn add(d: *Define, ft: *const FType, lay: model.Layout, ty: model.Type) Error!TypeId {
-        return d.r.add(d.al, .{ .name = try d.al.dupe(u8, ft.name), .size = @intCast(lay.size), .alignment = .fromByteUnits(lay.alignment), .type = ty, .from_file = true });
+        return d.r.add(d.al, .{ .name = try d.al.dupe(u8, ft.name), .size = @intCast(lay.size), .alignment = .fromByteUnits(@intCast(lay.alignment)), .type = ty, .from_file = true });
     }
 
     fn make(d: *Define, f: u32) Error!?TypeId {
@@ -767,7 +768,7 @@ const Define = struct {
                 // A reference to a class still being defined: refused.
                 if (d.defining[c]) return null;
                 const target = try d.typeOf(c) orelse return null;
-                break :blk try d.add(ft, rules.pointer, .{ .ref = target });
+                break :blk try d.add(ft, rules.ref, .{ .ref = target });
             },
             .class => blk: {
                 const parent: TypeId = if (ft.parent) |p| try d.typeOf(p) orelse return null else .none;
@@ -788,7 +789,7 @@ const Define = struct {
                     last = next;
                 }
                 const name = try d.al.dupe(u8, last);
-                const t = d.r.defineClass(d.al, name, scope, parent, fields, lay.size, .fromByteUnits(lay.alignment)) catch |e| switch (e) {
+                const t = d.r.defineClass(d.al, name, scope, parent, fields, @intCast(lay.size), .fromByteUnits(@intCast(lay.alignment))) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.BadFile,
                 };
@@ -829,7 +830,7 @@ const Ctx = struct {
     data: Allocator,
     scratch: Allocator,
     types: []const FType,
-    objects: []*Header,
+    objects: []Obj,
     in: *In,
     later: ?*serial.Later = null,
     later_al: ?Allocator = null,
@@ -1098,8 +1099,8 @@ const Ctx = struct {
                 // An optional ID too (none when absent).
                 const idt = if (ftype.kind == .optional) c.ft(ftype.child.?) else ftype;
                 if (idt.kind == .int or idt.kind == .@"enum") {
-                    const p: *?*Header = @ptrCast(@alignCast(ptr));
-                    p.* = null;
+                    const p: *RefSlot = @ptrCast(@alignCast(ptr));
+                    p.set(null);
                     if (ftype.kind == .optional and try c.in.int(u8) == 0) return;
                     const src = if (idt.kind == .int) idt else c.ft(idt.tag.?);
                     const v = try c.in.num(intBytes(src.bits), src.signed);
@@ -1111,10 +1112,10 @@ const Ctx = struct {
                 // is made holding it, read into its part (or into the
                 // part's one field, where the part only wraps the value).
                 if (ftype.kind == .@"struct") {
-                    const p: *?*Header = @ptrCast(@alignCast(ptr));
+                    const p: *RefSlot = @ptrCast(@alignCast(ptr));
                     const obj = c.r.create(c.data, inf.type.ref) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadFile;
                     const cl = r.get(inf.type.ref).?.type.class;
-                    const ob: [*]u8 = @ptrCast(obj);
+                    const ob = obj.bytes();
                     const part = ob + cl.part_offset;
                     initPart(r, cl, part);
                     const pst = r.get(cl.part).?.type.@"struct";
@@ -1126,22 +1127,22 @@ const Ctx = struct {
                     if (!whole) {
                         try c.readValue(f, pst.fields[0].type, @ptrCast(part + pst.fields[0].offset));
                     } else try c.readValue(f, cl.part, @ptrCast(part));
-                    p.* = obj;
+                    p.set(obj);
                     return;
                 }
                 if (ftype.kind != .ref) return c.skip(f);
                 const x = try c.in.int(u32);
-                const p: *?*Header = @ptrCast(@alignCast(ptr));
+                const p: *RefSlot = @ptrCast(@alignCast(ptr));
                 if (x & outside_bit != 0) {
                     // In another file of the set: set once all are read.
                     const l = c.later orelse return error.BadFile;
-                    p.* = null;
+                    p.set(null);
                     try l.list.append(c.later_al.?, .{ .slot = p, .n = x & ~outside_bit });
                 } else if (x == 0) {
-                    p.* = null;
+                    p.set(null);
                 } else {
                     if (x - 1 >= c.objects.len) return error.BadFile;
-                    p.* = c.objects[x - 1];
+                    p.set(c.objects[x - 1]);
                 }
             },
             else => try c.skip(f),
@@ -1382,11 +1383,11 @@ test "a tree written as binary and read again: every kind of value, references, 
     var rows: std.ArrayList(u32) = .empty;
     try rows.appendSlice(aa, &.{ 3, 1, 4 });
     S.partAs(&r, Canvas, a).?.* = .{ .units = .in, .bound = .{ 0, -0.0, std.math.inf(f64), std.math.nan(f64) }, .shape = .{ .rect = .{ .w = 2, .h = 3 } }, .big = std.math.maxInt(u128), .small = -16, .odd = 0xabcdef, .wide = 1.0 / 3.0, .half = 0.5, .rows = rows, .image = "\x89PNG\x00\xff" };
-    const refs = [_]model.Ref(Space){ .{ .obj = b }, .{}, .{ .obj = a } };
+    const refs = [_]model.Ref(Space){ .of(b), .{}, .of(a) };
     const tags = [_][]const u8{ "left", "top" };
-    S.partAs(&r, Frame, a).?.* = .{ .margin = 2.5, .shown_in = .{ .obj = b }, .insets = &refs, .tags = &tags };
+    S.partAs(&r, Frame, a).?.* = .{ .margin = 2.5, .shown_in = .of(b), .insets = &refs, .tags = &tags };
     S.partAs(&r, Space, b).?.name = "Sketch1";
-    S.partAs(&r, Sketch, b).?.back = .{ .obj = a };
+    S.partAs(&r, Sketch, b).?.back = .of(a);
 
     var buf: std.Io.Writer.Allocating = .init(al);
     defer buf.deinit();
@@ -1418,11 +1419,11 @@ test "a tree written as binary and read again: every kind of value, references, 
     try std.testing.expectEqualSlices(u8, "\x89PNG\x00\xff", cv.image);
     const fr = S.partAs(&r2, Frame, a2).?;
     try std.testing.expectEqual(@as(f32, 2.5), fr.margin);
-    try std.testing.expectEqual(b2, fr.shown_in.obj.?);
-    try std.testing.expectEqual(@as(?*Header, null), fr.insets[1].obj);
-    try std.testing.expectEqual(a2, fr.insets[2].obj.?);
+    try std.testing.expectEqual(b2, fr.shown_in.obj().?);
+    try std.testing.expectEqual(@as(?Obj, null), fr.insets[1].obj());
+    try std.testing.expectEqual(a2, fr.insets[2].obj().?);
     try std.testing.expectEqualStrings("top", fr.tags[1]);
-    try std.testing.expectEqual(a2, S.partAs(&r2, Sketch, b2).?.back.obj.?);
+    try std.testing.expectEqual(a2, S.partAs(&r2, Sketch, b2).?.back.obj().?);
 
     // Readable as JSON by its own descriptors.
     var js: std.Io.Writer.Allocating = .init(al);
@@ -1564,7 +1565,7 @@ test "files sharing one type table: each holds only its values" {
     S.partAs(&r, Space, a).?.name = "one";
     const b = try S.create(&r, aa, Sketch);
     S.partAs(&r, Space, b).?.name = "two";
-    S.partAs(&r, Sketch, b).?.back = .{ .obj = a };
+    S.partAs(&r, Sketch, b).?.back = .of(a);
     var table: TypeTable = .{};
     defer table.deinit(al);
     var f1: std.Io.Writer.Allocating = .init(al);
@@ -1586,7 +1587,7 @@ test "files sharing one type table: each holds only its values" {
     try std.testing.expectError(error.BadFile, serial.read(&r, aa, aa, f1.written()));
     const t1 = try serial.readWith(&r, aa, aa, f1.written(), .{ .types = &types });
     try std.testing.expectEqualStrings("two", S.partAs(&r, Space, t1.roots[0]).?.name);
-    try std.testing.expectEqualStrings("one", S.partAs(&r, Space, S.partAs(&r, Sketch, t1.roots[0]).?.back.obj.?).?.name);
+    try std.testing.expectEqualStrings("one", S.partAs(&r, Space, S.partAs(&r, Sketch, t1.roots[0]).?.back.obj().?).?.name);
 }
 
 test "files of one set: an object saved once, referred to from another file by number" {
@@ -1602,8 +1603,8 @@ test "files of one set: an object saved once, referred to from another file by n
     S.partAs(&r, Space, a).?.name = "one";
     const b = try S.create(&r, aa, Sketch);
     S.partAs(&r, Space, b).?.name = "two";
-    S.partAs(&r, Sketch, b).?.back = .{ .obj = a };
-    S.partAs(&r, Frame, a).?.shown_in = .{ .obj = b };
+    S.partAs(&r, Sketch, b).?.back = .of(a);
+    S.partAs(&r, Frame, a).?.shown_in = .of(b);
     // The set: a is its object 0, b its object 1.
     var outside: serial.Outside = .{};
     defer outside.deinit(al);
@@ -1632,8 +1633,8 @@ test "files of one set: an object saved once, referred to from another file by n
     try std.testing.expectEqual(@as(usize, 1), ta.objects.len);
     try std.testing.expectEqual(@as(usize, 1), tb.objects.len);
     try later.resolve(&.{ ta.roots[0], tb.roots[0] });
-    try std.testing.expectEqual(ta.roots[0], S.partAs(&r, Sketch, tb.roots[0]).?.back.obj.?);
-    try std.testing.expectEqual(tb.roots[0], S.partAs(&r, Frame, ta.roots[0]).?.shown_in.obj.?);
+    try std.testing.expectEqual(ta.roots[0], S.partAs(&r, Sketch, tb.roots[0]).?.back.obj().?);
+    try std.testing.expectEqual(tb.roots[0], S.partAs(&r, Frame, ta.roots[0]).?.shown_in.obj().?);
     try std.testing.expectError(error.BadFile, later.resolve(&.{ta.roots[0]}));
     // The dump names the number.
     var d: std.Io.Writer.Allocating = .init(al);
@@ -1680,16 +1681,16 @@ test "a field that held an ID and is a reference now: resolved by ID" {
     const t = try serial.readWith(&r1, aa, aa, f.written(), .{ .later = &later, .later_al = al });
     try std.testing.expectEqual(@as(usize, 2), later.ids.items.len);
     const Find = struct {
-        h: *Header,
-        fn find(c: @This(), target: TypeId, id: u128) ?*Header {
+        h: Obj,
+        fn find(c: @This(), target: TypeId, id: u128) ?Obj {
             _ = target;
             return if (id == 77) c.h else null;
         }
     };
     later.resolveIds(Find{ .h = sp }, Find.find);
-    try std.testing.expectEqual(sp, S1.partAs(&r1, New, t.roots[0]).?.target.obj.?);
-    try std.testing.expectEqual(sp, S1.partAs(&r1, New, t.roots[0]).?.maybe.obj.?);
-    try std.testing.expect(S1.partAs(&r1, New, t.roots[0]).?.absent.obj == null);
+    try std.testing.expectEqual(sp, S1.partAs(&r1, New, t.roots[0]).?.target.obj().?);
+    try std.testing.expectEqual(sp, S1.partAs(&r1, New, t.roots[0]).?.maybe.obj().?);
+    try std.testing.expect(S1.partAs(&r1, New, t.roots[0]).?.absent.obj() == null);
 }
 
 test "values in a list that holds references now: each made an object holding it" {
@@ -1728,8 +1729,8 @@ test "values in a list that holds references now: each made an object holding it
     const t = try serial.readWith(&r1, aa, aa, f.written(), .{});
     const pins = S1.partAs(&r1, New, t.roots[0]).?.pins;
     try std.testing.expectEqual(@as(usize, 2), pins.len);
-    try std.testing.expectEqual(@as(i32, 5), S1.partAs(&r1, PinObj, pins[1].obj.?).?.data.x);
-    try std.testing.expectEqualStrings("a", S1.partAs(&r1, PinObj, pins[0].obj.?).?.data.name);
+    try std.testing.expectEqual(@as(i32, 5), S1.partAs(&r1, PinObj, pins[1].obj().?).?.data.x);
+    try std.testing.expectEqualStrings("a", S1.partAs(&r1, PinObj, pins[0].obj().?).?.data.name);
 }
 
 test "a class held by value inside another keeps its fields" {
@@ -1793,10 +1794,10 @@ test "an object nested in another file's object: saved there, referred to by num
     const pb = try S.create(&r, aa, Pin);
     S.partAs(&r, Pin, pa).?.x = 3;
     S.partAs(&r, Pin, pb).?.x = 5;
-    S.partAs(&r, Pin, pb).?.peer = .{ .obj = pa };
-    S.partAs(&r, Pin, pa).?.peer = .{ .obj = pb };
-    S.partAs(&r, Board, a).?.pins = try aa.dupe(model.Ref(Pin), &.{.{ .obj = pa }});
-    S.partAs(&r, Board, b).?.pins = try aa.dupe(model.Ref(Pin), &.{.{ .obj = pb }});
+    S.partAs(&r, Pin, pb).?.peer = .of(pa);
+    S.partAs(&r, Pin, pa).?.peer = .of(pb);
+    S.partAs(&r, Board, a).?.pins = try aa.dupe(model.Ref(Pin), &.{.of(pa)});
+    S.partAs(&r, Board, b).?.pins = try aa.dupe(model.Ref(Pin), &.{.of(pb)});
     // The set: the boards 0 and 1, then their pins, each within its board.
     var outside: serial.Outside = .{};
     defer outside.deinit(al);
@@ -1824,12 +1825,12 @@ test "an object nested in another file's object: saved there, referred to by num
     // Each file holds its board and its own pin.
     try std.testing.expectEqual(@as(usize, 2), ta.objects.len);
     try std.testing.expectEqual(@as(usize, 2), tb.objects.len);
-    const ra = S.partAs(&r, Board, ta.roots[0]).?.pins[0].obj.?;
-    const rb = S.partAs(&r, Board, tb.roots[0]).?.pins[0].obj.?;
+    const ra = S.partAs(&r, Board, ta.roots[0]).?.pins[0].obj().?;
+    const rb = S.partAs(&r, Board, tb.roots[0]).?.pins[0].obj().?;
     try later.resolve(&.{ ta.roots[0], tb.roots[0], ra, rb });
     try std.testing.expectEqual(@as(i32, 3), S.partAs(&r, Pin, ra).?.x);
-    try std.testing.expectEqual(ra, S.partAs(&r, Pin, rb).?.peer.obj.?);
-    try std.testing.expectEqual(rb, S.partAs(&r, Pin, ra).?.peer.obj.?);
+    try std.testing.expectEqual(ra, S.partAs(&r, Pin, rb).?.peer.obj().?);
+    try std.testing.expectEqual(rb, S.partAs(&r, Pin, ra).?.peer.obj().?);
 }
 
 test "a class the reader lacks: defined from the file's types, read and written back as itself" {
@@ -1864,7 +1865,7 @@ test "a class the reader lacks: defined from the file's types, read and written 
     const o = try N.create(&rn, aa, Star);
     N.partAs(&rn, Composite, o).?.name = "star";
     const sp = N.partAs(&rn, Star, o).?;
-    sp.* = .{ .points = 7, .r = 12.5, .inner = 4, .mode = .circumscribed, .corners = &.{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 } }, .label = "S", .base = .{ .obj = plain }, .shape = .{ .notched = .{ .depth = 0.5, .count = 3 } } };
+    sp.* = .{ .points = 7, .r = 12.5, .inner = 4, .mode = .circumscribed, .corners = &.{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 } }, .label = "S", .base = .of(plain), .shape = .{ .notched = .{ .depth = 0.5, .count = 3 } } };
     var f: std.Io.Writer.Allocating = .init(al);
     defer f.deinit();
     try write(&rn, al, &.{ o, plain }, &f.writer);
@@ -1895,7 +1896,7 @@ test "a class the reader lacks: defined from the file's types, read and written 
     try std.testing.expectEqual(@as(usize, 2), b.corners.len);
     try std.testing.expectEqual(@as(f64, 4), b.corners[1].y);
     try std.testing.expectEqualStrings("S", b.label.?);
-    try std.testing.expectEqualStrings("plain", N.partAs(&rn, Composite, b.base.obj.?).?.name);
+    try std.testing.expectEqualStrings("plain", N.partAs(&rn, Composite, b.base.obj().?).?.name);
     try std.testing.expectEqual(@as(u16, 3), b.shape.notched.count);
     try std.testing.expectEqual(@as(f64, 0.5), b.shape.notched.depth);
 }

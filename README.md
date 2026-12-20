@@ -3,7 +3,7 @@
 The Graven Object Model (GOM) is an opt-in run-time type system for Zig, with single inheritance and types that can be extended at run time. It depends only on Zig's standard library. Graven is its first user.
 
 - **One type table.** Every type the system knows has an `Info` at its `TypeId`: primitives, enums, structs, unions, optionals, arrays, pointers and slices, typed references and classes. Size and alignment are recorded per type, never per instance.
-- **Classes, single inheritance.** A class is a Zig struct (its *part*) and, optionally, the class it extends. An object is one block: a `Header` holding its `TypeId`, then each class's part from the root down, each laid out exactly as the compiler lays out its Zig struct.
+- **Classes, single inheritance.** A class is a Zig struct (its *part*) and, optionally, the class it extends. An object is one block: each class's part from the root down, each laid out exactly as the compiler lays out its Zig struct, and no header. Objects carry no type: whoever holds one knows it (a typed sequence, a union's tag, or a fat reference `Ref(C)`: the address and the exact type).
 - **Opt-in from Zig.** A struct joins by declaring `pub const _class = .{ .name = "Canvas", .extends = Space };`. Everything else stays plain Zig and pays nothing.
 - **Run-time classes.** `defineClass` adds a class from a field list (an extension's, say), extending a Zig class or another run-time one.
 - **References and walks.** `Ref(C)` is a typed reference; each type knows whether it holds references, so `walk` and `eachRef` skip what cannot.

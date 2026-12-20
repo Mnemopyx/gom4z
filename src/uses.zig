@@ -24,20 +24,21 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
 const Registry = model.Registry;
-const Header = model.Header;
+const Obj = model.Obj;
+const RefSlot = model.RefSlot;
 
 /// A reference to an object: the slot holding it and the object holding
 /// that slot.
 pub const Use = struct {
-    from: *Header,
-    slot: *?*Header,
+    from: Obj,
+    slot: *RefSlot,
 };
 
 pub const Uses = struct {
     /// Target → the slots referring to it.
-    in: std.AutoHashMapUnmanaged(*Header, std.ArrayList(Use)) = .empty,
+    in: std.AutoHashMapUnmanaged(Obj, std.ArrayList(Use)) = .empty,
     /// Holder → the slots it holds that refer to something (as indexed).
-    out: std.AutoHashMapUnmanaged(*Header, std.ArrayList(*?*Header)) = .empty,
+    out: std.AutoHashMapUnmanaged(Obj, std.ArrayList(*RefSlot)) = .empty,
 
     pub fn deinit(u: *Uses, al: Allocator) void {
         var a = u.in.valueIterator();
@@ -49,18 +50,18 @@ pub const Uses = struct {
     }
 
     /// Every slot referring to `obj` (as last indexed).
-    pub fn usersOf(u: *const Uses, obj: *const Header) []const Use {
-        const l = u.in.getPtr(@constCast(obj)) orelse return &.{};
+    pub fn usersOf(u: *const Uses, obj: Obj) []const Use {
+        const l = u.in.getPtr(obj) orelse return &.{};
         return l.items;
     }
 
     /// Whether anything refers to `obj`.
-    pub fn isUsed(u: *const Uses, obj: *const Header) bool {
+    pub fn isUsed(u: *const Uses, obj: Obj) bool {
         return u.usersOf(obj).len != 0;
     }
 
     /// The index made again from `objects`, every reference they hold.
-    pub fn rebuild(u: *Uses, r: *const Registry, al: Allocator, objects: []const *Header) Allocator.Error!void {
+    pub fn rebuild(u: *Uses, r: *const Registry, al: Allocator, objects: []const Obj) Allocator.Error!void {
         var a = u.in.valueIterator();
         while (a.next()) |l| l.clearRetainingCapacity();
         var b = u.out.valueIterator();
@@ -70,14 +71,14 @@ pub const Uses = struct {
 
     /// `obj`'s references indexed again (they changed since the last
     /// safepoint).
-    pub fn update(u: *Uses, r: *const Registry, al: Allocator, obj: *Header) Allocator.Error!void {
+    pub fn update(u: *Uses, r: *const Registry, al: Allocator, obj: Obj) Allocator.Error!void {
         u.remove(obj);
         try u.add(r, al, obj);
     }
 
     /// Forgets what `obj` refers to (it is going). Who refers to it stays
     /// listed: `usersOf(obj)`.
-    pub fn remove(u: *Uses, obj: *Header) void {
+    pub fn remove(u: *Uses, obj: Obj) void {
         const l = u.out.getPtr(obj) orelse return;
         for (l.items) |slot| u.dropIn(obj, slot);
         l.clearRetainingCapacity();
@@ -85,7 +86,7 @@ pub const Uses = struct {
 
     /// `obj` gone for good (destroyed): its entries dropped and freed.
     /// What referred to it should have been cleared first.
-    pub fn forget(u: *Uses, al: Allocator, obj: *Header) void {
+    pub fn forget(u: *Uses, al: Allocator, obj: Obj) void {
         u.remove(obj);
         if (u.in.fetchRemove(obj)) |kv| {
             var l = kv.value;
@@ -101,22 +102,22 @@ pub const Uses = struct {
     /// to `new`, or was replaced by it), the index with them. `new` takes
     /// over what `old` referred to when `old`'s own slots moved with it:
     /// `update(new)` then.
-    pub fn retarget(u: *Uses, al: Allocator, old: *Header, new: *Header) Allocator.Error!void {
-        if (old == new) return;
+    pub fn retarget(u: *Uses, al: Allocator, old: Obj, new: Obj) Allocator.Error!void {
+        if (old.eql(new)) return;
         var kv = u.in.fetchRemove(old) orelse return;
         defer kv.value.deinit(al);
         const g = try u.in.getOrPut(al, new);
         if (!g.found_existing) g.value_ptr.* = .empty;
         try g.value_ptr.ensureUnusedCapacity(al, kv.value.items.len);
         for (kv.value.items) |use| {
-            use.slot.* = new;
+            use.slot.set(new);
             g.value_ptr.appendAssumeCapacity(use);
         }
     }
 
     /// Whether the index holds exactly the references `objects` hold now
     /// (a debug check at a safepoint): the number of differences.
-    pub fn check(u: *const Uses, r: *const Registry, al: Allocator, objects: []const *Header) Allocator.Error!usize {
+    pub fn check(u: *const Uses, r: *const Registry, al: Allocator, objects: []const Obj) Allocator.Error!usize {
         var fresh: Uses = .{};
         defer fresh.deinit(al);
         try fresh.rebuild(r, al, objects);
@@ -130,25 +131,25 @@ pub const Uses = struct {
             }
             for (want) |w| {
                 for (have) |h| {
-                    if (h.slot == w.slot and h.from == w.from) break;
+                    if (h.slot == w.slot and h.from.eql(w.from)) break;
                 } else n += 1;
             }
         }
         return n;
     }
 
-    fn add(u: *Uses, r: *const Registry, al: Allocator, obj: *Header) Allocator.Error!void {
+    fn add(u: *Uses, r: *const Registry, al: Allocator, obj: Obj) Allocator.Error!void {
         const g = try u.out.getOrPut(al, obj);
         if (!g.found_existing) g.value_ptr.* = .empty;
         const C = struct {
             u: *Uses,
             al: Allocator,
-            from: *Header,
-            list: *std.ArrayList(*?*Header),
+            from: Obj,
+            list: *std.ArrayList(*RefSlot),
             err: ?Allocator.Error = null,
-            fn f(c: *@This(), slot: *?*Header) void {
+            fn f(c: *@This(), slot: *RefSlot) void {
                 if (c.err != null) return;
-                const to = slot.* orelse return;
+                const to = slot.get() orelse return;
                 c.list.append(c.al, slot) catch |e| {
                     c.err = e;
                     return;
@@ -168,17 +169,17 @@ pub const Uses = struct {
         if (c.err) |e| return e;
     }
 
-    fn dropIn(u: *Uses, from: *Header, slot: *?*Header) void {
+    fn dropIn(u: *Uses, from: Obj, slot: *RefSlot) void {
         var it = u.in.valueIterator();
         // The slot's target may have changed since it was indexed: look
         // for the slot under every target (cheap enough at a safepoint;
         // a target-keyed lookup first).
-        if (slot.*) |to| if (u.in.getPtr(to)) |l| if (dropFrom(l, from, slot)) return;
+        if (slot.get()) |to| if (u.in.getPtr(to)) |l| if (dropFrom(l, from, slot)) return;
         while (it.next()) |l| if (dropFrom(l, from, slot)) return;
     }
 
-    fn dropFrom(l: *std.ArrayList(Use), from: *Header, slot: *?*Header) bool {
-        for (l.items, 0..) |x, i| if (x.slot == slot and x.from == from) {
+    fn dropFrom(l: *std.ArrayList(Use), from: Obj, slot: *RefSlot) bool {
+        for (l.items, 0..) |x, i| if (x.slot == slot and x.from.eql(from)) {
             _ = l.swapRemove(i);
             return true;
         };
@@ -230,7 +231,7 @@ test "typed references and the reverse index: who uses this, kept at safepoints,
 
     var u: Uses = .{};
     defer u.deinit(al);
-    const all = [_]*Header{ f, a, b };
+    const all = [_]Obj{ f, a, b };
     try u.rebuild(&r, al, &all);
     try std.testing.expectEqual(@as(usize, 3), u.usersOf(a).len);
     try std.testing.expect(!u.isUsed(b) and !u.isUsed(f));
@@ -238,7 +239,7 @@ test "typed references and the reverse index: who uses this, kept at safepoints,
     try std.testing.expectEqual(@as(usize, 0), try u.check(&r, al, &all));
 
     // An edit: the index lags until the next safepoint updates it.
-    S.partAs(&r, Frame, f).?.shown_in = .{ .obj = b };
+    S.partAs(&r, Frame, f).?.shown_in = .of(b);
     try std.testing.expect(try u.check(&r, al, &all) != 0);
     try u.update(&r, al, f);
     try std.testing.expectEqual(@as(usize, 0), try u.check(&r, al, &all));
@@ -247,7 +248,7 @@ test "typed references and the reverse index: who uses this, kept at safepoints,
 
     // A replaced by B everywhere: every slot rewritten, the index with it.
     try u.retarget(al, a, b);
-    try std.testing.expect(insets[0].obj == b and insets[2].obj == b and insets[1].obj == null);
+    try std.testing.expect(insets[0].obj().?.eql(b) and insets[2].obj().?.eql(b) and insets[1].obj() == null);
     try std.testing.expectEqual(@as(usize, 3), u.usersOf(b).len);
     try std.testing.expect(!u.isUsed(a));
     try std.testing.expectEqual(@as(usize, 0), try u.check(&r, al, &all));

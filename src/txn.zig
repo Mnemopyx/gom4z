@@ -35,13 +35,14 @@ const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
 const uses_mod = @import("uses.zig");
 const Registry = model.Registry;
-const Header = model.Header;
+const Obj = model.Obj;
+const RefSlot = model.RefSlot;
 const TypeId = model.TypeId;
 
 /// A field written: its object, the class whose part holds it, and where
 /// in that part.
 pub const Write = struct {
-    obj: *Header,
+    obj: Obj,
     class: TypeId,
     offset: u32,
     size: u32,
@@ -49,13 +50,13 @@ pub const Write = struct {
 
 /// A structural change.
 pub const Change = union(enum) {
-    created: *Header,
-    destroyed: *Header,
+    created: Obj,
+    destroyed: Obj,
     /// A reference slot `holder` holds was set to `new` (was `old`).
-    ref: struct { holder: *Header, slot: *?*Header, old: ?*Header, new: ?*Header },
+    ref: struct { holder: Obj, slot: *RefSlot, old: ?Obj, new: ?Obj },
     /// `holder`'s references changed wholesale (a slice of references
     /// replaced): read again.
-    refs: *Header,
+    refs: Obj,
 };
 
 /// What one transaction did, given to the hooks at its end.
@@ -199,7 +200,7 @@ pub const Txns = struct {
     }
 
     /// A new object of class `ty`, made inside the open transaction.
-    pub fn create(t: *Txns, ty: TypeId) model.Error!*Header {
+    pub fn create(t: *Txns, ty: TypeId) model.Error!Obj {
         t.requireOpen();
         try t.changes.ensureUnusedCapacity(t.al, 1);
         t.in_call = true;
@@ -210,40 +211,40 @@ pub const Txns = struct {
     }
 
     /// A new `C` (a Zig class in the registry).
-    pub fn createAs(t: *Txns, comptime C: type) model.Error!*Header {
+    pub fn createAs(t: *Txns, comptime C: type) model.Error!Obj {
         return t.create(t.r.idOf(C) orelse return error.NoSuchType);
     }
 
     /// `obj` destroyed: freed at the transaction's end, after the hooks
     /// (so propagation can still see it go).
-    pub fn destroy(t: *Txns, obj: *Header) Allocator.Error!void {
+    pub fn destroy(t: *Txns, obj: Obj) Allocator.Error!void {
         t.requireOpen();
         try t.changes.append(t.al, .{ .destroyed = obj });
     }
 
     /// A reference slot of `holder` set to `new`.
-    pub fn setRef(t: *Txns, holder: *Header, slot: *?*Header, new: ?*Header) Allocator.Error!void {
+    pub fn setRef(t: *Txns, holder: Obj, slot: *RefSlot, new: ?Obj) Allocator.Error!void {
         t.requireOpen();
-        try t.changes.append(t.al, .{ .ref = .{ .holder = holder, .slot = slot, .old = slot.*, .new = new } });
-        slot.* = new;
+        try t.changes.append(t.al, .{ .ref = .{ .holder = holder, .slot = slot, .old = slot.get(), .new = new } });
+        slot.set(new);
     }
 
     /// `holder`'s references changed other than through `setRef` (a slice
     /// of references replaced, set by hand): read again at the end.
-    pub fn rewired(t: *Txns, holder: *Header) Allocator.Error!void {
+    pub fn rewired(t: *Txns, holder: Obj) Allocator.Error!void {
         t.requireOpen();
         try t.changes.append(t.al, .{ .refs = holder });
     }
 
     /// A field of class `class`'s part of `obj` was written (`offset`,
     /// `size` within the part).
-    pub fn wrote(t: *Txns, obj: *Header, class: TypeId, offset: u32, size: u32) Allocator.Error!void {
+    pub fn wrote(t: *Txns, obj: Obj, class: TypeId, offset: u32, size: u32) Allocator.Error!void {
         t.requireOpen();
         try t.writes.append(t.al, .{ .obj = obj, .class = class, .offset = offset, .size = size });
     }
 
     /// Writes field `name` of `C`'s part of `obj` and logs it.
-    pub fn set(t: *Txns, obj: *Header, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) Allocator.Error!void {
+    pub fn set(t: *Txns, obj: Obj, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) Allocator.Error!void {
         const p = t.r.partAs(C, obj) orelse @panic("gom4z: Txns.set on an object that is not a " ++ @typeName(C));
         @field(p, name) = value;
         try t.wrote(obj, t.r.idOf(C).?, @offsetOf(C, name), @sizeOf(@FieldType(C, name)));
@@ -424,7 +425,7 @@ test "transactions: structure only inside one, writes logged, the reverse index 
     const f = try t.createAs(Frame);
     t.begin(); // nested: only the outermost end is a safepoint
     try t.set(a, Space, "size", 3);
-    try t.setRef(f, &r.partAs(Frame, f).?.shown_in.obj, a);
+    try t.setRef(f, r.partAs(Frame, f).?.shown_in.slot(), a);
     t.end();
     try std.testing.expectEqual(@as(usize, 0), seen.n);
     t.end();
@@ -453,7 +454,7 @@ test "transactions: follow-up jobs run after, each in its own; one that never se
     defer t.deinit();
 
     const Ctx = struct {
-        obj: *Header,
+        obj: Obj,
         runs: usize = 0,
         causes: [8]u64 = @splat(0),
         fn run(p: ?*anyopaque, tx: *Txns) anyerror!void {
@@ -497,7 +498,7 @@ test "transactions: a follow-up loop going round is caught when it repeats a sta
 
     // Two rules fighting: odd sizes go up, even ones go down (1, 2, 1, …).
     const Ctx = struct {
-        obj: *Header,
+        obj: Obj,
         runs: usize = 0,
         fn run(p: ?*anyopaque, tx: *Txns) anyerror!void {
             const c: *@This() = @ptrCast(@alignCast(p.?));

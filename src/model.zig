@@ -9,9 +9,9 @@
 //!   arrays, pointers and slices, typed references, and classes. Size and
 //!   alignment are per type, never per instance.
 //! - **Classes.** A class is a tagged Zig struct (its own *part*) and,
-//!   optionally, the class it extends. An instance is one block: a
-//!   `Header` holding its `TypeId`, then each class's part from the root
-//!   down, each exactly its Zig struct as the compiler laid it out, at the
+//!   optionally, the class it extends. An instance is one block: each
+//!   class's part from the root down (no header: the object carries no
+//!   type; whoever holds it knows it), each exactly its Zig struct as the compiler laid it out, at the
 //!   offset the class records.
 //! - **Opt-in from Zig.** A struct joins by declaring itself:
 //!   `pub const _class = .{ .name = "Canvas", .extends = Space };` (both
@@ -21,7 +21,9 @@
 //! - **Run-time types.** `defineClass` adds a class from a field list (an
 //!   extension's), extending a Zig class or another run-time one.
 //! - **References.** `Ref(C)` is a typed reference to an object of class
-//!   `C` (or one extending it); an `Id` field may be noted as naming one
+//!   `C` (or one extending it): a fat reference, the address and the exact
+//!   type (`RefSlot`'s layout); an `Obj` is that pair. An object holds no
+//!   type of its own; an `Id` field may be noted as naming one
 //!   (`.id_of`). Each type knows whether it holds references
 //!   (`holds_refs`), so walks skip what cannot: the pointer map.
 //! - **Scoped names.** Classes and namespaces are named within a scope
@@ -32,7 +34,7 @@
 //! Terms (Mnemopyx, 2026-12-19; correctness first, standard OO words): a
 //! **type** is anything in the type table; a **class** is a type that can
 //! be extended and has a run-time type ID; an **object** (or instance) is
-//! a value whose header names its class; a class **extends** its **base
+//! a value of a class, its type known to whoever holds it; a class **extends** its **base
 //! class** and is a **derived class** of it (one chain); a class's own
 //! fields are its **part**. Planned: an **interface** is a named set of
 //! operations a class declares it **implements**, nominally (declared in
@@ -59,12 +61,49 @@ pub const TypeId = enum(u32) {
 };
 
 /// The start of every instance: what it is.
-pub const Header = if (checks) extern struct {
+/// An object: its address and its exact class. Objects carry no type
+/// (Mnemopyx, 2026-12-20: "object instances should not contain their
+/// type. The parent scope has to know the type to hold the reference"):
+/// whoever holds one knows it, so a handle on an object is this pair, as
+/// Zig's interface pointers or Rust's `dyn`. An object's bytes are its
+/// parts, root class first, exactly as its class lays them out.
+pub const Obj = struct {
+    ptr: *anyopaque,
     type: TypeId,
-    /// Where the object lives (debug builds only): for escape checks.
-    segment: Segment = .unknown,
-} else extern struct {
-    type: TypeId,
+
+    /// The same object (by address).
+    pub fn eql(a: Obj, b: Obj) bool {
+        return a.ptr == b.ptr;
+    }
+
+    pub fn bytes(o: Obj) [*]u8 {
+        return @ptrCast(o.ptr);
+    }
+
+    /// Its address as a number (for ordering and hashing).
+    pub fn addr(o: Obj) usize {
+        return @intFromPtr(o.ptr);
+    }
+};
+
+/// A reference as objects hold it: the address and the exact class (a
+/// fat reference); a null address for none. `Ref(C)` is laid out so.
+pub const RefSlot = extern struct {
+    ptr: ?*anyopaque = null,
+    type: TypeId = .none,
+
+    pub fn get(s: RefSlot) ?Obj {
+        return if (s.ptr) |p| .{ .ptr = p, .type = s.type } else null;
+    }
+
+    pub fn set(s: *RefSlot, o: ?Obj) void {
+        s.* = if (o) |x| .{ .ptr = x.ptr, .type = x.type } else .{};
+    }
+
+    /// Whether two slots refer to the same object.
+    pub fn eql(a: RefSlot, b: RefSlot) bool {
+        return a.ptr == b.ptr;
+    }
 };
 
 /// Whether this build checks for escapes (debug and safe builds).
@@ -79,25 +118,20 @@ pub const Segment = enum(u8) { unknown, static, stack, heap, gone };
 /// A reference that outlives what it points to: from `from` (in a field
 /// of it) to a stack object that is younger, or already gone.
 pub const Escape = struct {
-    from: *Header,
-    to: *Header,
+    from: Obj,
+    to: Obj,
     from_segment: Segment,
     to_segment: Segment,
 };
 
-/// The segment object `h` lives in (debug builds; `.unknown` otherwise).
-pub fn segmentOf(h: *const Header) Segment {
-    return if (checks) h.segment else .unknown;
-}
-
-/// Whether a reference from `from` to `to` may outlive `to`: `to` is gone,
-/// or on the stack while `from` is not, or in a younger frame than `from`
-/// (the stack grows down, so at a lower address; a heuristic).
-pub fn escapes(from: *const Header, to: *const Header) bool {
-    if (!checks) return false;
-    return switch (to.segment) {
+/// Whether a reference from an object in segment `from_seg` to one in
+/// `to_seg` may outlive what it points to: it is gone, or on the stack
+/// while the holder is not, or in a younger frame (the stack grows down,
+/// so at a lower address; a heuristic).
+fn escapesBy(from: Obj, from_seg: Segment, to: Obj, to_seg: Segment) bool {
+    return switch (to_seg) {
         .gone => true,
-        .stack => from.segment != .stack or @intFromPtr(to) < @intFromPtr(from),
+        .stack => from_seg != .stack or to.addr() < from.addr(),
         else => false,
     };
 }
@@ -105,34 +139,58 @@ pub fn escapes(from: *const Header, to: *const Header) bool {
 /// A typed reference to an object of class `C`, or of a class extending
 /// it; null for none.
 pub fn Ref(comptime C: type) type {
-    return struct {
+    // A fat reference: the address and the exact class (`RefSlot`'s
+    // layout), so the object itself carries no type.
+    return extern struct {
         const R = @This();
-        obj: ?*Header = null,
+        ptr: ?*anyopaque = null,
+        type: TypeId = .none,
         pub const gom_ref_target = C;
         /// The class it refers to.
         pub const Target = C;
 
-        /// A reference to `obj`, if `obj` is a `C` (or extends it).
-        pub fn to(r: *const Registry, obj: *Header) ?R {
+        /// What it refers to (null for none).
+        pub fn obj(ref: R) ?Obj {
+            return if (ref.ptr) |p| .{ .ptr = p, .type = ref.type } else null;
+        }
+
+        /// A reference to `o` as it is (null: none); the caller knows `o`
+        /// is a `C` (`to` checks).
+        pub fn of(o: ?Obj) R {
+            return if (o) |x| .{ .ptr = x.ptr, .type = x.type } else .{};
+        }
+
+        /// A reference to `o`, if `o` is a `C` (or extends it).
+        pub fn to(r: *const Registry, o: Obj) ?R {
             const t = r.idOf(C) orelse return null;
-            return if (r.isA(obj.type, t)) .{ .obj = obj } else null;
+            return if (r.isA(o.type, t)) of(o) else null;
         }
 
         /// The `C` part of what it refers to (null for none).
         pub fn get(ref: R, r: *const Registry) ?*C {
-            return r.partAs(C, ref.obj orelse return null);
+            return r.partAs(C, ref.obj() orelse return null);
+        }
+
+        /// The same reference as an untyped slot (for `Txns.setRef`).
+        pub fn slot(ref: *R) *RefSlot {
+            return @ptrCast(ref);
         }
 
         pub fn isNull(ref: R) bool {
-            return ref.obj == null;
+            return ref.ptr == null;
+        }
+
+        /// Whether two references name the same object.
+        pub fn eql(a: R, b: R) bool {
+            return a.ptr == b.ptr;
         }
 
         /// Written to JSON (std.json) as the ID the host gives what it
         /// refers to (`json_refs`); null for none.
         pub fn jsonStringify(ref: R, jw: anytype) !void {
-            const obj = ref.obj orelse return jw.write(null);
+            const o = ref.obj() orelse return jw.write(null);
             const h = json_refs orelse return error.WriteFailed;
-            const id = h.idOf(h.ctx, obj) orelse return error.WriteFailed;
+            const id = h.idOf(h.ctx, o) orelse return error.WriteFailed;
             try jw.write(id);
         }
 
@@ -152,8 +210,7 @@ pub fn Ref(comptime C: type) type {
             const id = v orelse return .{};
             if (id == 0) return .{};
             const h = json_refs orelse return error.InvalidEnumTag;
-            const obj = h.find(h.ctx, @typeName(C), id) orelse return error.InvalidEnumTag;
-            return .{ .obj = obj };
+            return of(h.find(h.ctx, @typeName(C), id) orelse return error.InvalidEnumTag);
         }
     };
 }
@@ -166,10 +223,10 @@ pub threadlocal var json_refs: ?JsonRefs = null;
 pub const JsonRefs = struct {
     ctx: *anyopaque,
     /// `obj`'s ID; null: it has none (refused).
-    idOf: *const fn (ctx: *anyopaque, obj: *Header) ?u128,
+    idOf: *const fn (ctx: *anyopaque, obj: Obj) ?u128,
     /// The object with ID `id` of the class named `class` (`@typeName`),
     /// or of one extending it.
-    find: *const fn (ctx: *anyopaque, class: []const u8, id: u128) ?*Header,
+    find: *const fn (ctx: *anyopaque, class: []const u8, id: u128) ?Obj,
 };
 
 pub const Info = struct {
@@ -450,7 +507,7 @@ pub const Registry = struct {
     infos: std.ArrayList(Info) = .empty,
     /// Debug builds: every object made or bound through this registry and
     /// not yet destroyed or released, for escape checks.
-    live: std.AutoHashMapUnmanaged(*Header, void) = .empty,
+    live: std.AutoHashMapUnmanaged(Obj, Segment) = .empty,
     /// Whether `create` and `bind` enter objects in `live` (debug builds).
     /// Off for a registry whose objects live in arenas freed whole (never
     /// `destroy`ed one by one), which `live` would otherwise outlast; `live`
@@ -781,8 +838,8 @@ pub const Registry = struct {
     }
 
     fn placeClass(r: *Registry, al: Allocator, name: []const u8, scope: TypeId, parent: TypeId, part_t: TypeId, part_size: usize, part_align: Alignment, slot: ?TypeId) Error!TypeId {
-        var base_end: usize = @sizeOf(Header);
-        var alignment: Alignment = .of(Header);
+        var base_end: usize = 0;
+        var alignment: Alignment = .@"1";
         var depth: u16 = 0;
         if (parent != .none) {
             const p = r.get(parent).?;
@@ -830,7 +887,7 @@ pub const Registry = struct {
             .array => |a| rules.array(r.layout(a.child) orelse return null, a.len, a.sentinel),
             .pointer => |p| if (p.size == .slice) rules.slice else rules.pointer,
             .optional => |o| rules.optional(r.layout(o.child) orelse return null, o.zero_null or r.get(o.child).?.type == .pointer),
-            .ref => rules.optional(rules.pointer, true),
+            .ref => rules.ref,
             .@"struct" => |s| blk: {
                 var at: u64 = 0;
                 var a: u64 = 1;
@@ -858,7 +915,7 @@ pub const Registry = struct {
                 break :blk rules.unionOf(&one, if (u.tag != .none) r.layout(u.tag) orelse return null else null);
             },
             .class => |c| (rules.classOf(
-                .{ .size = @sizeOf(Header), .alignment = @alignOf(Header) },
+                .{ .size = 0, .alignment = 1 },
                 if (c.parent != .none) r.layout(c.parent) orelse return null else null,
                 r.layout(c.part) orelse return null,
             )).layout,
@@ -936,14 +993,16 @@ pub const Registry = struct {
         return false;
     }
 
-    /// A new instance of class `t`: its header set, each part its class's
+    /// A new instance of class `t`, each part its class's
     /// defaults (a Zig class whose fields all have defaults), else zeroed.
-    pub fn create(r: *Registry, al: Allocator, t: TypeId) Error!*Header {
+    pub fn create(r: *Registry, al: Allocator, t: TypeId) Error!Obj {
         const inf = r.get(t) orelse return error.NoSuchType;
         if (inf.type != .class) return error.NotAClass;
         if (checks) if (r.structure_guard) |g| if (!g.allows(g.ctx)) @panic("gom4z: object created outside a transaction (use Txns.create)");
-        const p = al.rawAlloc(inf.size, inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
-        @memset(p[0..inf.size], 0);
+        // At least one byte: every object has an address of its own.
+        const size = @max(1, inf.size);
+        const p = al.rawAlloc(size, inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
+        @memset(p[0..size], 0);
         var at = t;
         while (at != .none) {
             const c = r.get(at).?.type.class;
@@ -954,34 +1013,28 @@ pub const Registry = struct {
             }
             at = c.parent;
         }
-        const h: *Header = @ptrCast(@alignCast(p));
-        h.* = .{ .type = t };
-        if (checks) {
-            h.segment = .heap;
-            if (r.track) try r.live.put(al, h, {});
-        }
-        return h;
+        const o: Obj = .{ .ptr = p, .type = t };
+        if (checks and r.track) try r.live.put(al, o, .heap);
+        return o;
     }
 
     /// Frees an instance: its size and alignment from its type.
-    pub fn destroy(r: *Registry, al: Allocator, obj: *Header) void {
+    pub fn destroy(r: *Registry, al: Allocator, obj: Obj) void {
         const inf = r.get(obj.type).?;
         if (checks) if (r.structure_guard) |g| if (!g.allows(g.ctx)) @panic("gom4z: object destroyed outside a transaction (use Txns.destroy)");
         if (checks) r.leaving(obj);
-        const p: [*]u8 = @ptrCast(obj);
-        al.rawFree(p[0..inf.size], inf.alignment, @returnAddress());
+        al.rawFree(obj.bytes()[0..@max(1, inf.size)], inf.alignment, @returnAddress());
     }
 
     /// Class `level`'s part of `obj` as bytes, if `obj` is one.
-    pub fn part(r: *const Registry, obj: *Header, level: TypeId) ?[]u8 {
+    pub fn part(r: *const Registry, obj: Obj, level: TypeId) ?[]u8 {
         if (!r.isA(obj.type, level)) return null;
         const c = r.get(level).?.type.class;
-        const p: [*]u8 = @ptrCast(obj);
-        return p[c.part_offset..][0..r.get(c.part).?.size];
+        return obj.bytes()[c.part_offset..][0..r.get(c.part).?.size];
     }
 
     /// Class `T`'s part of `obj` (a `*T`), if `obj` is one.
-    pub fn partAs(r: *const Registry, comptime T: type, obj: *Header) ?*T {
+    pub fn partAs(r: *const Registry, comptime T: type, obj: Obj) ?*T {
         const t = r.idOf(T) orelse return null;
         const b = r.part(obj, t) orelse return null;
         return @ptrCast(@alignCast(b.ptr));
@@ -1022,11 +1075,11 @@ pub const Registry = struct {
     /// depth-first (through structs, arrays, slices, optionals and tagged
     /// unions' active fields). `f(ctx, visit)` returns false to skip what
     /// is inside the value visited. References are visited, not followed.
-    pub fn walk(r: *const Registry, obj: *Header, ctx: anytype, comptime f: fn (@TypeOf(ctx), Visit) bool) void {
+    pub fn walk(r: *const Registry, obj: Obj, ctx: anytype, comptime f: fn (@TypeOf(ctx), Visit) bool) void {
         var buf: [32]TypeId = undefined;
         for (r.chain(obj.type, &buf)) |lv| {
             const c = r.get(lv).?.type.class;
-            const p: [*]u8 = @ptrCast(obj);
+            const p = obj.bytes();
             const v: Visit = .{ .name = r.get(lv).?.name, .type = c.part, .ptr = @ptrCast(p + c.part_offset), .depth = 0 };
             if (f(ctx, v)) r.walkInside(v, ctx, f);
         }
@@ -1079,15 +1132,15 @@ pub const Registry = struct {
     /// Each object `obj` refers to through a `Ref` (its parts, inside
     /// whatever they hold): `f(ctx, target)`. Skips values that cannot
     /// hold one.
-    pub fn eachRef(r: *const Registry, obj: *Header, ctx: anytype, comptime f: fn (@TypeOf(ctx), *Header) void) void {
+    pub fn eachRef(r: *const Registry, obj: Obj, ctx: anytype, comptime f: fn (@TypeOf(ctx), Obj) void) void {
         const Ctx = struct {
             r: *const Registry,
             inner: @TypeOf(ctx),
             fn visit(c: *const @This(), v: Visit) bool {
                 const inf = c.r.get(v.type).?;
                 if (inf.type == .ref) {
-                    const p: *const ?*Header = @ptrCast(@alignCast(v.ptr));
-                    if (p.*) |t| f(c.inner, t);
+                    const p: *const RefSlot = @ptrCast(@alignCast(v.ptr));
+                    if (p.get()) |t| f(c.inner, t);
                     return false;
                 }
                 return inf.holds_refs;
@@ -1099,7 +1152,7 @@ pub const Registry = struct {
 
     /// As `eachRef`, leaving out fields noted `unsaved` (what a file
     /// holds: serialization writes the objects these reach).
-    pub fn eachSavedRef(r: *const Registry, obj: *Header, ctx: anytype, comptime f: fn (@TypeOf(ctx), *Header) void) void {
+    pub fn eachSavedRef(r: *const Registry, obj: Obj, ctx: anytype, comptime f: fn (@TypeOf(ctx), Obj) void) void {
         const Ctx = struct {
             r: *const Registry,
             inner: @TypeOf(ctx),
@@ -1108,8 +1161,8 @@ pub const Registry = struct {
                 const inf = c.r.get(v.type).?;
                 if (inf.codec != null) return false;
                 if (inf.type == .ref) {
-                    const p: *const ?*Header = @ptrCast(@alignCast(v.ptr));
-                    if (p.*) |t| f(c.inner, t);
+                    const p: *const RefSlot = @ptrCast(@alignCast(v.ptr));
+                    if (p.get()) |t| f(c.inner, t);
                     return false;
                 }
                 return inf.holds_refs;
@@ -1122,7 +1175,7 @@ pub const Registry = struct {
     /// Each reference `obj` holds, as the slot holding it (inside `obj`,
     /// or in a slice it holds): `f(ctx, slot)`. A slot may be null, or be
     /// rewritten (to move what it refers to).
-    pub fn eachRefSlot(r: *const Registry, obj: *Header, ctx: anytype, comptime f: fn (@TypeOf(ctx), *?*Header) void) void {
+    pub fn eachRefSlot(r: *const Registry, obj: Obj, ctx: anytype, comptime f: fn (@TypeOf(ctx), *RefSlot) void) void {
         const Ctx = struct {
             r: *const Registry,
             inner: @TypeOf(ctx),
@@ -1151,21 +1204,30 @@ pub const Registry = struct {
 
     /// Debug builds: reports each reference `obj` holds that escapes
     /// (`escapes`); returns how many.
-    pub fn checkRefs(r: *Registry, obj: *Header) usize {
+    pub fn checkRefs(r: *Registry, obj: Obj) usize {
         if (!checks) return 0;
         const C = struct {
             r: *Registry,
-            from: *Header,
+            from: Obj,
             n: usize = 0,
-            fn f(c: *@This(), to: *Header) void {
-                if (!escapes(c.from, to)) return;
+            fn f(c: *@This(), to: Obj) void {
+                const fs = c.r.segmentOf(c.from);
+                const ts = c.r.segmentOf(to);
+                if (!escapesBy(c.from, fs, to, ts)) return;
                 c.n += 1;
-                c.r.report(.{ .from = c.from, .to = to, .from_segment = segmentOf(c.from), .to_segment = segmentOf(to) });
+                c.r.report(.{ .from = c.from, .to = to, .from_segment = fs, .to_segment = ts });
             }
         };
         var c: C = .{ .r = r, .from = obj };
         r.eachRef(obj, &c, C.f);
         return c.n;
+    }
+
+    /// The segment object `o` lives in (debug builds, objects entered in
+    /// `live`; `.unknown` otherwise).
+    pub fn segmentOf(r: *const Registry, o: Obj) Segment {
+        if (!checks) return .unknown;
+        return r.live.get(o) orelse .unknown;
     }
 
     /// Debug builds, at a safepoint: every live object's references
@@ -1181,23 +1243,22 @@ pub const Registry = struct {
     /// `obj` is about to stop existing (destroyed, or its stack frame or
     /// scope ending): every live object still referring to it is an
     /// escape, reported now. Debug builds only.
-    fn leaving(r: *Registry, obj: *Header) void {
+    fn leaving(r: *Registry, obj: Obj) void {
         _ = r.live.remove(obj);
-        obj.segment = .gone;
         var it = r.live.keyIterator();
         while (it.next()) |h| _ = r.checkRefsTo(h.*, obj);
     }
 
-    fn checkRefsTo(r: *Registry, from: *Header, gone: *Header) usize {
+    fn checkRefsTo(r: *Registry, from: Obj, gone: Obj) usize {
         const C = struct {
             r: *Registry,
-            from: *Header,
-            gone: *Header,
+            from: Obj,
+            gone: Obj,
             n: usize = 0,
-            fn f(c: *@This(), to: *Header) void {
-                if (to != c.gone) return;
+            fn f(c: *@This(), to: Obj) void {
+                if (!to.eql(c.gone)) return;
                 c.n += 1;
-                c.r.report(.{ .from = c.from, .to = to, .from_segment = segmentOf(c.from), .to_segment = .gone });
+                c.r.report(.{ .from = c.from, .to = to, .from_segment = c.r.segmentOf(c.from), .to_segment = .gone });
             }
         };
         var c: C = .{ .r = r, .from = from, .gone = gone };
@@ -1227,9 +1288,9 @@ pub const Registry = struct {
                 if (e.nameOf(n)) |name| try w.print(".{s}", .{name}) else try w.print("@{d}", .{n});
             },
             .ref => |c| {
-                const p: *const ?*Header = @ptrCast(@alignCast(v.ptr));
+                const p: *const RefSlot = @ptrCast(@alignCast(v.ptr));
                 var b: [128]u8 = undefined;
-                if (p.*) |t| try w.print("-> {s}", .{r.qualifiedName(t.type, &b)}) else try w.print("-> null ({s})", .{r.qualifiedName(c, &b)});
+                if (p.get()) |t| try w.print("-> {s}", .{r.qualifiedName(t.type, &b)}) else try w.print("-> null ({s})", .{r.qualifiedName(c, &b)});
             },
             .pointer => |p| {
                 if (p.size == .slice and p.child != .none and r.get(p.child).?.type == .int and r.get(p.child).?.size == 1) {
@@ -1264,7 +1325,7 @@ fn readInt(p: *anyopaque, i: Int, size: u32) i128 {
 }
 
 /// Class `C`'s instance layout, worked out at compile time by the same
-/// rule `Registry` uses (header, then each part from the root down, each at
+/// rule `Registry` uses (each part from the root down, each at
 /// its own alignment): the chain of part types, their offsets, the size.
 pub fn layoutOf(comptime C: type) struct { chain: []const type, offsets: []const usize, size: usize, alignment: usize } {
     comptime {
@@ -1276,8 +1337,8 @@ pub fn layoutOf(comptime C: type) struct { chain: []const type, offsets: []const
             T = T._class.extends;
         }
         var offsets: [types.len]usize = undefined;
-        var end: usize = @sizeOf(Header);
-        var al: usize = @alignOf(Header);
+        var end: usize = 0;
+        var al: usize = 1;
         for (types, 0..) |P, i| {
             offsets[i] = std.mem.alignForward(usize, end, @alignOf(P));
             end = offsets[i] + @sizeOf(P);
@@ -1292,8 +1353,8 @@ pub fn layoutOf(comptime C: type) struct { chain: []const type, offsets: []const
 /// objects are essentially structs, not forced into a collected heap):
 /// it may live in `.data`, on the stack, inside another struct, or wherever
 /// an allocator puts it. Its bytes are laid out exactly as `Registry.create`
-/// lays out an instance of `C`, so `header()` is a full object to the
-/// registry once `bind` has set its type; `part(P)` reaches a part at an
+/// lays out an instance of `C`, so `obj(r)` is a full object to the
+/// registry (which knows `C`); `part(P)` reaches a part at an
 /// offset known at compile time, with no lookup.
 pub fn Instance(comptime C: type) type {
     const L = comptime layoutOf(C);
@@ -1311,25 +1372,23 @@ pub fn Instance(comptime C: type) type {
             return i;
         }
 
-        pub fn header(i: *I) *Header {
-            return @ptrCast(&i.bytes);
+        /// It as an object of `r` (which knows `C`): its address and type.
+        pub fn obj(i: *I, r: *const Registry) Obj {
+            return .{ .ptr = @ptrCast(&i.bytes), .type = r.idOf(C).? };
         }
 
-        /// Sets its type from `r` (once the registry knows `C`) and, in
-        /// debug builds, where it lives: `.stack` or `.static`. A stack one
-        /// is `release`d before its scope ends (`defer i.release(r)`).
+        /// Debug builds: enters it in `r`'s live objects, living in
+        /// `segment` (`.stack` or `.static`). A stack one is `release`d
+        /// before its scope ends (`defer i.release(r)`). The object itself
+        /// holds no type: whoever refers to it holds that.
         pub fn bind(i: *I, r: *Registry, al: Allocator, segment: Segment) Allocator.Error!void {
-            i.header().type = r.idOf(C).?;
-            if (checks) {
-                i.header().segment = segment;
-                if (r.track) try r.live.put(al, i.header(), {});
-            }
+            if (checks and r.track) try r.live.put(al, i.obj(r), segment);
         }
 
         /// Its scope is ending: debug builds report every live object still
         /// referring to it (a stack escape caught as it happens).
         pub fn release(i: *I, r: *Registry) void {
-            if (checks) r.leaving(i.header());
+            if (checks) r.leaving(i.obj(r));
         }
 
         /// Class `P`'s part (`C` or a class above it).
@@ -1384,28 +1443,27 @@ pub fn Static(comptime classes: anytype) type {
         }
 
         /// Whether `obj` is a `T` (or extends it).
-        pub fn isA(r: *const Registry, obj: *const Header, comptime T: type) bool {
+        pub fn isA(r: *const Registry, obj: Obj, comptime T: type) bool {
             if (obj.type == comptime id(T)) return true;
             return r.isA(obj.type, comptime id(T));
         }
 
         /// Class `T`'s part of `obj`, if `obj` is one: at its compile-time
         /// offset (the same in every class extending `T`).
-        pub fn partAs(r: *const Registry, comptime T: type, obj: *Header) ?*T {
+        pub fn partAs(r: *const Registry, comptime T: type, obj: Obj) ?*T {
             if (checks) std.debug.assert(r.static_key == key());
             if (!isA(r, obj, T)) return null;
             const L = comptime layoutOf(T);
-            const p: [*]u8 = @ptrCast(obj);
-            return @ptrCast(@alignCast(p + L.offsets[L.offsets.len - 1]));
+            return @ptrCast(@alignCast(obj.bytes() + L.offsets[L.offsets.len - 1]));
         }
 
         /// The part a typed reference refers to, at its compile-time offset.
         pub fn deref(r: *const Registry, ref: anytype) ?*@TypeOf(ref).Target {
-            return partAs(r, @TypeOf(ref).Target, ref.obj orelse return null);
+            return partAs(r, @TypeOf(ref).Target, ref.obj() orelse return null);
         }
 
         /// A new `T` made by `al`, every part its defaults (else zeroed).
-        pub fn create(r: *Registry, al: Allocator, comptime T: type) Error!*Header {
+        pub fn create(r: *Registry, al: Allocator, comptime T: type) Error!Obj {
             return r.create(al, comptime id(T));
         }
     };
@@ -1637,8 +1695,8 @@ test "tagged Zig structs become classes; parts follow one another" {
     defer r.destroy(al, b);
     r.partAs(Space, a).?.* = .{ .id = 7, .name = "Frame1" };
     r.partAs(Canvas, a).?.* = .{ .bound = .{ 0, 0, 120, 150 }, .shape = .{ .rect = .{ .w = 2, .h = 3 } } };
-    const refs = [_]Ref(Space){ .{ .obj = b }, .{} };
-    r.partAs(Frame, a).?.* = .{ .margin = 3, .home = 9, .shown_in = .{ .obj = b }, .insets = &refs };
+    const refs = [_]Ref(Space){ .of(b), .{} };
+    r.partAs(Frame, a).?.* = .{ .margin = 3, .home = 9, .shown_in = .of(b), .insets = &refs };
     r.partAs(Space, b).?.* = .{ .id = 8, .name = "Sketch1" };
     try std.testing.expect(r.partAs(Canvas, b) == null);
     try std.testing.expectEqualStrings("Frame1", r.partAs(Space, a).?.name);
@@ -1646,7 +1704,7 @@ test "tagged Zig structs become classes; parts follow one another" {
     // Every reference it holds, through its slice too.
     var n: usize = 0;
     r.eachRef(a, &n, struct {
-        fn f(c: *usize, t: *Header) void {
+        fn f(c: *usize, t: Obj) void {
             _ = t;
             c.* += 1;
         }
@@ -1667,12 +1725,12 @@ test "references in std.json: by the host's IDs" {
     r.partAs(Space, b).?.* = .{ .id = 8, .name = "Sketch1" };
     const Host = struct {
         r: *Registry,
-        obj: *Header,
-        fn idOf(ctx: *anyopaque, obj: *Header) ?u128 {
+        obj: Obj,
+        fn idOf(ctx: *anyopaque, obj: Obj) ?u128 {
             const h: *@This() = @ptrCast(@alignCast(ctx));
             return h.r.partAs(Space, obj).?.id;
         }
-        fn find(ctx: *anyopaque, class: []const u8, id: u128) ?*Header {
+        fn find(ctx: *anyopaque, class: []const u8, id: u128) ?Obj {
             const h: *@This() = @ptrCast(@alignCast(ctx));
             if (!std.mem.eql(u8, class, @typeName(Space))) return null;
             return if (h.r.partAs(Space, h.obj).?.id == id) h.obj else null;
@@ -1682,16 +1740,16 @@ test "references in std.json: by the host's IDs" {
     var out: std.Io.Writer.Allocating = .init(al);
     defer out.deinit();
     // Refused without a host.
-    try std.testing.expectError(error.WriteFailed, std.json.Stringify.value(V{ .to = .{ .obj = b } }, .{}, &out.writer));
+    try std.testing.expectError(error.WriteFailed, std.json.Stringify.value(V{ .to = .of(b) }, .{}, &out.writer));
     out.clearRetainingCapacity();
     var host: Host = .{ .r = &r, .obj = b };
     json_refs = .{ .ctx = &host, .idOf = Host.idOf, .find = Host.find };
     defer json_refs = null;
-    try std.json.Stringify.value(V{ .to = .{ .obj = b } }, .{}, &out.writer);
+    try std.json.Stringify.value(V{ .to = .of(b) }, .{}, &out.writer);
     try std.testing.expectEqualStrings("{\"to\":8,\"none\":null}", out.written());
     const back = try std.json.parseFromSlice(V, al, out.written(), .{});
     defer back.deinit();
-    try std.testing.expect(back.value.to.obj == b and back.value.none.obj == null);
+    try std.testing.expect(back.value.to.obj().?.eql(b) and back.value.none.obj() == null);
     try std.testing.expectError(error.InvalidEnumTag, std.json.parseFromSlice(V, al, "{\"to\":9}", .{}));
 }
 
@@ -1704,7 +1762,7 @@ test "the whole object inspected by name and type" {
     defer r.destroy(al, a);
     r.partAs(Space, a).?.* = .{ .id = 7, .name = "Frame1" };
     r.partAs(Canvas, a).?.* = .{ .units = .in, .bound = .{ 0, 0, 120, 150 }, .shape = .{ .rect = .{ .w = 2, .h = 3 } } };
-    r.partAs(Frame, a).?.* = .{ .margin = 3, .shown_in = .{ .obj = a } };
+    r.partAs(Frame, a).?.* = .{ .margin = 3, .shown_in = .of(a) };
     var out: std.Io.Writer.Allocating = .init(al);
     defer out.deinit();
     const Dump = struct {
@@ -1742,7 +1800,7 @@ test "a class defined at run time extends a Zig one, named in its namespace" {
     const bin = try r.defineClass(al, "Bin", ext, space, &.{
         .{ .name = "height", .type = f64_t, .offset = 0 },
         .{ .name = "base", .type = ref_t, .offset = 8 },
-    }, 16, .@"8");
+    }, 24, .@"8");
     try std.testing.expect(r.isA(bin, space));
     try std.testing.expectEqual(bin, r.lookup(ext, "Bin").?);
     try std.testing.expect(r.lookup(.none, "Bin") == null);
@@ -1775,19 +1833,19 @@ test "objects are structs: static, on the stack, by an allocator" {
     var local: Instance(Frame) = .init(.{ Space{ .id = 1, .name = "OnStack" }, Canvas{ .units = .in }, Frame{} });
     try local.bind(&r, al, .stack);
     defer local.release(&r);
-    try std.testing.expectEqualStrings("OnStack", r.partAs(Space, local.header()).?.name);
-    try std.testing.expect(r.isA(local.header().type, r.idOf(Canvas).?));
+    try std.testing.expectEqualStrings("OnStack", r.partAs(Space, local.obj(&r)).?.name);
+    try std.testing.expect(r.isA(local.obj(&r).type, r.idOf(Canvas).?));
     // In static memory (zeroed at start, its parts set at run time).
     global_frame = .init(.{ Space{ .id = 3, .name = "InData" }, Canvas{}, Frame{ .margin = 5 } });
     try global_frame.bind(&r, al, .static);
     defer global_frame.release(&r);
-    try std.testing.expectEqual(@as(u8, 5), r.partAs(Frame, global_frame.header()).?.margin);
+    try std.testing.expectEqual(@as(u8, 5), r.partAs(Frame, global_frame.obj(&r)).?.margin);
     try std.testing.expectEqual(@as(u8, 5), global_frame.part(Frame).margin);
     // One refers to another wherever each lives.
-    local.part(Frame).shown_in = .{ .obj = global_frame.header() };
+    local.part(Frame).shown_in = .of(global_frame.obj(&r));
     var n: usize = 0;
-    r.eachRef(local.header(), &n, struct {
-        fn f(c: *usize, t: *Header) void {
+    r.eachRef(local.obj(&r), &n, struct {
+        fn f(c: *usize, t: Obj) void {
             _ = t;
             c.* += 1;
         }
@@ -1796,12 +1854,12 @@ test "objects are structs: static, on the stack, by an allocator" {
     local.part(Frame).shown_in = .{};
 }
 
-fn leaky(r: *Registry, al: Allocator, keeper: *Header) !void {
+fn leaky(r: *Registry, al: Allocator, keeper: Obj) !void {
     var local: Instance(Sketch) = .init(.{ Space{ .id = 11, .name = "Temp" }, Sketch{} });
     try local.bind(r, al, .stack);
     defer local.release(r);
     // A heap object keeps a reference to this frame's object: an escape.
-    r.partAs(Frame, keeper).?.shown_in = .{ .obj = local.header() };
+    r.partAs(Frame, keeper).?.shown_in = .of(local.obj(r));
 }
 
 test "debug builds catch stack escapes, at a safepoint and as the scope ends" {
@@ -1817,7 +1875,7 @@ test "debug builds catch stack escapes, at a safepoint and as the scope ends" {
     // safepoint verifier flags it.
     var local: Instance(Sketch) = .init(.{ Space{ .id = 10, .name = "Local" }, Sketch{} });
     try local.bind(&r, al, .stack);
-    r.partAs(Frame, keeper).?.shown_in = .{ .obj = local.header() };
+    r.partAs(Frame, keeper).?.shown_in = .of(local.obj(&r));
     try std.testing.expectEqual(@as(usize, 1), r.verify());
     try std.testing.expectEqual(Segment.heap, r.last_escape.?.from_segment);
     // Released (its scope ends) while still referred to: flagged then.

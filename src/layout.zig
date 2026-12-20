@@ -34,6 +34,9 @@ pub const @"bool": Layout = .{ .size = 1, .alignment = 1 };
 /// A single, many or C pointer (and a function pointer).
 pub const pointer: Layout = .{ .size = @sizeOf(usize), .alignment = @alignOf(usize) };
 pub const slice: Layout = .{ .size = 2 * @sizeOf(usize), .alignment = @alignOf(usize) };
+/// A reference: an address and the type of what is there (a fat
+/// reference; objects carry no type of their own).
+pub const ref: Layout = structOf(&.{ 0, @sizeOf(usize) }, &.{ pointer, int(32) });
 
 /// An integer of `bits`: up to 8 bytes, the next power of two; wider, the
 /// target's alignment for wide integers.
@@ -107,9 +110,10 @@ pub fn unionOf(payloads: []const Layout, tag: ?Layout) Layout {
 }
 
 /// Where a class's part starts and the class's layout, its base's layout
-/// (`null` for a root: only the header) and the part's.
-pub fn classOf(header: Layout, base: ?Layout, part: Layout) struct { part_offset: u64, layout: Layout } {
-    const b = base orelse header;
+/// (`null` for a root: `start`, empty: objects carry no header) and the
+/// part's.
+pub fn classOf(start: Layout, base: ?Layout, part: Layout) struct { part_offset: u64, layout: Layout } {
+    const b = base orelse start;
     const offset = std.mem.alignForward(u64, b.size, part.alignment);
     const a = @max(b.alignment, part.alignment);
     return .{ .part_offset = offset, .layout = .{ .size = std.mem.alignForward(u64, offset + part.size, a), .alignment = a } };

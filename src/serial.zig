@@ -46,7 +46,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
 const Registry = model.Registry;
-const Header = model.Header;
+const Obj = model.Obj;
+const RefSlot = model.RefSlot;
 const TypeId = model.TypeId;
 const identity = @import("identity.zig");
 const Identity = identity.Identity;
@@ -63,11 +64,11 @@ pub const WriteError = std.Io.Writer.Error || Allocator.Error;
 /// "getting everything in the GOM tree to be legit serializable GOM
 /// objects").
 pub const Outside = struct {
-    at: std.AutoHashMapUnmanaged(*Header, u32) = .empty,
+    at: std.AutoHashMapUnmanaged(Obj, u32) = .empty,
     /// An object saved inside another's file (a nested element of it), by
     /// that file's root: written in that file, referred to by number from
     /// the others.
-    owner: std.AutoHashMapUnmanaged(*Header, *Header) = .empty,
+    owner: std.AutoHashMapUnmanaged(Obj, Obj) = .empty,
 
     pub fn deinit(o: *Outside, al: Allocator) void {
         o.at.deinit(al);
@@ -75,20 +76,20 @@ pub const Outside = struct {
     }
 
     /// Numbers `obj` as the set's object `n`.
-    pub fn put(o: *Outside, al: Allocator, obj: *Header, n: u32) Allocator.Error!void {
+    pub fn put(o: *Outside, al: Allocator, obj: Obj, n: u32) Allocator.Error!void {
         try o.at.put(al, obj, n);
     }
 
     /// Numbers `obj` as the set's object `n`, saved in the file whose
     /// root is `root`.
-    pub fn putWithin(o: *Outside, al: Allocator, obj: *Header, n: u32, root: *Header) Allocator.Error!void {
+    pub fn putWithin(o: *Outside, al: Allocator, obj: Obj, n: u32, root: Obj) Allocator.Error!void {
         try o.at.put(al, obj, n);
         try o.owner.put(al, obj, root);
     }
 
     /// Whether `obj` is saved in another file than the one gathered in
     /// `index` (which holds its roots).
-    fn away(o: *const Outside, obj: *Header, index: *const std.AutoHashMapUnmanaged(*Header, u32)) bool {
+    fn away(o: *const Outside, obj: Obj, index: *const std.AutoHashMapUnmanaged(Obj, u32)) bool {
         if (!o.at.contains(obj) or index.contains(obj)) return false;
         if (o.owner.get(obj)) |root| return !index.contains(root);
         return true;
@@ -105,9 +106,9 @@ pub const Later = struct {
     /// file from before the change): each slot and that ID.
     ids: std.ArrayList(IdSlot) = .empty,
 
-    pub const Slot = struct { slot: *?*Header, n: u32 };
+    pub const Slot = struct { slot: *RefSlot, n: u32 };
     /// `target`: the class the reference is to.
-    pub const IdSlot = struct { slot: *?*Header, id: u128, target: TypeId };
+    pub const IdSlot = struct { slot: *RefSlot, id: u128, target: TypeId };
 
     pub fn deinit(l: *Later, al: Allocator) void {
         l.list.deinit(al);
@@ -117,16 +118,16 @@ pub const Later = struct {
     /// Points every slot that held an ID at the object `find` gives for
     /// it (`find(ctx, class referred to, id)`: IDs may repeat across
     /// classes); one it finds none for stays none.
-    pub fn resolveIds(l: *const Later, ctx: anytype, comptime find: fn (@TypeOf(ctx), TypeId, u128) ?*Header) void {
-        for (l.ids.items) |x| x.slot.* = find(ctx, x.target, x.id);
+    pub fn resolveIds(l: *const Later, ctx: anytype, comptime find: fn (@TypeOf(ctx), TypeId, u128) ?Obj) void {
+        for (l.ids.items) |x| x.slot.set(find(ctx, x.target, x.id));
     }
 
     /// Points every slot at its object: `objects[n]`, the set's object
     /// `n`. A number past them, or one with no object, is a bad file.
-    pub fn resolve(l: *const Later, objects: []const ?*Header) error{BadFile}!void {
+    pub fn resolve(l: *const Later, objects: []const ?Obj) error{BadFile}!void {
         for (l.list.items) |x| {
             if (x.n >= objects.len) return error.BadFile;
-            x.slot.* = objects[x.n] orelse return error.BadFile;
+            x.slot.set(objects[x.n] orelse return error.BadFile);
         }
     }
 };
@@ -168,30 +169,30 @@ pub const writeWith = binary.writeWith;
 pub const binary = @import("binary.zig");
 
 /// The readable form: JSON.
-pub fn writeJson(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer) WriteError!void {
+pub fn writeJson(r: *const Registry, al: Allocator, roots: []const Obj, w: *std.Io.Writer) WriteError!void {
     return writeJsonWith(r, al, roots, w, .{});
 }
 
 /// Every object reachable from `roots` through `Ref`s, each once,
 /// breadth-first (the roots first), and each one's place.
-pub fn gather(r: *const Registry, al: Allocator, roots: []const *Header, order: *std.ArrayList(*Header), index: *std.AutoHashMapUnmanaged(*Header, u32)) Allocator.Error!void {
+pub fn gather(r: *const Registry, al: Allocator, roots: []const Obj, order: *std.ArrayList(Obj), index: *std.AutoHashMapUnmanaged(Obj, u32)) Allocator.Error!void {
     return gatherWith(r, al, roots, order, index, null);
 }
 
 /// `gather`, stopping at objects saved in other files of the set
 /// (`outside`; the roots are always gathered).
-pub fn gatherWith(r: *const Registry, al: Allocator, roots: []const *Header, order: *std.ArrayList(*Header), index: *std.AutoHashMapUnmanaged(*Header, u32), outside: ?*const Outside) Allocator.Error!void {
+pub fn gatherWith(r: *const Registry, al: Allocator, roots: []const Obj, order: *std.ArrayList(Obj), index: *std.AutoHashMapUnmanaged(Obj, u32), outside: ?*const Outside) Allocator.Error!void {
     for (roots) |o| try reach(r, al, o, order, index);
     var i: usize = 0;
     while (i < order.items.len) : (i += 1) {
         const C = struct {
             al: Allocator,
             r: *const Registry,
-            order: *std.ArrayList(*Header),
-            index: *std.AutoHashMapUnmanaged(*Header, u32),
+            order: *std.ArrayList(Obj),
+            index: *std.AutoHashMapUnmanaged(Obj, u32),
             outside: ?*const Outside,
             err: ?Allocator.Error = null,
-            fn f(c: *@This(), to: *Header) void {
+            fn f(c: *@This(), to: Obj) void {
                 if (c.err != null) return;
                 if (c.outside) |os| if (os.away(to, c.index)) return;
                 reach(c.r, c.al, to, c.order, c.index) catch |e| {
@@ -206,10 +207,10 @@ pub fn gatherWith(r: *const Registry, al: Allocator, roots: []const *Header, ord
 }
 
 /// `writeJson`, with options (the identity layer's IDs).
-pub fn writeJsonWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer, opts: WriteOptions) WriteError!void {
-    var order: std.ArrayList(*Header) = .empty;
+pub fn writeJsonWith(r: *const Registry, al: Allocator, roots: []const Obj, w: *std.Io.Writer, opts: WriteOptions) WriteError!void {
+    var order: std.ArrayList(Obj) = .empty;
     defer order.deinit(al);
-    var index: std.AutoHashMapUnmanaged(*Header, u32) = .empty;
+    var index: std.AutoHashMapUnmanaged(Obj, u32) = .empty;
     defer index.deinit(al);
     for (roots) |o| try reach(r, al, o, &order, &index);
     // Breadth-first: each object's references join the end of the list.
@@ -218,10 +219,10 @@ pub fn writeJsonWith(r: *const Registry, al: Allocator, roots: []const *Header, 
         const C = struct {
             al: Allocator,
             r: *const Registry,
-            order: *std.ArrayList(*Header),
-            index: *std.AutoHashMapUnmanaged(*Header, u32),
+            order: *std.ArrayList(Obj),
+            index: *std.AutoHashMapUnmanaged(Obj, u32),
             err: ?Allocator.Error = null,
-            fn f(c: *@This(), to: *Header) void {
+            fn f(c: *@This(), to: Obj) void {
                 if (c.err != null) return;
                 reach(c.r, c.al, to, c.order, c.index) catch |e| {
                     c.err = e;
@@ -261,7 +262,7 @@ pub fn writeJsonWith(r: *const Registry, al: Allocator, roots: []const *Header, 
         var cb: [32]TypeId = undefined;
         for (r.chain(o.type, &cb)) |lv| {
             const c = r.get(lv).?.type.class;
-            const p: [*]u8 = @ptrCast(o);
+            const p = o.bytes();
             try s.objectField(r.qualifiedName(lv, &nb));
             try writeValue(r, &s, seen, c.part, @ptrCast(p + c.part_offset));
         }
@@ -281,7 +282,7 @@ pub fn writeJsonWith(r: *const Registry, al: Allocator, roots: []const *Header, 
 /// of, each once: `{ "name", "kind", …, "hash" }`, children by index in
 /// this list. `hash` is the type's shape (`shapeHash`): a reader compares
 /// it with its own to tell a type changed.
-fn writeTypes(r: *const Registry, al: Allocator, s: *std.json.Stringify, objects: []const *Header) WriteError!void {
+fn writeTypes(r: *const Registry, al: Allocator, s: *std.json.Stringify, objects: []const Obj) WriteError!void {
     var list: std.ArrayList(TypeId) = .empty;
     defer list.deinit(al);
     var at: std.AutoHashMapUnmanaged(TypeId, u32) = .empty;
@@ -488,7 +489,7 @@ fn shapeInto(r: *const Registry, t: TypeId, h: *std.hash.Wyhash, top: bool) void
     if (inf.codec) |cd| shapeInto(r, cd.file, h, false);
 }
 
-pub fn reach(r: *const Registry, al: Allocator, o: *Header, order: *std.ArrayList(*Header), index: *std.AutoHashMapUnmanaged(*Header, u32)) Allocator.Error!void {
+pub fn reach(r: *const Registry, al: Allocator, o: Obj, order: *std.ArrayList(Obj), index: *std.AutoHashMapUnmanaged(Obj, u32)) Allocator.Error!void {
     _ = r;
     const g = try index.getOrPut(al, o);
     if (g.found_existing) return;
@@ -513,18 +514,18 @@ pub fn writable(r: *const Registry, t: TypeId) bool {
 /// form of its own: a codec) joins the end.
 pub const Seen = struct {
     al: Allocator,
-    order: *std.ArrayList(*Header),
-    index: *std.AutoHashMapUnmanaged(*Header, u32),
+    order: *std.ArrayList(Obj),
+    index: *std.AutoHashMapUnmanaged(Obj, u32),
     outside: ?*const Outside = null,
 
     /// Object `o`'s number in the set, if it is saved in another file.
-    pub fn elsewhere(x: Seen, o: *Header) ?u32 {
+    pub fn elsewhere(x: Seen, o: Obj) ?u32 {
         const os = x.outside orelse return null;
         if (!os.away(o, x.index)) return null;
         return os.at.get(o);
     }
 
-    pub fn get(x: Seen, o: *Header) Allocator.Error!u32 {
+    pub fn get(x: Seen, o: Obj) Allocator.Error!u32 {
         const g = try x.index.getOrPut(x.al, o);
         if (!g.found_existing) {
             g.value_ptr.* = @intCast(x.order.items.len);
@@ -609,8 +610,8 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId
             try s.endObject();
         },
         .ref => {
-            const p: *const ?*Header = @ptrCast(@alignCast(ptr));
-            if (p.*) |to| try s.write(try index.get(to)) else try s.write(null);
+            const p: *const RefSlot = @ptrCast(@alignCast(ptr));
+            if (p.get()) |to| try s.write(try index.get(to)) else try s.write(null);
         },
         else => try s.write(null),
     }
@@ -704,8 +705,8 @@ pub const ReadError = model.Error || identity.Error || std.json.ParseError(std.j
 
 /// What `read` made: every object in file order, the roots among them.
 pub const Tree = struct {
-    objects: []*Header,
-    roots: []*Header,
+    objects: []Obj,
+    roots: []Obj,
 
     /// Destroys every object and frees the lists (not the slices the
     /// objects' fields hold: those are in the data allocator's memory).
@@ -737,7 +738,7 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, text: []const u8, 
         else => return error.BadFile,
     };
     const objs = (top.get("objects") orelse return error.BadFile).array.items;
-    const out = try al.alloc(*Header, objs.len);
+    const out = try al.alloc(Obj, objs.len);
     var made: usize = 0;
     errdefer {
         for (out[0..made]) |o| r.destroy(al, o);
@@ -768,12 +769,12 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, text: []const u8, 
         for (r.chain(obj.type, &cb)) |lv| {
             const pv = parts.object.get(r.qualifiedName(lv, &nb)) orelse continue;
             const c = r.get(lv).?.type.class;
-            const p: [*]u8 = @ptrCast(obj);
+            const p = obj.bytes();
             try ctx.readValue(c.part, @ptrCast(p + c.part_offset), pv);
         }
     }
     const rv = (top.get("roots") orelse return error.BadFile).array.items;
-    const roots = try al.alloc(*Header, rv.len);
+    const roots = try al.alloc(Obj, rv.len);
     errdefer al.free(roots);
     for (rv, roots) |v, *o| o.* = out[try ctx.indexOf(v) orelse return error.BadFile];
     return .{ .objects = out, .roots = roots };
@@ -852,7 +853,7 @@ pub const Old = struct {
 const Ctx = struct {
     r: *Registry,
     data: Allocator,
-    objects: []*Header,
+    objects: []Obj,
     /// The file's type descriptors (null: a file written before they were).
     files: ?*const FileTypes = null,
 
@@ -1027,8 +1028,8 @@ const Ctx = struct {
                 return error.BadFile;
             },
             .ref => {
-                const p: *?*Header = @ptrCast(@alignCast(ptr));
-                p.* = if (try c.indexOf(v)) |k| c.objects[k] else null;
+                const p: *RefSlot = @ptrCast(@alignCast(ptr));
+                p.set(if (try c.indexOf(v)) |k| c.objects[k] else null);
             },
             else => {},
         }
@@ -1115,12 +1116,12 @@ test "a tree written and read again through the field tables" {
     defer r.destroy(al, b);
     S.partAs(&r, Space, a).?.* = .{ .name = "Frame \"1\"", .cache = 99 };
     S.partAs(&r, Canvas, a).?.* = .{ .units = .in, .bound = .{ 0, 0, 120, 150.5 }, .shape = .{ .rect = .{ .w = 2, .h = 3 } }, .big = std.math.maxInt(u128), .small = -16 };
-    const refs = [_]model.Ref(Space){ .{ .obj = b }, .{}, .{ .obj = a } };
+    const refs = [_]model.Ref(Space){ .of(b), .{}, .of(a) };
     const tags = [_][]const u8{ "left", "top" };
-    S.partAs(&r, Frame, a).?.* = .{ .margin = 2.5, .shown_in = .{ .obj = b }, .insets = &refs, .tags = &tags };
+    S.partAs(&r, Frame, a).?.* = .{ .margin = 2.5, .shown_in = .of(b), .insets = &refs, .tags = &tags };
     S.partAs(&r, Space, b).?.name = "Sketch1";
     // A cycle: the sketch refers back to the frame.
-    S.partAs(&r, Sketch, b).?.back = .{ .obj = a };
+    S.partAs(&r, Sketch, b).?.back = .of(a);
 
     var buf: std.Io.Writer.Allocating = .init(al);
     defer buf.deinit();
@@ -1150,12 +1151,12 @@ test "a tree written and read again through the field tables" {
     try std.testing.expectEqual(@as(i5, -16), cv.small);
     const fr = S.partAs(&r2, Frame, a2).?;
     try std.testing.expectEqual(@as(f32, 2.5), fr.margin);
-    const b2 = fr.shown_in.obj.?;
+    const b2 = fr.shown_in.obj().?;
     try std.testing.expectEqualStrings("Sketch1", S.partAs(&r2, Space, b2).?.name);
     try std.testing.expectEqual(@as(usize, 3), fr.insets.len);
-    try std.testing.expect(fr.insets[0].obj == b2 and fr.insets[1].obj == null and fr.insets[2].obj == a2);
+    try std.testing.expect(fr.insets[0].obj().?.eql(b2) and fr.insets[1].obj() == null and fr.insets[2].obj().?.eql(a2));
     try std.testing.expectEqualStrings("top", fr.tags[1]);
-    try std.testing.expect(S.partAs(&r2, Sketch, b2).?.back.obj == a2);
+    try std.testing.expect(S.partAs(&r2, Sketch, b2).?.back.obj().?.eql(a2));
 
     // Tolerant: an unknown field and a missing one.
     const t2 =
@@ -1280,14 +1281,14 @@ test "objects referred to only inside a value saved in a form of its own are wri
     r.partAs(Note, n).?.text = "hello";
     const bd = r.partAs(Board, b).?;
     bd.* = .{};
-    try bd.notes.list.append(a, .{ .obj = n });
+    try bd.notes.list.append(a, .of(n));
     var out: std.Io.Writer.Allocating = .init(al);
     defer out.deinit();
     try writeJson(&r, al, &.{b}, &out.writer);
     const back = try read(&r, a, a, out.written());
     const nb = r.partAs(Board, back.roots[0]).?;
     try std.testing.expectEqual(@as(usize, 1), nb.notes.list.items.len);
-    try std.testing.expectEqualStrings("hello", r.partAs(Note, nb.notes.list.items[0].obj.?).?.text);
+    try std.testing.expectEqualStrings("hello", r.partAs(Note, nb.notes.list.items[0].obj().?).?.text);
 }
 
 const OldNote = struct {

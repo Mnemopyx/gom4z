@@ -9,7 +9,7 @@
 //! pointer graph, or beyond the run it lives in: recorded actions and undo,
 //! extension, script and MCP handles that outlast a session, links between
 //! files. It maps objects to stable IDs and back, beside the objects:
-//! headers and parts are untouched, and an object without an ID costs
+//! objects' parts are untouched, and an object without an ID costs
 //! nothing.
 //!
 //! - An ID is 128 random bits, made once and never reused (`Id.generate`);
@@ -28,7 +28,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
 const Registry = model.Registry;
-const Header = model.Header;
+const Obj = model.Obj;
+const RefSlot = model.RefSlot;
 const TypeId = model.TypeId;
 
 /// A stable ID: 128 random bits; `.none` names nothing.
@@ -64,8 +65,8 @@ pub const Id = enum(u128) {
 pub const Error = Allocator.Error || error{ IdTaken, HasId };
 
 pub const Identity = struct {
-    by_id: std.AutoHashMapUnmanaged(Id, *Header) = .empty,
-    of: std.AutoHashMapUnmanaged(*Header, Id) = .empty,
+    by_id: std.AutoHashMapUnmanaged(Id, Obj) = .empty,
+    of: std.AutoHashMapUnmanaged(Obj, Id) = .empty,
 
     pub fn deinit(t: *Identity, al: Allocator) void {
         t.by_id.deinit(al);
@@ -78,22 +79,22 @@ pub const Identity = struct {
     }
 
     /// `obj`'s ID, if it has one.
-    pub fn idOf(t: *const Identity, obj: *const Header) ?Id {
-        return t.of.get(@constCast(obj));
+    pub fn idOf(t: *const Identity, obj: Obj) ?Id {
+        return t.of.get(obj);
     }
 
     /// The object `id` names, if any.
-    pub fn find(t: *const Identity, id: Id) ?*Header {
+    pub fn find(t: *const Identity, id: Id) ?Obj {
         return t.by_id.get(id);
     }
 
     /// Gives `obj` the ID `id` (recorded by an action, or read from a
     /// file). The same ID again is fine; another ID, or an ID that names
     /// another object, is refused.
-    pub fn assign(t: *Identity, al: Allocator, obj: *Header, id: Id) Error!void {
+    pub fn assign(t: *Identity, al: Allocator, obj: Obj, id: Id) Error!void {
         std.debug.assert(id != .none);
         if (t.of.get(obj)) |had| return if (had == id) {} else error.HasId;
-        if (t.by_id.get(id)) |other| return if (other == obj) {} else error.IdTaken;
+        if (t.by_id.get(id)) |other| return if (other.eql(obj)) {} else error.IdTaken;
         try t.by_id.ensureUnusedCapacity(al, 1);
         try t.of.ensureUnusedCapacity(al, 1);
         t.by_id.putAssumeCapacity(id, obj);
@@ -101,7 +102,7 @@ pub const Identity = struct {
     }
 
     /// `obj`'s ID, a new one from `io` if it had none.
-    pub fn give(t: *Identity, al: Allocator, io: std.Io, obj: *Header) Error!Id {
+    pub fn give(t: *Identity, al: Allocator, io: std.Io, obj: Obj) Error!Id {
         if (t.of.get(obj)) |id| return id;
         const id = Id.generate(io);
         try t.assign(al, obj, id);
@@ -110,13 +111,13 @@ pub const Identity = struct {
 
     /// Drops `obj`'s ID (it is being destroyed). The ID is never given
     /// again: an object that comes back (undo) is assigned it anew.
-    pub fn forget(t: *Identity, obj: *Header) void {
+    pub fn forget(t: *Identity, obj: Obj) void {
         const kv = t.of.fetchRemove(obj) orelse return;
         _ = t.by_id.remove(kv.value);
     }
 
     /// `old` now lives at `new` (moved at a safepoint): its ID follows.
-    pub fn moved(t: *Identity, al: Allocator, old: *Header, new: *Header) Allocator.Error!void {
+    pub fn moved(t: *Identity, al: Allocator, old: Obj, new: Obj) Allocator.Error!void {
         const kv = t.of.fetchRemove(old) orelse return;
         try t.of.put(al, new, kv.value);
         t.by_id.putAssumeCapacity(kv.value, new);
@@ -135,7 +136,7 @@ pub const Identity = struct {
 
     /// A new object of class `ty`; an ID from `io` too when its class is
     /// identified.
-    pub fn create(t: *Identity, r: *Registry, al: Allocator, io: std.Io, ty: TypeId) (model.Error || Error)!*Header {
+    pub fn create(t: *Identity, r: *Registry, al: Allocator, io: std.Io, ty: TypeId) (model.Error || Error)!Obj {
         const obj = try r.create(al, ty);
         errdefer r.destroy(al, obj);
         if (identified(r, ty)) _ = try t.give(al, io, obj);
@@ -143,14 +144,14 @@ pub const Identity = struct {
     }
 
     /// Destroys `obj`, forgetting its ID.
-    pub fn destroy(t: *Identity, r: *Registry, al: Allocator, obj: *Header) void {
+    pub fn destroy(t: *Identity, r: *Registry, al: Allocator, obj: Obj) void {
         t.forget(obj);
         r.destroy(al, obj);
     }
 
     /// Each field of `obj` noted `.id_of` that holds an ID:
     /// `f(ctx, class it names, id, object it resolves to or null)`.
-    pub fn eachIdRef(t: *const Identity, r: *const Registry, obj: *Header, ctx: anytype, comptime f: fn (@TypeOf(ctx), TypeId, Id, ?*Header) void) void {
+    pub fn eachIdRef(t: *const Identity, r: *const Registry, obj: Obj, ctx: anytype, comptime f: fn (@TypeOf(ctx), TypeId, Id, ?Obj) void) void {
         const C = struct {
             t: *const Identity,
             r: *const Registry,
@@ -221,9 +222,9 @@ test "IDs beside the objects: given, found, kept through a save, resolved in ID 
 
     // An ID field resolved through the table.
     S.partAs(&r, Sketch, b).?.from = ids.idOf(a).?;
-    var hit: ?*Header = null;
+    var hit: ?Obj = null;
     ids.eachIdRef(&r, b, &hit, struct {
-        fn f(h: *?*Header, cls: TypeId, id: Id, to: ?*Header) void {
+        fn f(h: *?Obj, cls: TypeId, id: Id, to: ?Obj) void {
             _ = cls;
             _ = id;
             h.* = to;
@@ -252,7 +253,7 @@ test "IDs beside the objects: given, found, kept through a save, resolved in ID 
     // Moved at a safepoint: the ID follows; destroyed: forgotten.
     const id_b = ids.idOf(b).?;
     const b2 = try r.create(al, b.type);
-    @memcpy(@as([*]u8, @ptrCast(b2))[0..r.get(b.type).?.size], @as([*]u8, @ptrCast(b))[0..r.get(b.type).?.size]);
+    @memcpy(b2.bytes()[0..r.get(b.type).?.size], b.bytes()[0..r.get(b.type).?.size]);
     try ids.moved(al, b, b2);
     try std.testing.expectEqual(b2, ids.find(id_b).?);
     ids.destroy(&r, al, b);

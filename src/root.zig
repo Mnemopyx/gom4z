@@ -7,7 +7,8 @@
 pub const model = @import("model.zig");
 pub const Registry = model.Registry;
 pub const TypeId = model.TypeId;
-pub const Header = model.Header;
+pub const Obj = model.Obj;
+pub const RefSlot = model.RefSlot;
 pub const Info = model.Info;
 pub const Type = model.Type;
 pub const Field = model.Field;
@@ -33,7 +34,6 @@ pub const Txns = txn.Txns;
 pub const react = @import("react.zig");
 pub const React = react.React;
 pub const Segment = model.Segment;
-pub const segmentOf = model.segmentOf;
 pub const layoutOf = model.layoutOf;
 /// Layout rules (sizes and alignments as Zig lays types out), checked
 /// against `@sizeOf` / `@alignOf` / `@offsetOf`.

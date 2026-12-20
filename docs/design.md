@@ -44,7 +44,7 @@ The terms are the standard object-oriented ones, chosen for correctness and not 
 | --- | --- |
 | type | anything described in the type table |
 | class | a type that can be extended and has a run-time type ID; a Zig struct opts in with `pub const _class = .{ … }` |
-| object (instance) | a value whose header names its class; “object” is the usual noun |
+| object (instance) | a value of a class, its type known to whoever holds it (it carries none itself); “object” is the usual noun |
 | extends | a class’s single parent: its **base class**; the class is a **derived class** of it |
 | part | a class’s own fields, laid out after its base class’s part |
 | interface | a named set of operations (design only) |
@@ -83,25 +83,24 @@ A `Registry` (the type table) holds one `Info` per `TypeId`; a `TypeId` is an in
 
 Mnemopyx, 19 Dec: “With Zig `@sizeOf` a builtin, we can have a runtime `sizeOf()` and compare the two for native Zig types.” Built in gom4z 6066bb2.
 
-- **The rules** (`src/layout.zig`). A type’s size and alignment are worked out from what it is made of, the way the Zig compiler lays it out. This covers integers, floats, enums, arrays (sentinels included), pointers and slices, optionals (a pointer or slice uses the null address; anything else gets a flag byte), structs from their field offsets, tagged unions (the tag goes before the payload when it is at least as aligned, after it otherwise), and classes (the header, then each part at its own alignment). Only the target’s constants come from the compiler: pointer size, the alignment of 64-bit and wider integers and floats, and the sizes of `f80` and `f128`.
+- **The rules** (`src/layout.zig`). A type’s size and alignment are worked out from what it is made of, the way the Zig compiler lays it out. This covers integers, floats, enums, arrays (sentinels included), pointers and slices, optionals (a pointer or slice uses the null address; anything else gets a flag byte), structs from their field offsets, tagged unions (the tag goes before the payload when it is at least as aligned, after it otherwise), and classes (each part at its own alignment, no header); a reference is an address and a type ID. Only the target’s constants come from the compiler: pointer size, the alignment of 64-bit and wider integers and floats, and the sizes of `f80` and `f128`.
 - **At compile time.** Every native type the registry takes in passes `layout.check(T)`, which refuses to compile if the rules and `@sizeOf` / `@alignOf` disagree. A new target or a new Zig therefore shows up as a compile error, not as wrong offsets at run time. The checks pass on x86-64, aarch64, 32-bit x86 (where `u64` and `f64` align to 4), 32-bit ARM, RISC-V, PowerPC, Windows and wasm32.
 - **At run time.** `Registry.sizeOf(t)`, `alignOf(t)` and `offsetOf(t, name)` work these out from the type table alone. `offsetOf` on a class counts from the object’s start, including its part’s offset. Types defined at run time have nothing else to go on. Debug builds compare each Zig type and class with `@sizeOf`, `@alignOf` and `layoutOf(C)` as it is taken in, and panic on any difference. `checkLayouts()` compares the whole table and counts the differences. The tests compare `sizeOf`, `alignOf` and `offsetOf` with the builtins for every kind of type.
 - **Where the rules can’t say,** the size the type was given is kept: packed structs and unions (sized in bits), untagged unions in safe builds (they carry a hidden safety tag), opaque types and namespaces.
 
 ## Objects and memory
 
-An object is one block. It starts with a header holding its `TypeId`, followed by one part per class from the root class down. Each part starts at its base class’s end, aligned to the part’s own alignment.
+An object is one block: one part per class from the root class down, and no header (stage 0, 20 Dec: the object carries no type; whoever holds it does). Each part starts at its base class’s end, aligned to the part’s own alignment.
 
 | Offset | Holds | Recorded where |
 | --- | --- | --- |
-| 0 | header: the type ID (in debug builds also its segment) | the object |
-| root part’s offset | the root class’s fields | the root class’s type info |
+| 0 | the root class’s fields | the root class’s type info |
 | each class’s part offset | that class’s own fields | that class’s type info |
 | end | padding to the class’s alignment | the class’s size |
 
 **Objects are structs.** `layoutOf(C)` works out a class’s instance layout at compile time, by the same rule the registry uses.
 
-- `Instance(C)` holds an object as a plain Zig value: in static memory, on the stack, or inside another struct. Its parts are reached at compile-time offsets with no lookup, and `bind` sets its type, which makes it a full object to the registry.
+- `Instance(C)` holds an object as a plain Zig value: in static memory, on the stack, or inside another struct. Its parts are reached at compile-time offsets with no lookup, `obj(r)` gives it as an object (address and type) and, in debug builds, `bind` enters it in the live objects with its segment.
 - `create` and `destroy` put an object wherever an allocator says (an arena, a pool, a collector), taking size and alignment from its class.
 - `part` and `partAs(T, obj)` give a class’s part, or a base class’s, as bytes or as a `*T`. Plain Zig code can use that `*T` without knowing the GOM exists.
 - **Limit:** Zig lays a part out itself, so an object’s bytes can’t be fixed at compile time. A static object is zeroed at start and its parts are set at run time. A class whose parts are all `extern struct` could be built fully at compile time, as a constant in `.data` (not built).
@@ -163,7 +162,7 @@ Base and primitive types may be extensible at compile time, before their layout 
 
 Some things must name an object beyond its address, or beyond the run in which it lives. **Identity** is an optional layer for them, built on the base model and never required by it. Modern runtimes work the same way: the JVM, .NET and V8 hold direct pointers in their heaps, and give code outside stable handles (JNI global references, `GCHandle`, V8’s `Persistent`).
 
-- **What it holds:** a table between objects and stable IDs (128 random bits, made once and never reused), with a lookup each way. The table sits beside the objects and is not in them. Headers and parts stay exactly as in the base model, and an object without an ID costs nothing.
+- **What it holds:** a table between objects and stable IDs (128 random bits, made once and never reused), with a lookup each way. The table sits beside the objects and is not in them. Objects stay exactly as in the base model, and an object without an ID costs nothing.
 - **Who gets an ID:** only an object that something outside the pointer graph has to name. The ID is given when that first happens, or declared for a class when every object of it will need one.
 - **Its users:**
   - the action log and undo: a deleted object that comes back has a new address, so recorded actions name it by ID;
@@ -173,7 +172,7 @@ Some things must name an object beyond its address, or beyond the run in which i
 - **Moves:** the table holds pointers, so it is rewritten with everything else at a safepoint, and IDs never change.
 - **Saving:** a file written with this layer records the ID of each object that has one, beside the references by index. A file without IDs is still a complete object tree.
 - **Fields that hold an ID:** a class may store an ID as a value, noted `id_of = C`. This belongs to the identity layer. A reference inside the graph should be a `Ref(C)`.
-- **Built (gom4z d3dad37, `src/identity.zig`):** `Id` is an `enum(u128)` (`.none` = 0) with `generate(io)`, `hex` and `parse`, the same as Graven’s `core.Id`. An `Identity` table keeps two maps, object to ID and ID to object. Its operations: `assign` (an ID an action recorded, or one read from a file; a clash is refused with `IdTaken` or `HasId`), `give` (a new ID from `io` if the object has none), `idOf`, `find`, `forget` and `moved(old, new)` for a safepoint. A class tagged `_class = .{ .identified = true }`, and every class extending it, gets an ID in `Identity.create`, and `Identity.destroy` forgets it. `eachIdRef` resolves a part’s `id_of` fields through the table. Given a table, `serial.writeWith` and `serial.readWith` save each object’s ID with it and restore it. The base model is unchanged: `Header` holds no ID, and an object without one costs nothing.
+- **Built (gom4z d3dad37, `src/identity.zig`):** `Id` is an `enum(u128)` (`.none` = 0) with `generate(io)`, `hex` and `parse`, the same as Graven’s `core.Id`. An `Identity` table keeps two maps, object to ID and ID to object. Its operations: `assign` (an ID an action recorded, or one read from a file; a clash is refused with `IdTaken` or `HasId`), `give` (a new ID from `io` if the object has none), `idOf`, `find`, `forget` and `moved(old, new)` for a safepoint. A class tagged `_class = .{ .identified = true }`, and every class extending it, gets an ID in `Identity.create`, and `Identity.destroy` forgets it. `eachIdRef` resolves a part’s `id_of` fields through the table. Given a table, `serial.writeWith` and `serial.readWith` save each object’s ID with it and restore it. The base model is unchanged: objects hold no ID, and an object without one costs nothing.
 
 **Pointer maps.** Each type’s `holds_refs` flag and field table tell a walk where references can be. `eachRef(obj)` visits every object that `obj` refers to, inside slices, arrays, optionals and tagged unions too. On that, a program can:
 
@@ -195,7 +194,7 @@ Some things must name an object beyond its address, or beyond the run in which i
 
 **Debug escape checks.** Zig doesn’t catch a pointer to a local that outlives its frame, at compile time or at run time. The GOM catches that for its own references (Mnemopyx: “The ability to do some runtime escape checking for debug.”):
 
-- In builds with runtime safety, the header also records the object’s segment, a Segment (static, stack, heap, or gone; segmentOf(obj); Mnemopyx, 19 Dec: segment, not storage), and the registry keeps the live objects. Release builds keep the bare header and run no checks.
+- In builds with runtime safety, the registry keeps the live objects with each one’s segment, a Segment (static, stack, heap, or gone; `Registry.segmentOf(obj)`; Mnemopyx, 19 Dec: segment, not storage), in a side table, not in the object. Release builds keep no table and run no checks.
 - **At a safepoint:** `verify()` flags any reference from a longer-lived object to a stack object, and from a stack object to one in a younger frame.
 - **As a scope ends:** releasing a stack `Instance` (in a `defer`), or destroying an allocated object, flags every live object still referring to it, at the moment it goes.
 - **Limits:** only the GOM’s own references are checked, not raw pointers. The younger-frame test assumes the stack grows downward, so it is a heuristic.
@@ -256,7 +255,7 @@ A class also lists its **virtual operations**. Because inheritance is single, a 
 
 ## Reactivity: an optional layer (design)
 
-Reactivity is an optional layer over the base GOM, as identity is (Mnemopyx, 2026-12-19): a program that never imports it pays nothing, and the base type table, headers and serialization do not change. Fields noted `$state` are sources. A write to one is recorded, and what depends on it through references is brought up to date: memoized derived values are recomputed when read, reactive steps (Zig functions) run and may write further state, and the spread stops wherever a value comes out the same. It is the GOM’s side of the reactive runtime in [Reactive geometry and UI](https://claude.ai/artifact/RvihVjP214RcAkp12A7AmZ), applied to objects’ fields. Non-Zig scripting, ASTs and bytecode stay out of gom4z: zliveval remains a separate engine, reached from a reactive step. Built in gom4z on 2026-12-19 (below); Graven does not use it yet.
+Reactivity is an optional layer over the base GOM, as identity is (Mnemopyx, 2026-12-19): a program that never imports it pays nothing, and the base type table, objects and serialization do not change. Fields noted `$state` are sources. A write to one is recorded, and what depends on it through references is brought up to date: memoized derived values are recomputed when read, reactive steps (Zig functions) run and may write further state, and the spread stops wherever a value comes out the same. It is the GOM’s side of the reactive runtime in [Reactive geometry and UI](https://claude.ai/artifact/RvihVjP214RcAkp12A7AmZ), applied to objects’ fields. Non-Zig scripting, ASTs and bytecode stay out of gom4z: zliveval remains a separate engine, reached from a reactive step. Built in gom4z on 2026-12-19 (below); Graven does not use it yet.
 
 ### Built (2026-12-19) and the defaults chosen
 
@@ -455,7 +454,7 @@ An action used to play four roles at once: a transaction over the object graph, 
 | Piece | Where | Size |
 | --- | --- | --- |
 | `_react` tag read at registration (and as data for run-time classes) | `react.zig` | small |
-| A version per object in a side table keyed by header (the base header stays two words) | `react.zig` | small |
+| A version per object in a side table keyed by address (objects carry nothing extra) | `react.zig` | small |
 | Change log per safepoint: (object, field) written, by actions and steps | `react.zig` | small |
 | Step registry: reads, via, writes; class-level step graph, cycles refused | `react.zig` | medium |
 | Push marking over `Uses` and each object’s derived fields, stopping at boundaries; the step queue in graph order | `react.zig` over `uses.zig` | medium |

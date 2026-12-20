@@ -40,7 +40,8 @@ const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
 const txn = @import("txn.zig");
 const Registry = model.Registry;
-const Header = model.Header;
+const Obj = model.Obj;
+const RefSlot = model.RefSlot;
 const TypeId = model.TypeId;
 const Txns = txn.Txns;
 
@@ -48,7 +49,7 @@ pub const CellId = u32;
 
 /// A node of the object-level graph: a cell (a `$state` field, a derived
 /// value, a step, an effect) of one object.
-pub const Key = struct { obj: *Header, cell: CellId };
+pub const Key = struct { obj: Obj, cell: CellId };
 
 pub const CellKind = enum { state, derived, step, effect };
 
@@ -73,7 +74,7 @@ const Via = struct {
     /// The cell read at the other end.
     target: CellId,
     /// The objects `obj`'s reference field refers to.
-    targets: *const fn (r: *const Registry, obj: *Header, al: Allocator, out: *std.ArrayList(*Header)) Allocator.Error!void,
+    targets: *const fn (r: *const Registry, obj: Obj, al: Allocator, out: *std.ArrayList(Obj)) Allocator.Error!void,
 };
 
 pub const Cell = struct {
@@ -87,15 +88,15 @@ pub const Cell = struct {
     eql: *const fn (a: []const u8, b: []const u8) bool = bytesEql,
     writer: ?CellId = null,
     // derived
-    compute: ?*const fn (c: *Ctx, obj: *Header, out: []u8) anyerror!void = null,
+    compute: ?*const fn (c: *Ctx, obj: Obj, out: []u8) anyerror!void = null,
     // step
     reads: []const CellId = &.{},
     via: []const Via = &.{},
     writes: []const CellId = &.{},
-    run: ?*const fn (c: *Ctx, obj: *Header) anyerror!void = null,
+    run: ?*const fn (c: *Ctx, obj: Obj) anyerror!void = null,
     // effect
     when: When = .post,
-    effect: ?*const fn (c: *Ctx, obj: *Header) anyerror!?Teardown = null,
+    effect: ?*const fn (c: *Ctx, obj: Obj) anyerror!?Teardown = null,
     removed: bool = false,
     deferred: ?DeferredOps = null,
     /// A step that opted in to iterative calculation (`.iterate`): a loop
@@ -158,9 +159,9 @@ pub const DeferredJob = struct {
 };
 
 const DeferredOps = struct {
-    prepare: *const fn (c: *Ctx, obj: *Header) anyerror!*anyopaque,
+    prepare: *const fn (c: *Ctx, obj: Obj) anyerror!*anyopaque,
     compute: *const fn (data: *anyopaque) void,
-    commit: *const fn (c: *Ctx, obj: *Header, data: *anyopaque) anyerror!void,
+    commit: *const fn (c: *Ctx, obj: Obj, data: *anyopaque) anyerror!void,
     free: *const fn (al: Allocator, data: *anyopaque) void,
 };
 
@@ -235,7 +236,7 @@ pub const Ctx = struct {
     }
 
     /// The object being computed for.
-    pub fn self(c: *const Ctx) *Header {
+    pub fn self(c: *const Ctx) Obj {
         return c.key.?.obj;
     }
 
@@ -252,7 +253,7 @@ pub const Ctx = struct {
     }
 
     /// `C`'s field or derived value `name` of `obj`, up to date.
-    pub fn get(c: *Ctx, obj: *Header, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
+    pub fn get(c: *Ctx, obj: Obj, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
         const rt = c.rt;
         const T = ValueOf(C, name);
         const cid = rt.r.idOf(C) orelse return error.NoSuchType;
@@ -288,14 +289,14 @@ pub const Ctx = struct {
     }
 
     /// `get` without making a dependency.
-    pub fn peek(c: *Ctx, obj: *Header, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
+    pub fn peek(c: *Ctx, obj: Obj, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
         var u = c.untracked();
         return u.get(obj, C, name);
     }
 
     fn depend(c: *Ctx, key: Key) (Allocator.Error || error{Conflict})!void {
         const d = c.deps.?;
-        for (d.items) |k| if (k.obj == key.obj and k.cell == key.cell) return;
+        for (d.items) |k| if (k.obj.eql(key.obj) and k.cell == key.cell) return;
         if (c.worker != null) {
             if (c.rt.nodes.get(key) == null) return error.Conflict;
         } else _ = try c.rt.nodeOf(key);
@@ -360,16 +361,16 @@ fn cutoffOf(comptime T: type, comptime within: anytype) *const fn ([]const u8, [
     }.f;
 }
 
-fn viaOf(comptime C: type, comptime field: []const u8) *const fn (*const Registry, *Header, Allocator, *std.ArrayList(*Header)) Allocator.Error!void {
+fn viaOf(comptime C: type, comptime field: []const u8) *const fn (*const Registry, Obj, Allocator, *std.ArrayList(Obj)) Allocator.Error!void {
     return struct {
-        fn f(r: *const Registry, obj: *Header, al: Allocator, out: *std.ArrayList(*Header)) Allocator.Error!void {
+        fn f(r: *const Registry, obj: Obj, al: Allocator, out: *std.ArrayList(Obj)) Allocator.Error!void {
             const p = r.partAs(C, obj) orelse return;
             const v = @field(p, field);
             const F = @TypeOf(v);
             if (comptime @typeInfo(F) == .@"struct" and @hasDecl(F, "gom_ref_target")) {
-                if (v.obj) |o| try out.append(al, o);
+                if (v.obj()) |o| try out.append(al, o);
             } else if (comptime @typeInfo(F) == .pointer) {
-                for (v) |x| if (x.obj) |o| try out.append(al, o);
+                for (v) |x| if (x.obj()) |o| try out.append(al, o);
             } else if (comptime @typeInfo(F) == .optional) {
                 if (v) |x| if (x.obj) |o| try out.append(al, o);
             } else @compileError("via: " ++ field ++ " is not a Ref, a slice of Refs or an optional Ref");
@@ -394,7 +395,7 @@ pub const React = struct {
     /// it writes).
     step_order: std.ArrayList(CellId) = .empty,
     nodes: std.AutoHashMapUnmanaged(Key, *Node) = .empty,
-    objects: std.AutoArrayHashMapUnmanaged(*Header, ObjInfo) = .empty,
+    objects: std.AutoArrayHashMapUnmanaged(Obj, ObjInfo) = .empty,
     clock: u64 = 0,
     next_seq: u64 = 0,
     problems: std.ArrayList(Problem) = .empty,
@@ -432,7 +433,7 @@ pub const React = struct {
     /// Nodes the settler could not do this idle period.
     settle_skip: std.AutoHashMapUnmanaged(*Node, void) = .empty,
     /// Objects to settle first (`hint`), higher first.
-    hints: std.AutoHashMapUnmanaged(*Header, u32) = .empty,
+    hints: std.AutoHashMapUnmanaged(Obj, u32) = .empty,
     /// Asked before each node: whether settling may go on (power, heat).
     settle_policy: ?SettlePolicy = null,
     /// Nodes per idle period (0: no limit).
@@ -440,7 +441,11 @@ pub const React = struct {
     /// Nodes settled in the background, all told.
     settled_count: std.atomic.Value(u64) = .init(0),
     /// Stands for "no object" in the keys of effects on the whole model.
-    root: Header = .{ .type = .none },
+    root_byte: u8 = 0,
+
+    fn rootObj(rt: *React) Obj {
+        return .{ .ptr = &rt.root_byte, .type = .none };
+    }
 
     /// Hooks into the transaction layer; `rt` must not move afterwards.
     pub fn attach(rt: *React) Allocator.Error!void {
@@ -552,7 +557,7 @@ pub const React = struct {
             const T = ValueOf(C, name);
             comptime std.debug.assert(@alignOf(T) <= 16);
             const W = struct {
-                fn compute(c: *Ctx, obj: *Header, out: []u8) anyerror!void {
+                fn compute(c: *Ctx, obj: Obj, out: []u8) anyerror!void {
                     const p = c.rt.r.partAs(C, obj).?;
                     const v: T = if (comptime @typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?) == .error_union) try f(c, p) else f(c, p);
                     @memcpy(out, std.mem.asBytes(&v));
@@ -583,7 +588,7 @@ pub const React = struct {
     fn deferredOps(comptime C: type, comptime d: anytype) DeferredOps {
         const J = Payload(@typeInfo(@TypeOf(d.prepare)).@"fn".return_type.?);
         const W = struct {
-            fn prepare(c: *Ctx, obj: *Header) anyerror!*anyopaque {
+            fn prepare(c: *Ctx, obj: Obj) anyerror!*anyopaque {
                 const j = try c.rt.al.create(J);
                 errdefer c.rt.al.destroy(j);
                 j.* = try d.prepare(c, c.rt.r.partAs(C, obj).?);
@@ -592,7 +597,7 @@ pub const React = struct {
             fn compute(data: *anyopaque) void {
                 d.compute(@as(*J, @ptrCast(@alignCast(data))));
             }
-            fn commit(c: *Ctx, obj: *Header, data: *anyopaque) anyerror!void {
+            fn commit(c: *Ctx, obj: Obj, data: *anyopaque) anyerror!void {
                 return d.commit(c, c.rt.r.partAs(C, obj).?, @as(*J, @ptrCast(@alignCast(data))));
             }
             fn free(al: Allocator, data: *anyopaque) void {
@@ -628,7 +633,7 @@ pub const React = struct {
         }
         const has_run = comptime @hasField(S, "run");
         const W = struct {
-            fn run(c: *Ctx, obj: *Header) anyerror!void {
+            fn run(c: *Ctx, obj: Obj) anyerror!void {
                 if (comptime has_run) return spec.run(c, c.rt.r.partAs(C, obj).?);
                 unreachable;
             }
@@ -724,7 +729,7 @@ pub const React = struct {
     }
 
     /// The object-level node for `C`'s `name` of `obj`.
-    pub fn keyOf(rt: *const React, obj: *Header, comptime C: type, comptime name: []const u8) ?Key {
+    pub fn keyOf(rt: *const React, obj: Obj, comptime C: type, comptime name: []const u8) ?Key {
         const c = rt.findCell(rt.r.idOf(C) orelse return null, name) orelse return null;
         return .{ .obj = obj, .cell = c };
     }
@@ -747,14 +752,14 @@ pub const React = struct {
     }
 
     fn removeKey(list: *std.ArrayList(Key), key: Key) void {
-        for (list.items, 0..) |k, i| if (k.obj == key.obj and k.cell == key.cell) {
+        for (list.items, 0..) |k, i| if (k.obj.eql(key.obj) and k.cell == key.cell) {
             _ = list.orderedRemove(i);
             return;
         };
     }
 
     fn hasKey(list: []const Key, key: Key) bool {
-        for (list) |k| if (k.obj == key.obj and k.cell == key.cell) return true;
+        for (list) |k| if (k.obj.eql(key.obj) and k.cell == key.cell) return true;
         return false;
     }
 
@@ -781,7 +786,7 @@ pub const React = struct {
     fn declaredDeps(rt: *React, n: *Node, out: *std.ArrayList(Key)) Allocator.Error!void {
         const cell = rt.cells.items[n.key.cell];
         for (cell.reads) |c| try out.append(rt.al, .{ .obj = n.key.obj, .cell = c });
-        var ts: std.ArrayList(*Header) = .empty;
+        var ts: std.ArrayList(Obj) = .empty;
         defer ts.deinit(rt.al);
         for (cell.via) |v| {
             ts.clearRetainingCapacity();
@@ -800,9 +805,9 @@ pub const React = struct {
         try rt.setDeps(n, &deps);
     }
 
-    fn wireCell(rt: *React, obj: *Header, c: CellId) Allocator.Error!void {
+    fn wireCell(rt: *React, obj: Obj, c: CellId) Allocator.Error!void {
         const cell = rt.cells.items[c];
-        if (obj == &rt.root or cell.class == .none or !rt.r.isA(obj.type, cell.class)) return;
+        if (obj.eql(rt.rootObj()) or cell.class == .none or !rt.r.isA(obj.type, cell.class)) return;
         switch (cell.kind) {
             .step => {
                 const n = try rt.nodeOf(.{ .obj = obj, .cell = c });
@@ -827,7 +832,7 @@ pub const React = struct {
 
     /// Takes in an object made before this layer saw it (objects made in a
     /// transaction are taken in at its end).
-    pub fn track(rt: *React, obj: *Header) Allocator.Error!void {
+    pub fn track(rt: *React, obj: Obj) Allocator.Error!void {
         rt.quiet();
         const g = try rt.objects.getOrPut(rt.al, obj);
         if (!g.found_existing) {
@@ -837,7 +842,7 @@ pub const React = struct {
         for (rt.cells.items, 0..) |_, i| try rt.wireCell(obj, @intCast(i));
     }
 
-    fn untrack(rt: *React, obj: *Header) void {
+    fn untrack(rt: *React, obj: Obj) void {
         const kv = rt.objects.fetchOrderedRemove(obj) orelse return;
         var info = kv.value;
         defer info.keys.deinit(rt.al);
@@ -914,7 +919,7 @@ pub const React = struct {
 
     /// The problem flagged on `key` since the last safepoint began, if any.
     pub fn problemOf(rt: *const React, key: Key) ?anyerror {
-        for (rt.problems.items) |p| if (p.key.obj == key.obj and p.key.cell == key.cell) return p.err;
+        for (rt.problems.items) |p| if (p.key.obj.eql(key.obj) and p.key.cell == key.cell) return p.err;
         return null;
     }
 
@@ -1013,7 +1018,7 @@ pub const React = struct {
             const k = rt.stack.items[i];
             const c = rt.cells.items[k.cell];
             if (c.kind == .step) rounds = @max(rounds, c.iterate_rounds);
-            if (k.obj == key.obj and k.cell == key.cell) return rounds;
+            if (k.obj.eql(key.obj) and k.cell == key.cell) return rounds;
         }
         return 0;
     }
@@ -1124,7 +1129,7 @@ pub const React = struct {
         } else rt.wireStep(n) catch |e| rt.problem(n.key, e);
     }
 
-    fn applyStaged(rt: *React, obj: *Header, staged: []const Staged, w: ?*Worker) void {
+    fn applyStaged(rt: *React, obj: Obj, staged: []const Staged, w: ?*Worker) void {
         for (staged) |s| {
             const wc = rt.cells.items[s.cell];
             const part = rt.r.part(obj, wc.class) orelse continue;
@@ -1144,14 +1149,14 @@ pub const React = struct {
     // ------------------------------------------------------- public API
 
     /// `C`'s field or derived value `name` of `obj`, up to date (a pull).
-    pub fn get(rt: *React, obj: *Header, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
+    pub fn get(rt: *React, obj: Obj, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
         rt.quiet();
         var c: Ctx = .{ .rt = rt };
         return c.get(obj, C, name);
     }
 
     /// An action's write of a `$state` field (inside a transaction).
-    pub fn set(rt: *React, obj: *Header, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) Error!void {
+    pub fn set(rt: *React, obj: Obj, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) Error!void {
         if (!rt.txns.isOpen()) return error.NotInTransaction;
         if (rt.findCell(rt.r.idOf(C) orelse return error.NoSuchType, name)) |c| {
             if (rt.cells.items[c].writer != null) return error.WrittenByStep;
@@ -1161,7 +1166,7 @@ pub const React = struct {
 
     /// Keeps `C`'s `name` of `obj` observed: it is brought up to date at
     /// each transaction's end.
-    pub fn subscribe(rt: *React, obj: *Header, comptime C: type, comptime name: []const u8) Error!Sub {
+    pub fn subscribe(rt: *React, obj: Obj, comptime C: type, comptime name: []const u8) Error!Sub {
         rt.quiet();
         const key = rt.keyOf(obj, C, name) orelse return error.NoSuchField;
         const n = try rt.nodeOf(key);
@@ -1284,7 +1289,7 @@ pub const React = struct {
             via[i] = .{ .target = rt.findCell(tid, v[2]) orelse return error.NoSuchField, .targets = viaOf(spec.on, v[0]) };
         };
         const W = struct {
-            fn run(c: *Ctx, obj: *Header) anyerror!?Teardown {
+            fn run(c: *Ctx, obj: Obj) anyerror!?Teardown {
                 if (comptime has_on) return spec.run(c, c.rt.r.partAs(spec.on, obj).?);
                 return spec.run(c);
             }
@@ -1294,7 +1299,7 @@ pub const React = struct {
         if (has_on) {
             for (rt.objects.keys()) |o| try rt.wireCell(o, id);
         } else {
-            _ = try rt.nodeOf(.{ .obj = &rt.root, .cell = id });
+            _ = try rt.nodeOf(.{ .obj = rt.rootObj(), .cell = id });
         }
         return id;
     }
@@ -1328,7 +1333,7 @@ pub const React = struct {
         }
     }
 
-    fn rewire(rt: *React, holder: *Header) Allocator.Error!void {
+    fn rewire(rt: *React, holder: Obj) Allocator.Error!void {
         const info = rt.objects.getPtr(holder) orelse return;
         for (info.keys.items) |c| if (rt.cells.items[c].kind == .step) {
             const n = rt.nodes.get(.{ .obj = holder, .cell = c }) orelse continue;
@@ -1645,7 +1650,7 @@ pub const React = struct {
         l.deinit(al);
     }
 
-    fn anyDiffers(rt: *React, obj: *Header, staged: []const Staged) bool {
+    fn anyDiffers(rt: *React, obj: Obj, staged: []const Staged) bool {
         for (staged) |x| {
             const wc = rt.cells.items[x.cell];
             const part = rt.r.part(obj, wc.class) orelse continue;
@@ -1748,7 +1753,7 @@ pub const React = struct {
 
     /// Settles `obj`'s dirty values before others' (higher first): views in
     /// hidden tabs, recent contexts, what an autosave will need.
-    pub fn hint(rt: *React, obj: *Header, priority: u32) Allocator.Error!void {
+    pub fn hint(rt: *React, obj: Obj, priority: u32) Allocator.Error!void {
         rt.quiet();
         if (priority == 0) {
             _ = rt.hints.remove(obj);
@@ -1817,7 +1822,7 @@ pub const React = struct {
         return std.fmt.bufPrint(buf, "{s}#{d}.{s}", .{ tn, rt.objSeq(key.obj), c.name }) catch buf[0..0];
     }
 
-    fn objSeq(rt: *const React, obj: *Header) u64 {
+    fn objSeq(rt: *const React, obj: Obj) u64 {
         return if (rt.objects.get(obj)) |o| o.seq else 0;
     }
 
@@ -1933,7 +1938,7 @@ const Sheet = struct {
 
 fn calcSheet(c: *Ctx, s: *Sheet) anyerror!void {
     var total = try c.get(c.self(), Sheet, "input");
-    for (s.sources) |src| if (src.obj) |o| {
+    for (s.sources) |src| if (src.obj()) |o| {
         total += try c.get(o, Sheet, "values");
     };
     try c.set(Sheet, "values", total);
@@ -2023,8 +2028,8 @@ test "react: steps chain state through references, in order, cut off when unchan
     const a = try f.t.createAs(Sheet);
     const b = try f.t.createAs(Sheet);
     const c = try f.t.createAs(Sheet);
-    var bsrc = [_]model.Ref(Sheet){.{ .obj = a }};
-    var csrc = [_]model.Ref(Sheet){.{ .obj = b }};
+    var bsrc = [_]model.Ref(Sheet){.of(a)};
+    var csrc = [_]model.Ref(Sheet){.of(b)};
     f.r.partAs(Sheet, b).?.sources = &bsrc;
     f.r.partAs(Sheet, c).?.sources = &csrc;
     try rt.set(a, Sheet, "input", 1);
@@ -2048,10 +2053,10 @@ test "react: steps chain state through references, in order, cut off when unchan
     f.t.end();
 
     // A loop between objects: a reads c. Flagged, values written so far stand.
-    var asrc = [_]model.Ref(Sheet){.{ .obj = c }};
+    var asrc = [_]model.Ref(Sheet){.of(c)};
     f.t.begin();
     f.r.partAs(Sheet, a).?.sources = &asrc;
-    try f.t.setRef(a, &asrc[0].obj, c); // logged: a's step is wired again
+    try f.t.setRef(a, asrc[0].slot(), c); // logged: a's step is wired again
     try rt.set(a, Sheet, "input", 3);
     f.t.end();
     var cycles: usize = 0;
@@ -2146,7 +2151,10 @@ const Gauge = struct {
         n_post += 1;
         // Too high: ask for an action that brings it back (effects never
         // write state themselves).
-        if (v > 500) try c.dispatch(.{ .ctx = c.self(), .run = clamp });
+        if (v > 500) {
+            clamp_obj = c.self();
+            try c.dispatch(.{ .run = clamp });
+        }
         return .{ .run = drop };
     }
     fn pre(c: *Ctx, _: *Gauge) anyerror!?Teardown {
@@ -2155,9 +2163,9 @@ const Gauge = struct {
         n_pre += 1;
         return null;
     }
-    fn clamp(p: ?*anyopaque, t: *Txns) anyerror!void {
-        const obj: *Header = @ptrCast(@alignCast(p.?));
-        try t.set(obj, Gauge, "level", 50);
+    var clamp_obj: Obj = undefined;
+    fn clamp(_: ?*anyopaque, t: *Txns) anyerror!void {
+        try t.set(clamp_obj, Gauge, "level", 50);
     }
     fn whole(_: *Ctx) anyerror!?Teardown {
         root_runs += 1;
@@ -2224,13 +2232,13 @@ test "react: independent parts propagate on separate threads, the end waits for 
 
     // Eight chains a <- b <- c, independent of each other.
     const chains = 8;
-    var objs: [chains][3]*Header = undefined;
+    var objs: [chains][3]Obj = undefined;
     var refs: [chains][2][1]model.Ref(Sheet) = undefined;
     f.t.begin();
     for (0..chains) |i| {
         for (0..3) |j| objs[i][j] = try f.t.createAs(Sheet);
         for (0..2) |j| {
-            refs[i][j] = .{.{ .obj = objs[i][j] }};
+            refs[i][j] = .{.of(objs[i][j])};
             f.r.partAs(Sheet, objs[i][j + 1]).?.sources = &refs[i][j];
         }
     }
@@ -2354,7 +2362,7 @@ test "react: idle settling brings unobserved branches up to date in the backgrou
     const c2 = try f.t.createAs(Cellar);
     const a = try f.t.createAs(Sheet);
     const b = try f.t.createAs(Sheet);
-    var bsrc = [_]model.Ref(Sheet){.{ .obj = a }};
+    var bsrc = [_]model.Ref(Sheet){.of(a)};
     f.r.partAs(Sheet, b).?.sources = &bsrc;
     try rt.set(c1, Cellar, "a", 1);
     try rt.set(c2, Cellar, "a", 2);
@@ -2433,7 +2441,7 @@ const Loopy = struct {
 };
 
 fn loopyStep(c: *Ctx, l: *Loopy) anyerror!void {
-    const o = try c.get(l.other.obj.?, Loopy, "value");
+    const o = try c.get(l.other.obj().?, Loopy, "value");
     try c.set(Loopy, "value", (try c.get(c.self(), Loopy, "input")) + l.gain * o);
 }
 
@@ -2449,8 +2457,8 @@ test "react: loops through steps that opt in iterate to convergence, else are fl
     f.t.begin();
     const a = try f.t.createAs(Loopy);
     const b = try f.t.createAs(Loopy);
-    f.r.partAs(Loopy, a).?.other = .{ .obj = b };
-    f.r.partAs(Loopy, b).?.other = .{ .obj = a };
+    f.r.partAs(Loopy, a).?.other = .of(b);
+    f.r.partAs(Loopy, b).?.other = .of(a);
     try rt.set(a, Loopy, "input", 1);
     try rt.set(b, Loopy, "input", 1);
     f.t.end();
@@ -2493,11 +2501,11 @@ const Copy = struct {
 };
 
 fn halfStep(c: *Ctx, h: *Half) anyerror!void {
-    try c.set(Half, "value", 1 + 0.5 * try c.get(h.copy.obj.?, Copy, "value"));
+    try c.set(Half, "value", 1 + 0.5 * try c.get(h.copy.obj().?, Copy, "value"));
 }
 
 fn copyStep(c: *Ctx, k: *Copy) anyerror!void {
-    try c.set(Copy, "value", try c.get(k.half.obj.?, Half, "value"));
+    try c.set(Copy, "value", try c.get(k.half.obj().?, Half, "value"));
 }
 
 fn loopPair(comptime opt_in: bool) !void {
@@ -2516,8 +2524,8 @@ fn loopPair(comptime opt_in: bool) !void {
     f.t.begin();
     const h = try f.t.createAs(Half);
     const k = try f.t.createAs(Copy);
-    f.r.partAs(Half, h).?.copy = .{ .obj = k };
-    f.r.partAs(Copy, k).?.half = .{ .obj = h };
+    f.r.partAs(Half, h).?.copy = .of(k);
+    f.r.partAs(Copy, k).?.half = .of(h);
     f.t.end();
     const v = try rt.get(h, Half, "value");
     var cycle = false;
@@ -2552,7 +2560,7 @@ test "react: a slice of references replaced by hand and reported rewires the ste
     try rt.set(b, Sheet, "input", 1);
     f.t.end();
     try testing.expectEqual(@as(i64, 1), try rt.get(b, Sheet, "values"));
-    var src = [_]model.Ref(Sheet){.{ .obj = a }};
+    var src = [_]model.Ref(Sheet){.of(a)};
     f.t.begin();
     f.r.partAs(Sheet, b).?.sources = &src;
     try f.t.rewired(b);
