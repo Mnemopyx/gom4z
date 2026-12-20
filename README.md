@@ -40,6 +40,8 @@ The history up to the move comes from Graven's `lib/core/typed` (Graven `ui-dev`
 
 `examples/calc` is a REPL (`zig build calc`) that knows no function at compile time. `examples/calc/math.zig` is its whole Zig side: a namespace tagged `pub const _fns = .all;` holding one-liners over `std.math` (generic ones instantiated with `fns.at(std.math.sqrt, .{f64})`) and constants. `Functions.expose` reflects over it at compile time, puts each signature in the type table and generates a thunk per function with one uniform signature; the REPL looks names up at run time, converts its numbers to each parameter's type as the table says (a float, a whole number, a bool), and calls through the thunk. Errors a function returns come back as errors.
 
+Functions typed at the prompt are functions too: `f(x) = x^2 + 1` makes a signature in the type table at run time and a thunk with a context, and Zig functions taking a function (`integrate(f: Fn(fn (f64) f64), a, b)`) are handed either kind, the signatures compared by hash. Methods (a class's functions, the receiver an object checked by class) and interfaces (`VTable(I)`, `Dyn(I)`, filled by a Zig class at compile time or by functions made at run time) are in `src/fns.zig`.
+
 ```
 > r = 3
 > area = pi * r ^ 2
@@ -47,5 +49,8 @@ The history up to the move comes from Graven's `lib/core/typed` (Graven `ui-dev`
 3
 > fact(20)
 2432902008176640000
+> f(x) = x^2 + 1
+> integrate(f, 0, 3)
+12.000000000000012
 > :fns
 ```
