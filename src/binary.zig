@@ -874,6 +874,17 @@ const Ctx = struct {
                 if (fw) try c.skip(fd.type);
             },
             .ref => {
+                // An ID where a reference now is (a file from before the
+                // field became one): resolved by ID once the set is read
+                // (`Later.ids`, `resolveIds`); else none.
+                if (ftype.kind == .int or ftype.kind == .@"enum") {
+                    const src = if (ftype.kind == .int) ftype else c.ft(ftype.tag.?);
+                    const v = try c.in.num(intBytes(src.bits), src.signed);
+                    const p: *?*Header = @ptrCast(@alignCast(ptr));
+                    p.* = null;
+                    if (v > 0) if (c.later) |l| try l.ids.append(c.later_al.?, .{ .slot = p, .id = @intCast(v) });
+                    return;
+                }
                 if (ftype.kind != .ref) return c.skip(f);
                 const x = try c.in.int(u32);
                 const p: *?*Header = @ptrCast(@alignCast(ptr));
@@ -1349,4 +1360,46 @@ test "files of one set: an object saved once, referred to from another file by n
     defer d.deinit();
     try dump(al, fb.written(), &types, &d.writer);
     try std.testing.expect(std.mem.indexOf(u8, d.written(), "\"outside\"") != null);
+}
+
+test "a field that held an ID and is a reference now: resolved by ID" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const Old = struct {
+        pub const _class = .{ .name = "Holder" };
+        target: enum(u128) { none = 0, _ } = .none,
+    };
+    const New = struct {
+        pub const _class = .{ .name = "Holder" };
+        target: model.Ref(Space) = .{},
+    };
+    var r0: Registry = .{ .track = false };
+    defer r0.deinit(al);
+    const S0 = model.Static(.{Old});
+    try S0.register(&r0, al);
+    const o = try S0.create(&r0, aa, Old);
+    S0.partAs(&r0, Old, o).?.target = @enumFromInt(77);
+    var f: std.Io.Writer.Allocating = .init(al);
+    defer f.deinit();
+    try write(&r0, al, &.{o}, &f.writer);
+
+    var r1: Registry = .{ .track = false };
+    defer r1.deinit(al);
+    const S1 = model.Static(.{ New, Space });
+    try S1.register(&r1, al);
+    const sp = try S1.create(&r1, aa, Space);
+    var later: serial.Later = .{};
+    defer later.deinit(al);
+    const t = try serial.readWith(&r1, aa, aa, f.written(), .{ .later = &later, .later_al = al });
+    try std.testing.expectEqual(@as(usize, 1), later.ids.items.len);
+    const Find = struct {
+        h: *Header,
+        fn find(c: @This(), id: u128) ?*Header {
+            return if (id == 77) c.h else null;
+        }
+    };
+    later.resolveIds(Find{ .h = sp }, Find.find);
+    try std.testing.expectEqual(sp, S1.partAs(&r1, New, t.roots[0]).?.target.obj.?);
 }

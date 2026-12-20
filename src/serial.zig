@@ -81,10 +81,22 @@ pub const Outside = struct {
 pub const Later = struct {
     list: std.ArrayList(Slot) = .empty,
 
+    /// Fields that held an ID in the file and are references now (a
+    /// file from before the change): each slot and that ID.
+    ids: std.ArrayList(IdSlot) = .empty,
+
     pub const Slot = struct { slot: *?*Header, n: u32 };
+    pub const IdSlot = struct { slot: *?*Header, id: u128 };
 
     pub fn deinit(l: *Later, al: Allocator) void {
         l.list.deinit(al);
+        l.ids.deinit(al);
+    }
+
+    /// Points every slot that held an ID at the object `find` gives for
+    /// it (`find(ctx, id)`); one it finds none for stays none.
+    pub fn resolveIds(l: *const Later, ctx: anytype, comptime find: fn (@TypeOf(ctx), u128) ?*Header) void {
+        for (l.ids.items) |x| x.slot.* = find(ctx, x.id);
     }
 
     /// Points every slot at its object: `objects[n]`, the set's object
