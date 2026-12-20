@@ -849,6 +849,14 @@ const Ctx = struct {
         const inf = r.get(t).?;
         const bytes: [*]u8 = @ptrCast(ptr);
         if (inf.codec) |cd| {
+            // A bare number where the type was a plain float before.
+            if (cd.from_number) |num| switch (v) {
+                .integer, .float, .number_string => {
+                    num(try floatOf(v), ptr);
+                    return;
+                },
+                else => {},
+            };
             const fi = r.get(cd.file).?;
             const tmp = (c.data.rawAlloc(@max(1, fi.size), fi.alignment, @returnAddress()) orelse return error.OutOfMemory);
             c.initValue(cd.file, @ptrCast(tmp));
