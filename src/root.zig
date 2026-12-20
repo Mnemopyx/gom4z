@@ -12,6 +12,7 @@ pub const Info = model.Info;
 pub const Type = model.Type;
 pub const Field = model.Field;
 pub const Ref = model.Ref;
+pub const JsonRefs = model.JsonRefs;
 pub const isClass = model.isClass;
 pub const Instance = model.Instance;
 pub const Static = model.Static;

@@ -125,8 +125,51 @@ pub fn Ref(comptime C: type) type {
         pub fn isNull(ref: R) bool {
             return ref.obj == null;
         }
+
+        /// Written to JSON (std.json) as the ID the host gives what it
+        /// refers to (`json_refs`); null for none.
+        pub fn jsonStringify(ref: R, jw: anytype) !void {
+            const obj = ref.obj orelse return jw.write(null);
+            const h = json_refs orelse return error.WriteFailed;
+            const id = h.idOf(h.ctx, obj) orelse return error.WriteFailed;
+            try jw.write(id);
+        }
+
+        /// Read from JSON as an ID (a number, or a string of one), found
+        /// through the host (`json_refs`); null for none.
+        pub fn jsonParse(a: std.mem.Allocator, src: anytype, opt: std.json.ParseOptions) std.json.ParseError(@TypeOf(src.*))!R {
+            const v = try std.json.innerParse(?u128, a, src, opt);
+            return fromJsonId(v);
+        }
+
+        pub fn jsonParseFromValue(a: std.mem.Allocator, src: std.json.Value, opt: std.json.ParseOptions) std.json.ParseFromValueError!R {
+            const v = try std.json.innerParseFromValue(?u128, a, src, opt);
+            return fromJsonId(v);
+        }
+
+        fn fromJsonId(v: ?u128) error{InvalidEnumTag}!R {
+            const id = v orelse return .{};
+            if (id == 0) return .{};
+            const h = json_refs orelse return error.InvalidEnumTag;
+            const obj = h.find(h.ctx, @typeName(C), id) orelse return error.InvalidEnumTag;
+            return .{ .obj = obj };
+        }
     };
 }
+
+pub threadlocal var json_refs: ?JsonRefs = null;
+
+/// How references (`Ref`) are written to and read from JSON (std.json):
+/// by an ID the host gives its objects (identity is a layer above the
+/// object model). Set by whoever writes or parses them; none: refused.
+pub const JsonRefs = struct {
+    ctx: *anyopaque,
+    /// `obj`'s ID; null: it has none (refused).
+    idOf: *const fn (ctx: *anyopaque, obj: *Header) ?u128,
+    /// The object with ID `id` of the class named `class` (`@typeName`),
+    /// or of one extending it.
+    find: *const fn (ctx: *anyopaque, class: []const u8, id: u128) ?*Header,
+};
 
 pub const Info = struct {
     /// Its own name (a class's or namespace's is unique in its scope; a
@@ -1491,6 +1534,44 @@ test "tagged Zig structs become classes; parts follow one another" {
     // Let go before `b` is destroyed (else an escape, rightly).
     r.partAs(Frame, a).?.shown_in = .{};
     r.partAs(Frame, a).?.insets = &.{};
+}
+
+test "references in std.json: by the host's IDs" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const sketch = try r.class(al, Sketch);
+    const b = try r.create(al, sketch);
+    defer r.destroy(al, b);
+    r.partAs(Space, b).?.* = .{ .id = 8, .name = "Sketch1" };
+    const Host = struct {
+        r: *Registry,
+        obj: *Header,
+        fn idOf(ctx: *anyopaque, obj: *Header) ?u128 {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            return h.r.partAs(Space, obj).?.id;
+        }
+        fn find(ctx: *anyopaque, class: []const u8, id: u128) ?*Header {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            if (!std.mem.eql(u8, class, @typeName(Space))) return null;
+            return if (h.r.partAs(Space, h.obj).?.id == id) h.obj else null;
+        }
+    };
+    const V = struct { to: Ref(Space) = .{}, none: Ref(Space) = .{} };
+    var out: std.Io.Writer.Allocating = .init(al);
+    defer out.deinit();
+    // Refused without a host.
+    try std.testing.expectError(error.WriteFailed, std.json.Stringify.value(V{ .to = .{ .obj = b } }, .{}, &out.writer));
+    out.clearRetainingCapacity();
+    var host: Host = .{ .r = &r, .obj = b };
+    json_refs = .{ .ctx = &host, .idOf = Host.idOf, .find = Host.find };
+    defer json_refs = null;
+    try std.json.Stringify.value(V{ .to = .{ .obj = b } }, .{}, &out.writer);
+    try std.testing.expectEqualStrings("{\"to\":8,\"none\":null}", out.written());
+    const back = try std.json.parseFromSlice(V, al, out.written(), .{});
+    defer back.deinit();
+    try std.testing.expect(back.value.to.obj == b and back.value.none.obj == null);
+    try std.testing.expectError(error.InvalidEnumTag, std.json.parseFromSlice(V, al, "{\"to\":9}", .{}));
 }
 
 test "the whole object inspected by name and type" {
