@@ -830,6 +830,39 @@ pub fn Measure(comptime i: Iface) type {
             return .{ .v = v, .unit = bareUnit(i) };
         }
 
+        /// JSON (scripts, extensions, MCP): written `{"v": 3.2, "unit":
+        /// "in"}`; read from that, from text (`"3.2 in"`, a bare number
+        /// in the bare unit) or from a bare number (`fromNumber`).
+        pub fn jsonStringify(x: Self, w: anytype) !void {
+            try w.write(.{ .v = x.v, .unit = x.unit.symbol() });
+        }
+        pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) !Self {
+            const v = try std.json.innerParse(std.json.Value, a, source, options);
+            return jsonParseFromValue(a, v, options);
+        }
+        pub fn jsonParseFromValue(a: Allocator, v: std.json.Value, options: std.json.ParseOptions) !Self {
+            _ = options;
+            _ = a;
+            return switch (v) {
+                .integer => |n| fromNumber(@floatFromInt(n)),
+                .float => |n| fromNumber(n),
+                .number_string, .string => |t| parse(t, bareUnit(i)) catch error.InvalidNumber,
+                .object => |o| blk: {
+                    const n: f64 = switch (o.get("v") orelse return error.MissingField) {
+                        .integer => |k| @floatFromInt(k),
+                        .float => |k| k,
+                        else => return error.UnexpectedToken,
+                    };
+                    const x: Unit = switch (o.get("unit") orelse break :blk fromNumber(n)) {
+                        .string => |t| parseUnit(t) catch return error.InvalidEnumTag,
+                        else => return error.UnexpectedToken,
+                    };
+                    break :blk from(.{ .v = n, .unit = x }) catch error.InvalidEnumTag;
+                },
+                else => error.UnexpectedToken,
+            };
+        }
+
         pub const File = Quantity.File;
         pub fn toFile(x: Self, a: Allocator) Allocator.Error!File {
             return x.quantity().toFile(a);
@@ -1130,4 +1163,19 @@ test "quantity fields through the GOM's JSON and binary files" {
     const bb = r.partAs(Panel, (try serial.binary.read(&r, a, a, bin.written())).roots[0]).?;
     try testing.expectEqual(Angle.of(30, deg), bb.turn);
     try testing.expectEqual(feed, bb.feed);
+}
+
+test "a measure through JSON: with its unit, as text, or a bare number" {
+    const a = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try std.json.Stringify.value(Length.of(3.2, inch), .{}, &out.writer);
+    try std.testing.expectEqualStrings("{\"v\":3.2,\"unit\":\"in\"}", out.written());
+    const P = struct { w: Length, h: Length, d: Length };
+    const p = try std.json.parseFromSlice(P, a, "{\"w\": {\"v\": 3.2, \"unit\": \"in\"}, \"h\": \"25 cm\", \"d\": 40}", .{});
+    defer p.deinit();
+    try std.testing.expectEqual(Length.of(3.2, inch), p.value.w);
+    try std.testing.expectEqual(Length.of(25, cm), p.value.h);
+    try std.testing.expectEqual(Length.of(40, bareUnit(.length)), p.value.d);
+    try std.testing.expectError(error.InvalidNumber, std.json.parseFromSlice(P, a, "{\"w\": \"30 deg\", \"h\": 1, \"d\": 1}", .{}));
 }
