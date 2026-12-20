@@ -35,3 +35,17 @@ Run the tests with `zig build test`.
 MIT, the same licence as Zig's runtime (Mnemopyx, 2026-12-19), so any Zig program can take it in on the same terms as `std`. See [LICENSE](LICENSE).
 
 The history up to the move comes from Graven's `lib/core/typed` (Graven `ui-dev` 889d6b9 to 8dc133f), kept with `git filter-repo`.
+
+## Example: a calculator calling std.math at run time
+
+`examples/calc` is a REPL (`zig build calc`) that knows no function at compile time. `examples/calc/math.zig` is its whole Zig side: a namespace tagged `pub const _fns = .all;` holding one-liners over `std.math` (generic ones instantiated with `fns.at(std.math.sqrt, .{f64})`) and constants. `Functions.expose` reflects over it at compile time, puts each signature in the type table and generates a thunk per function with one uniform signature; the REPL looks names up at run time, converts its numbers to each parameter's type as the table says (a float, a whole number, a bool), and calls through the thunk. Errors a function returns come back as errors.
+
+```
+> r = 3
+> area = pi * r ^ 2
+> sqrt(area / pi)
+3
+> fact(20)
+2432902008176640000
+> :fns
+```

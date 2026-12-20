@@ -52,4 +52,9 @@ test {
     _ = txn;
     _ = react;
     _ = units;
+    _ = fns;
 }
+/// Functions exposed to run-time callers: reflected at compile time,
+/// called through generated thunks.
+pub const fns = @import("fns.zig");
+pub const Functions = fns.Functions;

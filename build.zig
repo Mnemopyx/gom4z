@@ -23,4 +23,19 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run the library tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .filters = filters, .root_module = mod })).step);
+
+    // The calculator example (examples/calc): std.math called at run time
+    // through gom4z's reflected signatures and thunks.
+    const calc_mod = b.createModule(.{
+        .root_source_file = b.path("examples/calc/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "gom4z", .module = mod }},
+    });
+    const calc = b.addExecutable(.{ .name = "gom4z-calc", .root_module = calc_mod });
+    b.installArtifact(calc);
+    const run_calc = b.addRunArtifact(calc);
+    run_calc.stdio = .inherit;
+    b.step("calc", "Run the calculator example (a REPL)").dependOn(&run_calc.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .filters = filters, .root_module = calc_mod })).step);
 }
