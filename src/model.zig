@@ -1309,6 +1309,7 @@ pub fn Static(comptime classes: anytype) type {
 }
 
 fn idIn(comptime list: []const type, comptime T: type) TypeId {
+    @setEvalBranchQuota(100_000);
     for (list, 0..) |C, i| if (C == T) return @enumFromInt(i);
     @compileError(@typeName(T) ++ " is not in this static type table");
 }
@@ -1316,6 +1317,7 @@ fn idIn(comptime list: []const type, comptime T: type) TypeId {
 /// `classes` and every class they extend, each once, base classes first.
 fn closure(comptime classes: anytype) []const type {
     comptime {
+        @setEvalBranchQuota(100_000);
         var out: []const type = &.{};
         for (classes) |C| {
             if (!isClass(C)) @compileError(@typeName(C) ++ " is not tagged: add `pub const _class = .{};`");
