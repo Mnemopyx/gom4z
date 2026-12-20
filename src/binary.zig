@@ -1514,3 +1514,66 @@ test "a class held by value inside another keeps its fields" {
     try std.testing.expectEqualStrings("w", b.target.field.name);
     try std.testing.expectEqual(@as(?f64, 2.5), b.applied);
 }
+
+test "an object nested in another file's object: saved there, referred to by number" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const Pin = struct {
+        pub const _class = .{ .name = "Pin" };
+        x: i32 = 0,
+        peer: model.Ref(@This()) = .{},
+    };
+    const Board = struct {
+        pub const _class = .{ .name = "Board" };
+        pins: []const model.Ref(Pin) = &.{},
+    };
+    const S = model.Static(.{ Board, Pin });
+    var r: Registry = .{ .track = false };
+    defer r.deinit(al);
+    try S.register(&r, al);
+    const a = try S.create(&r, aa, Board);
+    const b = try S.create(&r, aa, Board);
+    const pa = try S.create(&r, aa, Pin);
+    const pb = try S.create(&r, aa, Pin);
+    S.partAs(&r, Pin, pa).?.x = 3;
+    S.partAs(&r, Pin, pb).?.x = 5;
+    S.partAs(&r, Pin, pb).?.peer = .{ .obj = pa };
+    S.partAs(&r, Pin, pa).?.peer = .{ .obj = pb };
+    S.partAs(&r, Board, a).?.pins = try aa.dupe(model.Ref(Pin), &.{.{ .obj = pa }});
+    S.partAs(&r, Board, b).?.pins = try aa.dupe(model.Ref(Pin), &.{.{ .obj = pb }});
+    // The set: the boards 0 and 1, then their pins, each within its board.
+    var outside: serial.Outside = .{};
+    defer outside.deinit(al);
+    try outside.put(al, a, 0);
+    try outside.put(al, b, 1);
+    try outside.putWithin(al, pa, 2, a);
+    try outside.putWithin(al, pb, 3, b);
+    var table: TypeTable = .{};
+    defer table.deinit(al);
+    var fa: std.Io.Writer.Allocating = .init(al);
+    defer fa.deinit();
+    var fb: std.Io.Writer.Allocating = .init(al);
+    defer fb.deinit();
+    try serial.writeWith(&r, al, &.{a}, &fa.writer, .{ .types = &table, .outside = &outside });
+    try serial.writeWith(&r, al, &.{b}, &fb.writer, .{ .types = &table, .outside = &outside });
+    var tf: std.Io.Writer.Allocating = .init(al);
+    defer tf.deinit();
+    try table.write(&r, al, &tf.writer);
+    var types = try readTypes(al, tf.written());
+    defer types.deinit();
+    var later: serial.Later = .{};
+    defer later.deinit(al);
+    const ta = try serial.readWith(&r, aa, aa, fa.written(), .{ .types = &types, .later = &later, .later_al = al });
+    const tb = try serial.readWith(&r, aa, aa, fb.written(), .{ .types = &types, .later = &later, .later_al = al });
+    // Each file holds its board and its own pin.
+    try std.testing.expectEqual(@as(usize, 2), ta.objects.len);
+    try std.testing.expectEqual(@as(usize, 2), tb.objects.len);
+    const ra = S.partAs(&r, Board, ta.roots[0]).?.pins[0].obj.?;
+    const rb = S.partAs(&r, Board, tb.roots[0]).?.pins[0].obj.?;
+    try later.resolve(&.{ ta.roots[0], tb.roots[0], ra, rb });
+    try std.testing.expectEqual(@as(i32, 3), S.partAs(&r, Pin, ra).?.x);
+    try std.testing.expectEqual(ra, S.partAs(&r, Pin, rb).?.peer.obj.?);
+    try std.testing.expectEqual(rb, S.partAs(&r, Pin, ra).?.peer.obj.?);
+}

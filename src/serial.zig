@@ -64,14 +64,34 @@ pub const WriteError = std.Io.Writer.Error || Allocator.Error;
 /// objects").
 pub const Outside = struct {
     at: std.AutoHashMapUnmanaged(*Header, u32) = .empty,
+    /// An object saved inside another's file (a nested element of it), by
+    /// that file's root: written in that file, referred to by number from
+    /// the others.
+    owner: std.AutoHashMapUnmanaged(*Header, *Header) = .empty,
 
     pub fn deinit(o: *Outside, al: Allocator) void {
         o.at.deinit(al);
+        o.owner.deinit(al);
     }
 
     /// Numbers `obj` as the set's object `n`.
     pub fn put(o: *Outside, al: Allocator, obj: *Header, n: u32) Allocator.Error!void {
         try o.at.put(al, obj, n);
+    }
+
+    /// Numbers `obj` as the set's object `n`, saved in the file whose
+    /// root is `root`.
+    pub fn putWithin(o: *Outside, al: Allocator, obj: *Header, n: u32, root: *Header) Allocator.Error!void {
+        try o.at.put(al, obj, n);
+        try o.owner.put(al, obj, root);
+    }
+
+    /// Whether `obj` is saved in another file than the one gathered in
+    /// `index` (which holds its roots).
+    fn away(o: *const Outside, obj: *Header, index: *const std.AutoHashMapUnmanaged(*Header, u32)) bool {
+        if (!o.at.contains(obj) or index.contains(obj)) return false;
+        if (o.owner.get(obj)) |root| return !index.contains(root);
+        return true;
     }
 };
 
@@ -169,7 +189,7 @@ pub fn gatherWith(r: *const Registry, al: Allocator, roots: []const *Header, ord
             err: ?Allocator.Error = null,
             fn f(c: *@This(), to: *Header) void {
                 if (c.err != null) return;
-                if (c.outside) |os| if (os.at.contains(to) and !c.index.contains(to)) return;
+                if (c.outside) |os| if (os.away(to, c.index)) return;
                 reach(c.r, c.al, to, c.order, c.index) catch |e| {
                     c.err = e;
                 };
