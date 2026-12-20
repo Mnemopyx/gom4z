@@ -97,7 +97,11 @@ pub fn writeWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *
     try s.objectField("objects");
     try s.beginArray();
     var nb: [256]u8 = undefined;
-    for (order.items) |o| {
+    const seen: Seen = .{ .al = al, .order = &order, .index = &index };
+    // By place: writing may add objects at the end.
+    var k: usize = 0;
+    while (k < order.items.len) : (k += 1) {
+        const o = order.items[k];
         try s.beginObject();
         try s.objectField("class");
         try s.write(r.qualifiedName(o.type, &nb));
@@ -112,7 +116,7 @@ pub fn writeWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *
             const c = r.get(lv).?.type.class;
             const p: [*]u8 = @ptrCast(o);
             try s.objectField(r.qualifiedName(lv, &nb));
-            try writeValue(r, &s, &index, c.part, @ptrCast(p + c.part_offset));
+            try writeValue(r, &s, seen, c.part, @ptrCast(p + c.part_offset));
         }
         try s.endObject();
         try s.endObject();
@@ -141,7 +145,25 @@ fn writable(r: *const Registry, t: TypeId) bool {
     };
 }
 
-fn writeValue(r: *const Registry, s: *std.json.Stringify, index: *const std.AutoHashMapUnmanaged(*Header, u32), t: TypeId, ptr: *anyopaque) WriteError!void {
+/// The objects written and to write: reached through the type table
+/// first; a reference found only while writing (inside a value saved in a
+/// form of its own: a codec) joins the end.
+const Seen = struct {
+    al: Allocator,
+    order: *std.ArrayList(*Header),
+    index: *std.AutoHashMapUnmanaged(*Header, u32),
+
+    fn get(x: Seen, o: *Header) Allocator.Error!u32 {
+        const g = try x.index.getOrPut(x.al, o);
+        if (!g.found_existing) {
+            g.value_ptr.* = @intCast(x.order.items.len);
+            try x.order.append(x.al, o);
+        }
+        return g.value_ptr.*;
+    }
+};
+
+fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId, ptr: *anyopaque) WriteError!void {
     const inf = r.get(t).?;
     const bytes: [*]u8 = @ptrCast(ptr);
     if (inf.codec) |cd| {
@@ -204,7 +226,7 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: *const std.Auto
         },
         .ref => {
             const p: *const ?*Header = @ptrCast(@alignCast(ptr));
-            if (p.*) |to| try s.write(index.get(to).?) else try s.write(null);
+            if (p.*) |to| try s.write(try index.get(to)) else try s.write(null);
         },
         else => try s.write(null),
     }
@@ -668,4 +690,54 @@ test "lists saved as their items, types in a form of their own, defaults for wha
     try std.testing.expectEqual(@as(u32, 64), bb.rows.items[1].width);
     try bb.rows.append(a, .{ .name = "three" });
     try std.testing.expectEqual(@as(u32, 30), bb.index.map.get(3).?);
+}
+
+const Note = struct {
+    pub const _class = .{};
+    text: []const u8 = "",
+};
+
+/// References only inside a form of its own.
+const Notes = struct {
+    list: std.ArrayList(Ref(Note)) = .empty,
+    pub const File = []const Ref(Note);
+    pub fn toFile(x: Notes, a: Allocator) Allocator.Error!File {
+        return a.dupe(Ref(Note), x.list.items);
+    }
+    pub fn fromFile(f: File, a: Allocator) !Notes {
+        var x: Notes = .{};
+        try x.list.appendSlice(a, f);
+        return x;
+    }
+};
+
+const Board = struct {
+    pub const _class = .{};
+    notes: Notes = .{},
+};
+
+const Ref = model.Ref;
+
+test "objects referred to only inside a value saved in a form of its own are written too" {
+    const al = std.testing.allocator;
+    var r: Registry = .{ .track = false };
+    defer r.deinit(al);
+    _ = try r.class(al, Board);
+    _ = try r.class(al, Note);
+    var arena = std.heap.ArenaAllocator.init(al);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = try r.create(a, r.idOf(Board).?);
+    const n = try r.create(a, r.idOf(Note).?);
+    r.partAs(Note, n).?.text = "hello";
+    const bd = r.partAs(Board, b).?;
+    bd.* = .{};
+    try bd.notes.list.append(a, .{ .obj = n });
+    var out: std.Io.Writer.Allocating = .init(al);
+    defer out.deinit();
+    try write(&r, al, &.{b}, &out.writer);
+    const back = try read(&r, a, a, out.written());
+    const nb = r.partAs(Board, back.roots[0]).?;
+    try std.testing.expectEqual(@as(usize, 1), nb.notes.list.items.len);
+    try std.testing.expectEqualStrings("hello", r.partAs(Note, nb.notes.list.items[0].obj.?).?.text);
 }
