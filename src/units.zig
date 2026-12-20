@@ -273,6 +273,11 @@ pub const kg: Unit = @enumFromInt(21);
 pub const s: Unit = @enumFromInt(22);
 pub const min: Unit = @enumFromInt(23);
 pub const h: Unit = @enumFromInt(24);
+/// Multiples of π radians: shown and typed as "π/2", "3π/4", "2π".
+pub const pirad: Unit = blk: {
+    for (builtin_units, 0..) |d, i| if (std.mem.eql(u8, d.name, "pi radian")) break :blk @enumFromInt(i);
+    unreachable;
+};
 
 const pi = std.math.pi;
 
@@ -330,6 +335,9 @@ const builtin_units = [_]UnitDef{
     .{ .name = "sievert", .symbol = "Sv", .dim = .{ .m = 2, .s = -2 }, .factor = 1, .si = true },
     .{ .name = "litre", .symbol = "L", .aliases = &.{ "l", "litre", "liter" }, .dim = .{ .m = 3 }, .factor = 1e-3, .si = true },
     .{ .name = "turn", .symbol = "turn", .dim = .{ .angle = 1 }, .factor = 2 * pi },
+    // Multiples of π radians (Mnemopyx, 2026-12-20): 0.5 πrad is shown
+    // and typed as "π/2", so a radian angle is held exactly.
+    .{ .name = "pi radian", .symbol = "πrad", .aliases = &.{ "pirad", "π rad", "pi rad" }, .dim = .{ .angle = 1 }, .factor = pi },
 };
 
 /// The 24 SI prefixes, longest symbol first where one is another's start.
@@ -605,6 +613,7 @@ pub const Quantity = extern struct {
     /// "25.4 mm", "45°", "120%", "150 mm/min": up to six significant
     /// digits, trailing zeros dropped.
     pub fn format(q: Quantity, buf: []u8) []const u8 {
+        if (q.unit == pirad) return piText(q.v, buf);
         const n = number(q.v, buf);
         const sym = q.unit.symbol();
         if (sym.len == 0) return n;
@@ -618,6 +627,7 @@ pub const Quantity = extern struct {
     /// A bare number is in `default`.
     pub fn parse(text: []const u8, default: Unit) Error!Quantity {
         const t = std.mem.trim(u8, text, " \t");
+        if (piParse(t)) |v| return .{ .v = v, .unit = pirad };
         var i: usize = 0;
         if (i < t.len and (t[i] == '-' or t[i] == '+')) i += 1;
         while (i < t.len and (std.ascii.isDigit(t[i]) or t[i] == '.')) i += 1;
@@ -665,6 +675,58 @@ fn product(a: Quantity, b: Quantity, sign: i8) Error!Quantity {
     const k = try combine(a.unit, b.unit, sign, &fs);
     const bv = if (sign > 0) b.v else 1.0 / b.v;
     return .{ .v = a.v * bv * k, .unit = try ofFactors(fs.items) };
+}
+
+/// A multiple of π as text: "π/2", "-3π/4", "2π", "0", else "0.318π".
+fn piText(v: f64, buf: []u8) []const u8 {
+    if (v == 0) return std.fmt.bufPrint(buf, "0", .{}) catch buf[0..0];
+    var den: i64 = 1;
+    while (den <= 12) : (den += 1) {
+        const x = v * @as(f64, @floatFromInt(den));
+        const r = @round(x);
+        if (@abs(x - r) > 1e-9 * @max(1.0, @abs(x))) continue;
+        const num: i64 = @intFromFloat(r);
+        const sign: []const u8 = if (num < 0) "-" else "";
+        const a = @abs(num);
+        var nb: [24]u8 = undefined;
+        const ns: []const u8 = if (a == 1) "" else std.fmt.bufPrint(&nb, "{d}", .{a}) catch "";
+        if (den == 1) return std.fmt.bufPrint(buf, "{s}{s}π", .{ sign, ns }) catch buf[0..0];
+        return std.fmt.bufPrint(buf, "{s}{s}π/{d}", .{ sign, ns, den }) catch buf[0..0];
+    }
+    const n = number(v, buf);
+    const t = std.fmt.bufPrint(buf[n.len..], "π", .{}) catch return n;
+    return buf[0 .. n.len + t.len];
+}
+
+/// "π", "-π/2", "3π/4", "2π", "0.5π", "pi/2", "3*pi/4", "0.5 πrad": the
+/// multiple of π, or null when the text is not of that shape.
+fn piParse(t: []const u8) ?f64 {
+    var i: usize = 0;
+    var sign: f64 = 1;
+    if (i < t.len and (t[i] == '-' or t[i] == '+')) {
+        if (t[i] == '-') sign = -1;
+        i += 1;
+    }
+    const n0 = i;
+    while (i < t.len and (std.ascii.isDigit(t[i]) or t[i] == '.')) i += 1;
+    const k: f64 = if (i == n0) 1 else std.fmt.parseFloat(f64, t[n0..i]) catch return null;
+    while (i < t.len and (t[i] == ' ' or t[i] == '*')) i += 1;
+    if (std.mem.startsWith(u8, t[i..], "·")) i += "·".len;
+    while (i < t.len and t[i] == ' ') i += 1;
+    if (std.mem.startsWith(u8, t[i..], "π")) {
+        i += "π".len;
+    } else if (std.mem.startsWith(u8, t[i..], "pi")) {
+        i += 2;
+    } else return null;
+    // "πrad", "π rad", "pi rad" after the multiple.
+    var rest = std.mem.trim(u8, t[i..], " ");
+    if (std.mem.startsWith(u8, rest, "rad")) rest = std.mem.trim(u8, rest[3..], " ");
+    if (rest.len == 0) return sign * k;
+    if (rest[0] != '/') return null;
+    const d = std.mem.trim(u8, rest[1..], " ");
+    const den = std.fmt.parseFloat(f64, d) catch return null;
+    if (den == 0) return null;
+    return sign * k / den;
 }
 
 fn number(v: f64, buf: []u8) []const u8 {
@@ -1178,4 +1240,31 @@ test "a measure through JSON: with its unit, as text, or a bare number" {
     try std.testing.expectEqual(Length.of(25, cm), p.value.h);
     try std.testing.expectEqual(Length.of(40, bareUnit(.length)), p.value.d);
     try std.testing.expectError(error.InvalidNumber, std.json.parseFromSlice(P, a, "{\"w\": \"30 deg\", \"h\": 1, \"d\": 1}", .{}));
+}
+
+test "π radians: typed and shown as multiples of π, held exactly" {
+    var buf: [64]u8 = undefined;
+    const cases = [_]struct { in: []const u8, v: f64, out: []const u8 }{
+        .{ .in = "π/2", .v = 0.5, .out = "π/2" },
+        .{ .in = "-3π/4", .v = -0.75, .out = "-3π/4" },
+        .{ .in = "2π", .v = 2, .out = "2π" },
+        .{ .in = "pi", .v = 1, .out = "π" },
+        .{ .in = "3*pi/4", .v = 0.75, .out = "3π/4" },
+        .{ .in = "0.5 πrad", .v = 0.5, .out = "π/2" },
+        .{ .in = "π/6", .v = 1.0 / 6.0, .out = "π/6" },
+        .{ .in = "0.1234π", .v = 0.1234, .out = "0.1234π" },
+    };
+    for (cases) |c| {
+        const q = try Quantity.parse(c.in, deg);
+        try testing.expectEqual(pirad, q.unit);
+        try testing.expectApproxEqRel(c.v, q.v, 1e-15);
+        try testing.expectEqualStrings(c.out, q.format(&buf));
+    }
+    try testing.expectApproxEqRel(90, try Quantity.of(0.5, pirad).in(deg), 1e-12);
+    try testing.expectEqual(pirad, try parseUnit("πrad"));
+    try testing.expect(pirad.implements(.angle));
+    const a = try Angle.parse("π/2", deg);
+    try testing.expectEqual(pirad, a.unit);
+    // Not π: other units are untouched.
+    try testing.expectEqual(pt, (try Quantity.parse("2 pt", mm)).unit);
 }
