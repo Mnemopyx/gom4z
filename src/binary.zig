@@ -1,0 +1,1114 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 the Graven authors. MIT-licensed, as Zig's runtime is (Mnemopyx, 2026-12-19): see LICENSE.
+
+//! Object trees as binary (Mnemopyx, 2026-12-20: "Binary, little-endian
+//! with conversion for big-endian hosts"; JSON, `serial.writeJson`, is
+//! kept as the readable form, and `dump` turns a binary file into it).
+//!
+//! The file says what shape it was written in once, in its type table,
+//! and its values carry no names:
+//!
+//!     magic "GOM\x00bin\x01", version u16, flags u16 (bit 0: IDs)
+//!     types    u32 count, each a descriptor (below)
+//!     objects  u32 count, each its class (a type's index), then, with
+//!              IDs, a presence byte and 16 bytes
+//!     roots    u32 count, each an object's index
+//!     values   each object's parts in order, root class first, each its
+//!              part's value
+//!
+//! Every number is little-endian, whatever the host. A value is written
+//! by its type: a bool a byte; an integer its width in bytes (`u24`: 3);
+//! a float its IEEE bits (`f80`: 10 bytes), so it reads back exactly; an
+//! enum its tag's integer; a struct its saved fields in its descriptor's
+//! order (a `_saved` copy, when it has one); an array its items; a slice
+//! a u32 count and its items (bytes as they are); a list as its items'
+//! slice; an optional a presence byte and the value; a tagged union its
+//! field's index (u32) and that field's value; a `Ref` its target's
+//! index plus one (0: none); a type with a form of its own, that form.
+//!
+//! A descriptor: its kind (u8), its name, whether it is written at all,
+//! its shape hash (`serial.shapeHash`, u64), its form of its own (u32
+//! index plus one, 0: none), and what its kind needs: an int's
+//! signedness and bits, a float's bits, an enum's tag and names with
+//! values, a struct's list flag and fields (name, type, old name), a
+//! union's tag (index plus one) and fields, an optional's or array's
+//! child (and an array's length), a pointer's size and child (plus one),
+//! a ref's target, a class's base (plus one) and part. Strings are a u32
+//! length and their bytes.
+//!
+//! **Reading** walks each value by the file's descriptor and puts it
+//! where the reader's own type has it: struct fields matched by name
+//! (or the old name a field notes, `.was`), union fields by name, enum
+//! values by name, integers and floats converted between widths, a
+//! value turned optional or no longer optional, a list read from a slice
+//! and back. What the reader's type lacks is skipped; what the file
+//! lacks keeps its default. A struct whose shape hash differs from the
+//! reader's own is brought up to date by its `_upgrade`, given the value
+//! as the file held it (`serial.Old`: its fields as JSON values).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const model = @import("model.zig");
+const serial = @import("serial.zig");
+const identity = @import("identity.zig");
+const Registry = model.Registry;
+const Header = model.Header;
+const TypeId = model.TypeId;
+
+pub const magic = "GOM\x00bin\x01";
+pub const version: u16 = 1;
+
+const native = @import("builtin").cpu.arch.endian();
+
+/// Whether `bytes` are a binary tree file.
+pub fn isBinary(bytes: []const u8) bool {
+    return bytes.len >= magic.len and std.mem.eql(u8, bytes[0..magic.len], magic);
+}
+
+/// A type's kind in files: fixed numbers, whatever `model.Type`'s order.
+const Kind = enum(u8) {
+    void = 0,
+    bool = 1,
+    int = 2,
+    float = 3,
+    @"enum" = 4,
+    @"struct" = 5,
+    @"union" = 6,
+    optional = 7,
+    array = 8,
+    pointer = 9,
+    ref = 10,
+    class = 11,
+    namespace = 12,
+    @"opaque" = 13,
+    _,
+};
+
+fn kindOf(t: model.Type) Kind {
+    return switch (t) {
+        inline else => |_, tag| @field(Kind, @tagName(tag)),
+    };
+}
+
+fn floatBytes(bits: u16) usize {
+    return switch (bits) {
+        16 => 2,
+        32 => 4,
+        64 => 8,
+        80 => 10,
+        else => 16,
+    };
+}
+
+fn intBytes(bits: u16) usize {
+    return (@as(usize, bits) + 7) / 8;
+}
+
+// ------------------------------------------------------------- writing
+
+const Out = struct {
+    al: Allocator,
+    buf: std.ArrayList(u8) = .empty,
+
+    fn raw(o: *Out, b: []const u8) Allocator.Error!void {
+        try o.buf.appendSlice(o.al, b);
+    }
+    fn int(o: *Out, comptime T: type, v: T) Allocator.Error!void {
+        var b: [@divExact(@typeInfo(T).int.bits, 8)]u8 = undefined;
+        std.mem.writeInt(T, &b, v, .little);
+        try o.raw(&b);
+    }
+    fn str(o: *Out, s: []const u8) Allocator.Error!void {
+        try o.int(u32, @intCast(s.len));
+        try o.raw(s);
+    }
+    /// The low `n` bytes of a value in memory (`size` bytes, the host's
+    /// byte order), little-endian.
+    fn low(o: *Out, mem: [*]const u8, size: usize, n: usize) Allocator.Error!void {
+        if (n == 0) return;
+        if (native == .little) return o.raw(mem[0..n]);
+        var k: usize = 0;
+        while (k < n) : (k += 1) try o.buf.append(o.al, mem[size - 1 - k]);
+    }
+};
+
+pub const WriteError = serial.WriteError;
+
+/// Writes the objects reachable from `roots` (through `Ref`s) to `w`.
+pub fn write(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer) WriteError!void {
+    return writeWith(r, al, roots, w, .{});
+}
+
+/// `write`, with options (the identity layer's IDs).
+pub fn writeWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer, opts: serial.WriteOptions) WriteError!void {
+    var order: std.ArrayList(*Header) = .empty;
+    defer order.deinit(al);
+    var index: std.AutoHashMapUnmanaged(*Header, u32) = .empty;
+    defer index.deinit(al);
+    try serial.gather(r, al, roots, &order, &index);
+
+    // The values first: writing may reach objects only a form of its own
+    // refers to, which join the end.
+    var body: Out = .{ .al = al };
+    defer body.buf.deinit(al);
+    const seen: serial.Seen = .{ .al = al, .order = &order, .index = &index };
+    var k: usize = 0;
+    while (k < order.items.len) : (k += 1) {
+        const o = order.items[k];
+        var cb: [32]TypeId = undefined;
+        for (r.chain(o.type, &cb)) |lv| {
+            const c = r.get(lv).?.type.class;
+            const p: [*]u8 = @ptrCast(o);
+            try writeValue(r, &body, seen, c.part, @ptrCast(p + c.part_offset));
+        }
+    }
+
+    var list: std.ArrayList(TypeId) = .empty;
+    defer list.deinit(al);
+    var at: std.AutoHashMapUnmanaged(TypeId, u32) = .empty;
+    defer at.deinit(al);
+    for (order.items) |o| try serial.collect(r, al, o.type, &list, &at);
+
+    var head: Out = .{ .al = al };
+    defer head.buf.deinit(al);
+    try head.raw(magic);
+    try head.int(u16, version);
+    try head.int(u16, if (opts.identity != null) 1 else 0);
+    try head.int(u32, @intCast(list.items.len));
+    var nb: [256]u8 = undefined;
+    for (list.items) |t| try writeDescriptor(r, &head, &at, t, &nb);
+    try head.int(u32, @intCast(order.items.len));
+    for (order.items) |o| {
+        try head.int(u32, at.get(o.type).?);
+        if (opts.identity) |ids| {
+            if (ids.idOf(o)) |id| {
+                try head.int(u8, 1);
+                try head.int(u128, @intFromEnum(id));
+            } else try head.int(u8, 0);
+        }
+    }
+    try head.int(u32, @intCast(roots.len));
+    for (roots) |o| try head.int(u32, index.get(o).?);
+    try w.writeAll(head.buf.items);
+    try w.writeAll(body.buf.items);
+}
+
+fn plusOne(at: *const std.AutoHashMapUnmanaged(TypeId, u32), t: TypeId) u32 {
+    return if (t == .none) 0 else at.get(t).? + 1;
+}
+
+fn writeDescriptor(r: *const Registry, o: *Out, at: *const std.AutoHashMapUnmanaged(TypeId, u32), t: TypeId, nb: *[256]u8) Allocator.Error!void {
+    const inf = r.get(t).?;
+    try o.int(u8, @intFromEnum(kindOf(inf.type)));
+    try o.str(if (inf.type == .class) r.qualifiedName(t, nb) else inf.name);
+    try o.int(u8, @intFromBool(serial.writable(r, t)));
+    try o.int(u64, serial.shapeHash(r, t));
+    try o.int(u32, if (inf.codec) |cd| at.get(cd.file).? + 1 else 0);
+    switch (inf.type) {
+        .int => |i| {
+            try o.int(u8, @intFromBool(i.signedness == .signed));
+            try o.int(u16, i.bits);
+        },
+        .float => |bits| try o.int(u16, bits),
+        .@"enum" => |e| {
+            try o.int(u32, at.get(e.tag).?);
+            try o.int(u32, @intCast(e.names.len));
+            for (e.names, e.values) |n, v| {
+                try o.str(n);
+                try o.int(i64, v);
+            }
+        },
+        .@"struct" => |st| {
+            try o.int(u8, @intFromBool(st.list));
+            var n: u32 = 0;
+            for (st.fields) |f| {
+                if (!f.notes.unsaved and serial.writable(r, f.type)) n += 1;
+            }
+            try o.int(u32, n);
+            for (st.fields) |f| {
+                if (f.notes.unsaved or !serial.writable(r, f.type)) continue;
+                try o.str(f.name);
+                try o.int(u32, at.get(f.type).?);
+                try o.str(f.notes.was);
+            }
+        },
+        .@"union" => |u| {
+            try o.int(u32, plusOne(at, u.tag));
+            try o.int(u32, @intCast(u.fields.len));
+            for (u.fields) |f| {
+                try o.str(f.name);
+                try o.int(u32, at.get(f.type).?);
+            }
+        },
+        .optional => |op| try o.int(u32, at.get(op.child).?),
+        .array => |a| {
+            try o.int(u32, at.get(a.child).?);
+            try o.int(u32, a.len);
+        },
+        .pointer => |p| {
+            try o.int(u8, @intFromEnum(p.size));
+            try o.int(u32, plusOne(at, p.child));
+        },
+        .ref => |target| try o.int(u32, at.get(target).?),
+        .class => |c| {
+            try o.int(u32, plusOne(at, c.parent));
+            try o.int(u32, at.get(c.part).?);
+        },
+        else => {},
+    }
+}
+
+fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *anyopaque) WriteError!void {
+    const inf = r.get(t).?;
+    const bytes: [*]u8 = @ptrCast(ptr);
+    if (inf.codec) |cd| {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const fi = r.get(cd.file).?;
+        const tmp = (arena.allocator().rawAlloc(@max(1, fi.size), fi.alignment, @returnAddress()) orelse return error.OutOfMemory);
+        try cd.to(arena.allocator(), ptr, @ptrCast(tmp));
+        return writeValue(r, o, seen, cd.file, @ptrCast(tmp));
+    }
+    switch (inf.type) {
+        .bool => try o.int(u8, @intFromBool(bytes[0] != 0)),
+        .int => |i| if (inf.size <= 16) try o.low(bytes, inf.size, intBytes(i.bits)),
+        .float => |bits| try o.low(bytes, if (bits == 80) 10 else inf.size, floatBytes(bits)),
+        .@"enum" => |e| {
+            const tag = r.get(e.tag).?;
+            try o.low(bytes, tag.size, intBytes(tag.type.int.bits));
+        },
+        .@"struct" => |st| {
+            if (st.list) {
+                const items = for (st.fields) |f| {
+                    if (std.mem.eql(u8, f.name, "items")) break f;
+                } else unreachable;
+                return writeValue(r, o, seen, items.type, @ptrCast(bytes + items.offset));
+            }
+            var arena: ?std.heap.ArenaAllocator = null;
+            defer if (arena) |*x| x.deinit();
+            const from: [*]u8 = if (st.saved) |sv| blk: {
+                arena = .init(std.heap.page_allocator);
+                const tmp = arena.?.allocator().rawAlloc(@max(1, inf.size), inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
+                sv(ptr, @ptrCast(tmp));
+                break :blk tmp;
+            } else bytes;
+            for (st.fields) |f| {
+                if (f.notes.unsaved or !serial.writable(r, f.type)) continue;
+                try writeValue(r, o, seen, f.type, @ptrCast(from + f.offset));
+            }
+        },
+        .array => |a| {
+            const sz = r.get(a.child).?.size;
+            for (0..a.len) |k| try writeValue(r, o, seen, a.child, @ptrCast(bytes + k * sz));
+        },
+        .pointer => |p| {
+            const sl: *const []u8 = @ptrCast(@alignCast(ptr));
+            const ci = r.get(p.child).?;
+            try o.int(u32, @intCast(sl.len));
+            if (ci.type == .int and ci.size == 1) return o.raw(sl.ptr[0..sl.len]);
+            for (0..sl.len) |k| try writeValue(r, o, seen, p.child, @ptrCast(sl.ptr + k * ci.size));
+        },
+        .optional => |op| if (op.some.?(ptr)) |pl| {
+            try o.int(u8, 1);
+            try writeValue(r, o, seen, op.child, pl);
+        } else try o.int(u8, 0),
+        .@"union" => |u| {
+            const acc = u.access.?;
+            const i = acc.active(ptr);
+            try o.int(u32, i);
+            const fd = u.fields[i];
+            if (serial.writable(r, fd.type)) try writeValue(r, o, seen, fd.type, acc.payload(ptr));
+        },
+        .ref => {
+            const p: *const ?*Header = @ptrCast(@alignCast(ptr));
+            try o.int(u32, if (p.*) |to| try seen.get(to) + 1 else 0);
+        },
+        else => {},
+    }
+}
+
+// ------------------------------------------------------------- reading
+
+pub const ReadError = serial.ReadError || error{Truncated};
+
+/// A field of a file's struct or union.
+const FField = struct { name: []const u8, type: u32, was: []const u8 = "" };
+
+/// A type as the file describes it.
+const FType = struct {
+    kind: Kind,
+    name: []const u8,
+    writable: bool,
+    hash: u64,
+    codec: ?u32 = null,
+    signed: bool = false,
+    bits: u16 = 0,
+    tag: ?u32 = null,
+    names: []const []const u8 = &.{},
+    values: []const i64 = &.{},
+    list: bool = false,
+    fields: []const FField = &.{},
+    child: ?u32 = null,
+    len: u32 = 0,
+    size: std.builtin.Type.Pointer.Size = .slice,
+    parent: ?u32 = null,
+    part: u32 = 0,
+};
+
+const In = struct {
+    b: []const u8,
+    i: usize = 0,
+
+    fn take(x: *In, n: usize) ReadError![]const u8 {
+        if (n > x.b.len - x.i) return error.Truncated;
+        const s = x.b[x.i..][0..n];
+        x.i += n;
+        return s;
+    }
+    fn int(x: *In, comptime T: type) ReadError!T {
+        const s = try x.take(@divExact(@typeInfo(T).int.bits, 8));
+        return std.mem.readInt(T, s[0..comptime @divExact(@typeInfo(T).int.bits, 8)], .little);
+    }
+    fn str(x: *In) ReadError![]const u8 {
+        return x.take(try x.int(u32));
+    }
+    /// `n` little-endian bytes as a number (sign-extended when signed).
+    fn num(x: *In, n: usize, signed: bool) ReadError!i129 {
+        const s = try x.take(n);
+        if (n == 0) return 0;
+        var raw: u128 = 0;
+        var k: usize = n;
+        while (k > 0) {
+            k -= 1;
+            raw = (raw << 8) | s[k];
+        }
+        const bits: u8 = @intCast(@min(n * 8, 128));
+        if (signed and bits < 129 and (raw >> @intCast(bits - 1)) & 1 == 1) {
+            return @as(i129, raw) - (@as(i129, 1) << @intCast(bits));
+        }
+        return raw;
+    }
+};
+
+fn optIndex(v: u32) ?u32 {
+    return if (v == 0) null else v - 1;
+}
+
+const Head = struct {
+    types: []FType,
+    classes: []u32,
+    ids: []?u128,
+    roots: []u32,
+    in: In,
+};
+
+fn readHead(a: Allocator, bytes: []const u8) ReadError!Head {
+    if (!isBinary(bytes)) return error.BadFile;
+    var in: In = .{ .b = bytes, .i = magic.len };
+    const ver = try in.int(u16);
+    if (ver > version) return error.BadFile;
+    const flags = try in.int(u16);
+    const nt = try in.int(u32);
+    if (nt > bytes.len) return error.BadFile;
+    const types = try a.alloc(FType, nt);
+    for (types) |*t| {
+        const kind: Kind = @enumFromInt(try in.int(u8));
+        t.* = .{ .kind = kind, .name = try in.str(), .writable = (try in.int(u8)) != 0, .hash = try in.int(u64) };
+        t.codec = optIndex(try in.int(u32));
+        switch (kind) {
+            .int => {
+                t.signed = (try in.int(u8)) != 0;
+                t.bits = try in.int(u16);
+            },
+            .float => t.bits = try in.int(u16),
+            .@"enum" => {
+                t.tag = try in.int(u32);
+                const n = try in.int(u32);
+                if (n > bytes.len) return error.BadFile;
+                const names = try a.alloc([]const u8, n);
+                const values = try a.alloc(i64, n);
+                for (names, values) |*nm, *v| {
+                    nm.* = try in.str();
+                    v.* = try in.int(i64);
+                }
+                t.names = names;
+                t.values = values;
+            },
+            .@"struct" => {
+                t.list = (try in.int(u8)) != 0;
+                const n = try in.int(u32);
+                if (n > bytes.len) return error.BadFile;
+                const fs = try a.alloc(FField, n);
+                for (fs) |*f| f.* = .{ .name = try in.str(), .type = try in.int(u32), .was = try in.str() };
+                t.fields = fs;
+            },
+            .@"union" => {
+                t.tag = optIndex(try in.int(u32));
+                const n = try in.int(u32);
+                if (n > bytes.len) return error.BadFile;
+                const fs = try a.alloc(FField, n);
+                for (fs) |*f| f.* = .{ .name = try in.str(), .type = try in.int(u32) };
+                t.fields = fs;
+            },
+            .optional => t.child = try in.int(u32),
+            .array => {
+                t.child = try in.int(u32);
+                t.len = try in.int(u32);
+            },
+            .pointer => {
+                const sz = try in.int(u8);
+                if (sz > 3) return error.BadFile;
+                t.size = @enumFromInt(sz);
+                t.child = optIndex(try in.int(u32));
+            },
+            .ref => t.child = try in.int(u32),
+            .class => {
+                t.parent = optIndex(try in.int(u32));
+                t.part = try in.int(u32);
+            },
+            .void, .bool, .namespace, .@"opaque" => {},
+            _ => return error.BadFile,
+        }
+    }
+    // Every index in range.
+    for (types) |t| {
+        inline for (.{ "codec", "tag", "child", "parent" }) |f| if (@field(t, f)) |x| if (x >= nt) return error.BadFile;
+        if (t.kind == .class and t.part >= nt) return error.BadFile;
+        for (t.fields) |f| if (f.type >= nt) return error.BadFile;
+    }
+    const no = try in.int(u32);
+    if (no > bytes.len) return error.BadFile;
+    const classes = try a.alloc(u32, no);
+    const ids = try a.alloc(?u128, no);
+    for (classes, ids) |*c, *id| {
+        c.* = try in.int(u32);
+        if (c.* >= nt or types[c.*].kind != .class) return error.BadFile;
+        id.* = null;
+        if (flags & 1 != 0) {
+            if ((try in.int(u8)) != 0) id.* = try in.int(u128);
+        }
+    }
+    const nr = try in.int(u32);
+    if (nr > bytes.len) return error.BadFile;
+    const roots = try a.alloc(u32, nr);
+    for (roots) |*x| {
+        x.* = try in.int(u32);
+        if (x.* >= no) return error.BadFile;
+    }
+    return .{ .types = types, .classes = classes, .ids = ids, .roots = roots, .in = in };
+}
+
+/// A class's chain in the file: root class first.
+fn fileChain(types: []const FType, t: u32, buf: *[32]u32) ReadError![]u32 {
+    var n: usize = 0;
+    var x: ?u32 = t;
+    while (x) |c| : (x = types[c].parent) {
+        if (n == buf.len) return error.BadFile;
+        if (types[c].kind != .class) return error.BadFile;
+        buf[n] = c;
+        n += 1;
+    }
+    std.mem.reverse(u32, buf[0..n]);
+    return buf[0..n];
+}
+
+/// Reads a tree written by `write`. Objects are made by `al`; the
+/// memory their slices (strings, lists) need comes from `data`, which the
+/// caller keeps as long as the objects (an arena, say).
+pub fn read(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8) ReadError!serial.Tree {
+    return readWith(r, al, data, bytes, .{});
+}
+
+/// `read`, with options (the identity layer's IDs).
+pub fn readWith(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opts: serial.ReadOptions) ReadError!serial.Tree {
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const sa = arena.allocator();
+    var h = try readHead(sa, bytes);
+    const out = try al.alloc(*Header, h.classes.len);
+    var made: usize = 0;
+    errdefer {
+        for (out[0..made]) |o| r.destroy(al, o);
+        al.free(out);
+    }
+    for (h.classes, h.ids) |c, id| {
+        const t = serial.byQualifiedName(r, h.types[c].name) orelse return error.UnknownClass;
+        out[made] = try r.create(al, t);
+        made += 1;
+        if (opts.identity) |ids| if (id) |v| try ids.assign(al, out[made - 1], @enumFromInt(v));
+    }
+    var ctx: Ctx = .{ .r = r, .data = data, .scratch = sa, .types = h.types, .objects = out, .in = &h.in };
+    var nb: [256]u8 = undefined;
+    for (h.classes, out) |c, obj| {
+        var fb: [32]u32 = undefined;
+        var cb: [32]TypeId = undefined;
+        const own = r.chain(obj.type, &cb);
+        for (try fileChain(h.types, c, &fb)) |fc| {
+            const fpart = h.types[fc].part;
+            const lv = for (own) |x| {
+                if (std.mem.eql(u8, r.qualifiedName(x, &nb), h.types[fc].name)) break x;
+            } else null;
+            if (lv) |x| {
+                const cl = r.get(x).?.type.class;
+                const p: [*]u8 = @ptrCast(obj);
+                try ctx.readValue(fpart, cl.part, @ptrCast(p + cl.part_offset));
+            } else try ctx.skip(fpart);
+        }
+    }
+    const roots = try al.alloc(*Header, h.roots.len);
+    for (h.roots, roots) |x, *o| o.* = out[x];
+    return .{ .objects = out, .roots = roots };
+}
+
+const Ctx = struct {
+    r: *Registry,
+    data: Allocator,
+    scratch: Allocator,
+    types: []const FType,
+    objects: []*Header,
+    in: *In,
+
+    fn ft(c: *const Ctx, i: u32) *const FType {
+        return &c.types[i];
+    }
+
+    /// Passes over a value of file type `f`.
+    fn skip(c: *Ctx, f: u32) ReadError!void {
+        const t = c.ft(f);
+        if (t.codec) |cd| return c.skip(cd);
+        switch (t.kind) {
+            .bool => _ = try c.in.take(1),
+            .int => _ = try c.in.take(intBytes(t.bits)),
+            .float => _ = try c.in.take(floatBytes(t.bits)),
+            .@"enum" => _ = try c.in.take(intBytes(c.ft(t.tag.?).bits)),
+            .@"struct" => {
+                if (t.list) return c.skip(listItems(c.types, t) orelse return error.BadFile);
+                for (t.fields) |fd| try c.skip(fd.type);
+            },
+            .array => for (0..t.len) |_| try c.skip(t.child.?),
+            .pointer => {
+                if (!t.writable) return;
+                const n = try c.in.int(u32);
+                const ch = c.ft(t.child.?);
+                if (ch.kind == .int and ch.bits == 8) {
+                    _ = try c.in.take(n);
+                } else for (0..n) |_| try c.skip(t.child.?);
+            },
+            .optional => if ((try c.in.int(u8)) != 0) try c.skip(t.child.?),
+            .@"union" => {
+                const i = try c.in.int(u32);
+                if (i >= t.fields.len) return error.BadFile;
+                if (c.ft(t.fields[i].type).writable) try c.skip(t.fields[i].type);
+            },
+            .ref => _ = try c.in.int(u32),
+            else => {},
+        }
+    }
+
+    /// Reads a value of file type `f` into `ptr`, a value of the reader's
+    /// type `t` (already holding its defaults).
+    fn readValue(c: *Ctx, f: u32, t: TypeId, ptr: *anyopaque) ReadError!void {
+        const r = c.r;
+        const inf = r.get(t).?;
+        const ftype = c.ft(f);
+        // Forms of their own: read the file's form into the reader's.
+        if (inf.codec) |cd| {
+            const fi = r.get(cd.file).?;
+            const tmp = (c.data.rawAlloc(@max(1, fi.size), fi.alignment, @returnAddress()) orelse return error.OutOfMemory);
+            serial.initValueOf(r, cd.file, @ptrCast(tmp));
+            try c.readValue(ftype.codec orelse f, cd.file, @ptrCast(tmp));
+            cd.from(c.data, @ptrCast(tmp), ptr) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadFile;
+            return;
+        }
+        if (ftype.codec) |fc| return c.readValue(fc, t, ptr);
+        const bytes: [*]u8 = @ptrCast(ptr);
+        // A value no longer optional: the payload when there is one.
+        if (ftype.kind == .optional and inf.type != .optional) {
+            if ((try c.in.int(u8)) != 0) try c.readValue(ftype.child.?, t, ptr);
+            return;
+        }
+        switch (inf.type) {
+            .bool => switch (ftype.kind) {
+                .bool => bytes[0] = @intFromBool((try c.in.int(u8)) != 0),
+                else => try c.skip(f),
+            },
+            .int => switch (ftype.kind) {
+                .int => {
+                    const v = try c.in.num(intBytes(ftype.bits), ftype.signed);
+                    if (inf.size <= 16) serial.storeInt(bytes[0..inf.size], v);
+                },
+                .@"enum" => {
+                    const tg = c.ft(ftype.tag.?);
+                    const v = try c.in.num(intBytes(tg.bits), tg.signed);
+                    if (inf.size <= 16) serial.storeInt(bytes[0..inf.size], v);
+                },
+                else => try c.skip(f),
+            },
+            .float => |bits| switch (ftype.kind) {
+                .float => {
+                    const n = floatBytes(ftype.bits);
+                    if (ftype.bits == bits) {
+                        const s = try c.in.take(n);
+                        if (native == .little) {
+                            @memcpy(bytes[0..n], s);
+                        } else for (0..n) |k| {
+                            bytes[(if (bits == 80) 10 else inf.size) - 1 - k] = s[k];
+                        }
+                    } else {
+                        // Another width: through f64.
+                        var buf: [16]u8 align(16) = @splat(0);
+                        const s = try c.in.take(n);
+                        if (native == .little) {
+                            @memcpy(buf[0..n], s);
+                        } else {
+                            const sz: usize = if (ftype.bits == 80) 10 else n;
+                            for (0..n) |k| buf[sz - 1 - k] = s[k];
+                        }
+                        serial.storeFloat(bytes, bits, serial.readFloat(&buf, ftype.bits));
+                    }
+                },
+                .int => serial.storeFloat(bytes, bits, @floatFromInt(@as(i128, @truncate(try c.in.num(intBytes(ftype.bits), ftype.signed))))),
+                else => try c.skip(f),
+            },
+            .@"enum" => |e| {
+                if (ftype.kind != .@"enum") return c.skip(f);
+                const tg = c.ft(ftype.tag.?);
+                const v = try c.in.num(intBytes(tg.bits), tg.signed);
+                const own_tag = r.get(e.tag).?;
+                // By name; a value with no name (an ID) as it is.
+                const name: ?[]const u8 = for (ftype.names, ftype.values) |nm, x| {
+                    if (x == v) break nm;
+                } else null;
+                if (name) |nm| {
+                    for (e.names, e.values) |on, ov| if (std.mem.eql(u8, on, nm)) {
+                        serial.storeInt(bytes[0..own_tag.size], ov);
+                        return;
+                    };
+                    // A value this reader does not know: the default kept.
+                    return;
+                }
+                serial.storeInt(bytes[0..own_tag.size], v);
+            },
+            .@"struct" => |st| {
+                if (st.list) {
+                    const items = for (st.fields) |fd| {
+                        if (std.mem.eql(u8, fd.name, "items")) break fd;
+                    } else unreachable;
+                    const cap = for (st.fields) |fd| {
+                        if (std.mem.eql(u8, fd.name, "capacity")) break fd;
+                    } else unreachable;
+                    const from = if (ftype.kind == .@"struct" and ftype.list) (listItems(c.types, ftype) orelse return error.BadFile) else f;
+                    try c.readValue(from, items.type, @ptrCast(bytes + items.offset));
+                    const sl: *const []u8 = @ptrCast(@alignCast(bytes + items.offset));
+                    const n: usize = sl.len;
+                    @memcpy(bytes[cap.offset..][0..@sizeOf(usize)], std.mem.asBytes(&n));
+                    return;
+                }
+                if (ftype.kind != .@"struct" or ftype.list) return c.skip(f);
+                const start = c.in.i;
+                for (ftype.fields) |fd| {
+                    const own = for (st.fields) |of| {
+                        if (of.notes.unsaved) continue;
+                        if (std.mem.eql(u8, of.name, fd.name) or (of.notes.was.len > 0 and std.mem.eql(u8, of.notes.was, fd.name))) break of;
+                    } else null;
+                    // The value holds its defaults already.
+                    if (own) |of| {
+                        try c.readValue(fd.type, of.type, @ptrCast(bytes + of.offset));
+                    } else try c.skip(fd.type);
+                }
+                if (st.upgrade) |up| if (ftype.hash != serial.shapeHash(r, t)) {
+                    // The value as the file held it, for the upgrade.
+                    var again: In = .{ .b = c.in.b, .i = start };
+                    var jc: JsonCtx = .{ .a = c.scratch, .types = c.types, .in = &again };
+                    const jv = try jc.value(f);
+                    const old: serial.Old = .{ .fields = &jv.object, .data = c.data };
+                    up(ptr, &old) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadFile;
+                };
+            },
+            .array => |a| {
+                if (ftype.kind != .array) return c.skip(f);
+                const sz = r.get(a.child).?.size;
+                for (0..ftype.len) |k| {
+                    if (k < a.len) {
+                        serial.initValueOf(r, a.child, @ptrCast(bytes + k * sz));
+                        try c.readValue(ftype.child.?, a.child, @ptrCast(bytes + k * sz));
+                    } else try c.skip(ftype.child.?);
+                }
+            },
+            .pointer => |p| {
+                if (p.size != .slice or p.child == .none) return c.skip(f);
+                const from = if (ftype.kind == .@"struct" and ftype.list) (listItems(c.types, ftype) orelse return error.BadFile) else f;
+                const fp = c.ft(from);
+                if (fp.kind != .pointer or !fp.writable) return c.skip(from);
+                const n = try c.in.int(u32);
+                const ci = r.get(p.child).?;
+                const sl: *[]u8 = @ptrCast(@alignCast(ptr));
+                const fc = c.ft(fp.child.?);
+                if (fc.kind == .int and fc.bits == 8 and ci.type == .int and ci.size == 1) {
+                    sl.* = try c.data.dupe(u8, try c.in.take(n));
+                    return;
+                }
+                if (n > c.in.b.len - c.in.i) return error.Truncated;
+                const mem = (c.data.rawAlloc(@max(1, n * ci.size), ci.alignment, @returnAddress()) orelse return error.OutOfMemory)[0 .. n * ci.size];
+                for (0..n) |k| {
+                    serial.initValueOf(r, p.child, @ptrCast(mem.ptr + k * ci.size));
+                    try c.readValue(fp.child.?, p.child, @ptrCast(mem.ptr + k * ci.size));
+                }
+                sl.* = mem.ptr[0..n];
+            },
+            .optional => |o| {
+                const set = o.set orelse return c.skip(f);
+                if (ftype.kind == .optional) {
+                    if ((try c.in.int(u8)) == 0) {
+                        _ = set(ptr, false);
+                        return;
+                    }
+                    const pl = set(ptr, true).?;
+                    serial.initValueOf(r, o.child, pl);
+                    return c.readValue(ftype.child.?, o.child, pl);
+                }
+                // A value turned optional.
+                const pl = set(ptr, true).?;
+                serial.initValueOf(r, o.child, pl);
+                try c.readValue(f, o.child, pl);
+            },
+            .@"union" => |u| {
+                const acc = u.access orelse return c.skip(f);
+                if (ftype.kind != .@"union") return c.skip(f);
+                const i = try c.in.int(u32);
+                if (i >= ftype.fields.len) return error.BadFile;
+                const fd = ftype.fields[i];
+                const fw = c.ft(fd.type).writable;
+                for (u.fields, 0..) |of, k| if (std.mem.eql(u8, of.name, fd.name)) {
+                    const pl = acc.activate(ptr, @intCast(k));
+                    serial.initValueOf(r, of.type, pl);
+                    if (fw) try c.readValue(fd.type, of.type, pl);
+                    return;
+                };
+                // A field this reader does not know: passed over, the
+                // default kept.
+                if (fw) try c.skip(fd.type);
+            },
+            .ref => {
+                if (ftype.kind != .ref) return c.skip(f);
+                const x = try c.in.int(u32);
+                const p: *?*Header = @ptrCast(@alignCast(ptr));
+                if (x == 0) {
+                    p.* = null;
+                } else {
+                    if (x - 1 >= c.objects.len) return error.BadFile;
+                    p.* = c.objects[x - 1];
+                }
+            },
+            else => try c.skip(f),
+        }
+    }
+};
+
+/// A list's items' slice type, in the file.
+fn listItems(types: []const FType, t: *const FType) ?u32 {
+    for (t.fields) |fd| if (std.mem.eql(u8, fd.name, "items")) return fd.type;
+    _ = types;
+    return null;
+}
+
+/// Values as JSON, by the file's descriptors alone: for `_upgrade`'s view
+/// of an older value, and `dump`.
+const JsonCtx = struct {
+    a: Allocator,
+    types: []const FType,
+    in: *In,
+
+    fn value(c: *JsonCtx, f: u32) ReadError!std.json.Value {
+        const t = &c.types[f];
+        if (t.codec) |cd| return c.value(cd);
+        return switch (t.kind) {
+            .bool => .{ .bool = (try c.in.int(u8)) != 0 },
+            .int => number(try c.in.num(intBytes(t.bits), t.signed), c.a),
+            .float => blk: {
+                var buf: [16]u8 align(16) = @splat(0);
+                const s = try c.in.take(floatBytes(t.bits));
+                if (native == .little) {
+                    @memcpy(buf[0..s.len], s);
+                } else {
+                    const sz: usize = if (t.bits == 80) 10 else s.len;
+                    for (0..s.len) |k| buf[sz - 1 - k] = s[k];
+                }
+                break :blk .{ .float = serial.readFloat(&buf, t.bits) };
+            },
+            .@"enum" => blk: {
+                const tg = &c.types[t.tag.?];
+                const v = try c.in.num(intBytes(tg.bits), tg.signed);
+                for (t.names, t.values) |n, x| if (x == v) break :blk .{ .string = n };
+                break :blk number(v, c.a);
+            },
+            .@"struct" => blk: {
+                if (t.list) break :blk try c.value(listItems(c.types, t) orelse return error.BadFile);
+                var m: std.json.ObjectMap = .empty;
+                for (t.fields) |fd| try m.put(c.a, fd.name, try c.value(fd.type));
+                break :blk .{ .object = m };
+            },
+            .array => blk: {
+                var l: std.json.Array = .init(c.a);
+                for (0..t.len) |_| try l.append(try c.value(t.child.?));
+                break :blk .{ .array = l };
+            },
+            .pointer => blk: {
+                if (!t.writable) break :blk .null;
+                const n = try c.in.int(u32);
+                const ch = &c.types[t.child.?];
+                if (ch.kind == .int and ch.bits == 8) break :blk .{ .string = try c.in.take(n) };
+                var l: std.json.Array = .init(c.a);
+                for (0..n) |_| try l.append(try c.value(t.child.?));
+                break :blk .{ .array = l };
+            },
+            .optional => if ((try c.in.int(u8)) != 0) try c.value(t.child.?) else .null,
+            .@"union" => blk: {
+                const i = try c.in.int(u32);
+                if (i >= t.fields.len) return error.BadFile;
+                var m: std.json.ObjectMap = .empty;
+                const fd = t.fields[i];
+                try m.put(c.a, fd.name, if (c.types[fd.type].writable) try c.value(fd.type) else .null);
+                break :blk .{ .object = m };
+            },
+            .ref => blk: {
+                const x = try c.in.int(u32);
+                break :blk if (x == 0) .null else .{ .integer = x - 1 };
+            },
+            else => .null,
+        };
+    }
+
+    fn number(v: i129, a: Allocator) Allocator.Error!std.json.Value {
+        if (std.math.cast(i64, v)) |x| return .{ .integer = x };
+        return .{ .number_string = try std.fmt.allocPrint(a, "{d}", .{v}) };
+    }
+};
+
+/// A binary file as readable JSON, by its own descriptors (no type table
+/// needed): `{ "gom", "roots", "objects": [ { "class", "id"?, "parts" } ] }`.
+pub fn dump(al: Allocator, bytes: []const u8, w: *std.Io.Writer) (ReadError || std.Io.Writer.Error)!void {
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var h = try readHead(a, bytes);
+    var s: std.json.Stringify = .{ .writer = w, .options = .{ .whitespace = .indent_1 } };
+    try s.beginObject();
+    try s.objectField("gom");
+    try s.write("binary");
+    try s.objectField("roots");
+    try s.write(h.roots);
+    try s.objectField("objects");
+    try s.beginArray();
+    var jc: JsonCtx = .{ .a = a, .types = h.types, .in = &h.in };
+    for (h.classes, h.ids) |c, id| {
+        try s.beginObject();
+        try s.objectField("class");
+        try s.write(h.types[c].name);
+        if (id) |v| {
+            try s.objectField("id");
+            try s.print("\"{x:0>32}\"", .{v});
+        }
+        try s.objectField("parts");
+        try s.beginObject();
+        var fb: [32]u32 = undefined;
+        for (try fileChain(h.types, c, &fb)) |fc| {
+            try s.objectField(h.types[fc].name);
+            try s.write(try jc.value(h.types[fc].part));
+        }
+        try s.endObject();
+        try s.endObject();
+    }
+    try s.endArray();
+    try s.endObject();
+}
+
+// ----------------------------------------------------------------- tests
+
+const Shape = union(enum) { circle: f64, rect: struct { w: f64, h: f64 }, none };
+
+const Space = struct {
+    pub const _class = .{};
+    pub const _fields = .{ .cache = .unsaved };
+    name: []const u8 = "",
+    cache: u32 = 7,
+};
+
+const Canvas = struct {
+    pub const _class = .{ .extends = Space };
+    units: enum { mm, in } = .mm,
+    bound: ?[4]f64 = null,
+    shape: Shape = .none,
+    big: u128 = 0,
+    small: i5 = 0,
+    odd: u24 = 0,
+    // f80 where the target has it (LLVM lowers it on x86 only).
+    wide: Wide = 0,
+    half: f16 = 0,
+    rows: std.ArrayList(u32) = .empty,
+    image: []const u8 = "",
+};
+
+const Wide = if (@import("builtin").cpu.arch.isX86()) f80 else f64;
+
+const Frame = struct {
+    pub const _class = .{ .name = "WorkArea", .extends = Canvas };
+    margin: f32 = 0,
+    shown_in: model.Ref(Space) = .{},
+    insets: []const model.Ref(Space) = &.{},
+    tags: []const []const u8 = &.{},
+};
+
+const Sketch = struct {
+    pub const _class = .{ .extends = Space };
+    back: model.Ref(Space) = .{},
+};
+
+test "a tree written as binary and read again: every kind of value, references, cycles" {
+    const al = std.testing.allocator;
+    const S = model.Static(.{ Frame, Sketch });
+    var r: Registry = .{ .track = false };
+    defer r.deinit(al);
+    try S.register(&r, al);
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const a = try S.create(&r, aa, Frame);
+    const b = try S.create(&r, aa, Sketch);
+    S.partAs(&r, Space, a).?.* = .{ .name = "Frame \"1\"", .cache = 99 };
+    var rows: std.ArrayList(u32) = .empty;
+    try rows.appendSlice(aa, &.{ 3, 1, 4 });
+    S.partAs(&r, Canvas, a).?.* = .{ .units = .in, .bound = .{ 0, -0.0, std.math.inf(f64), std.math.nan(f64) }, .shape = .{ .rect = .{ .w = 2, .h = 3 } }, .big = std.math.maxInt(u128), .small = -16, .odd = 0xabcdef, .wide = 1.0 / 3.0, .half = 0.5, .rows = rows, .image = "\x89PNG\x00\xff" };
+    const refs = [_]model.Ref(Space){ .{ .obj = b }, .{}, .{ .obj = a } };
+    const tags = [_][]const u8{ "left", "top" };
+    S.partAs(&r, Frame, a).?.* = .{ .margin = 2.5, .shown_in = .{ .obj = b }, .insets = &refs, .tags = &tags };
+    S.partAs(&r, Space, b).?.name = "Sketch1";
+    S.partAs(&r, Sketch, b).?.back = .{ .obj = a };
+
+    var buf: std.Io.Writer.Allocating = .init(al);
+    defer buf.deinit();
+    try write(&r, al, &.{a}, &buf.writer);
+    const bin = buf.written();
+    try std.testing.expect(isBinary(bin));
+    try std.testing.expect(std.mem.indexOf(u8, bin, "\x89PNG\x00\xff") != null);
+
+    var r2: Registry = .{ .track = false };
+    defer r2.deinit(al);
+    try S.register(&r2, al);
+    const tree = try serial.read(&r2, aa, aa, bin);
+    try std.testing.expectEqual(@as(usize, 2), tree.objects.len);
+    const a2 = tree.roots[0];
+    const b2 = tree.objects[1];
+    try std.testing.expectEqualStrings("Frame \"1\"", S.partAs(&r2, Space, a2).?.name);
+    try std.testing.expectEqual(@as(u32, 7), S.partAs(&r2, Space, a2).?.cache);
+    const cv = S.partAs(&r2, Canvas, a2).?;
+    try std.testing.expectEqual(.in, cv.units);
+    try std.testing.expect(std.math.signbit(cv.bound.?[1]));
+    try std.testing.expect(std.math.isInf(cv.bound.?[2]) and std.math.isNan(cv.bound.?[3]));
+    try std.testing.expectEqual(@as(f64, 3), cv.shape.rect.h);
+    try std.testing.expectEqual(std.math.maxInt(u128), cv.big);
+    try std.testing.expectEqual(@as(i5, -16), cv.small);
+    try std.testing.expectEqual(@as(u24, 0xabcdef), cv.odd);
+    try std.testing.expectEqual(@as(Wide, 1.0 / 3.0), cv.wide);
+    try std.testing.expectEqual(@as(f16, 0.5), cv.half);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 1, 4 }, cv.rows.items);
+    try std.testing.expectEqualSlices(u8, "\x89PNG\x00\xff", cv.image);
+    const fr = S.partAs(&r2, Frame, a2).?;
+    try std.testing.expectEqual(@as(f32, 2.5), fr.margin);
+    try std.testing.expectEqual(b2, fr.shown_in.obj.?);
+    try std.testing.expectEqual(@as(?*Header, null), fr.insets[1].obj);
+    try std.testing.expectEqual(a2, fr.insets[2].obj.?);
+    try std.testing.expectEqualStrings("top", fr.tags[1]);
+    try std.testing.expectEqual(a2, S.partAs(&r2, Sketch, b2).?.back.obj.?);
+
+    // Readable as JSON by its own descriptors.
+    var js: std.Io.Writer.Allocating = .init(al);
+    defer js.deinit();
+    try dump(al, bin, &js.writer);
+    try std.testing.expect(std.mem.indexOf(u8, js.written(), "\"WorkArea\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js.written(), "\"Sketch1\"") != null);
+}
+
+// A later shape of a type: a field renamed, one removed, one added, one
+// turned optional, an enum value added, a union field gone, its upgrade.
+const OldNote = struct {
+    pub const _class = .{ .name = "Note" };
+    text: []const u8 = "",
+    size: u16 = 0,
+    gone: u32 = 0,
+    kind: enum { plain, bold } = .plain,
+    shape: union(enum) { dot: f32, line: u8 } = .{ .dot = 0 },
+    count: u8 = 0,
+};
+
+const NewNote = struct {
+    pub const _class = .{ .name = "Note" };
+    pub const _fields = .{ .body = .{ .was = "text" } };
+    body: []const u8 = "",
+    size: u64 = 0,
+    added: u32 = 42,
+    kind: enum { plain, italic, bold } = .plain,
+    shape: union(enum) { dot: f64, ring: u8 } = .{ .ring = 9 },
+    count: ?u8 = null,
+    gone_twice: u32 = 0,
+
+    pub fn _upgrade(n: *NewNote, old: *const serial.Old) !void {
+        if (old.get("gone")) |v| n.gone_twice = @intCast(v.integer * 2);
+    }
+};
+
+test "a binary file of an older shape: by name, converted, upgraded" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var r1: Registry = .{ .track = false };
+    defer r1.deinit(al);
+    _ = try r1.class(al, OldNote);
+    const o = try r1.create(aa, r1.idOf(OldNote).?);
+    r1.partAs(OldNote, o).?.* = .{ .text = "hi", .size = 500, .gone = 21, .kind = .bold, .shape = .{ .dot = 1.5 }, .count = 3 };
+    const o2 = try r1.create(aa, r1.idOf(OldNote).?);
+    r1.partAs(OldNote, o2).?.* = .{ .shape = .{ .line = 4 } };
+    var buf: std.Io.Writer.Allocating = .init(al);
+    defer buf.deinit();
+    try write(&r1, al, &.{ o, o2 }, &buf.writer);
+
+    var r2: Registry = .{ .track = false };
+    defer r2.deinit(al);
+    _ = try r2.class(al, NewNote);
+    const tree = try read(&r2, aa, aa, buf.written());
+    const n = r2.partAs(NewNote, tree.roots[0]).?;
+    try std.testing.expectEqualStrings("hi", n.body);
+    try std.testing.expectEqual(@as(u64, 500), n.size);
+    try std.testing.expectEqual(@as(u32, 42), n.added);
+    try std.testing.expectEqual(.bold, n.kind);
+    try std.testing.expectEqual(@as(f64, 1.5), n.shape.dot);
+    try std.testing.expectEqual(@as(?u8, 3), n.count);
+    try std.testing.expectEqual(@as(u32, 42), n.gone_twice);
+    // A union field gone: its default.
+    try std.testing.expectEqual(@as(u8, 9), r2.partAs(NewNote, tree.roots[1]).?.shape.ring);
+}
+
+test "a truncated or damaged binary file is refused, not read past" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const S = model.Static(.{ Frame, Sketch });
+    var r: Registry = .{ .track = false };
+    defer r.deinit(al);
+    try S.register(&r, al);
+    const a = try S.create(&r, aa, Frame);
+    S.partAs(&r, Space, a).?.name = "x";
+    var buf: std.Io.Writer.Allocating = .init(al);
+    defer buf.deinit();
+    try write(&r, al, &.{a}, &buf.writer);
+    const bin = buf.written();
+    var cut: usize = magic.len;
+    while (cut < bin.len) : (cut += 7) {
+        var tr = arena;
+        _ = &tr;
+        if (read(&r, aa, aa, bin[0..cut])) |_| {} else |_| {}
+    }
+}

@@ -158,7 +158,7 @@ pub const Identity = struct {
             fn visit(c: *const @This(), v: Registry.Visit) bool {
                 const inf = c.r.get(v.type).?;
                 if (v.notes.id_of != .none and inf.size == 16) {
-                    const raw = std.mem.readInt(u128, @as(*const [16]u8, @ptrCast(v.ptr)), .little);
+                    const raw = @as(*align(1) const u128, @ptrCast(v.ptr)).*;
                     if (raw != 0) {
                         const id: Id = @enumFromInt(raw);
                         f(c.inner, v.notes.id_of, id, c.t.find(id));

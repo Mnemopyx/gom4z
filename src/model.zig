@@ -1068,10 +1068,9 @@ pub const Registry = struct {
 };
 
 fn readInt(p: *anyopaque, i: Int, size: u32) i128 {
-    var b: [16]u8 = @splat(0);
+    // In the host's byte order, its whole size.
     const src: [*]const u8 = @ptrCast(p);
-    @memcpy(b[0..size], src[0..size]);
-    const u = std.mem.readInt(u128, &b, .little);
+    const u = std.mem.readVarInt(u128, src[0..@min(size, 16)], @import("builtin").cpu.arch.endian());
     if (i.signedness == .unsigned or i.bits == 0 or i.bits >= 128) return @bitCast(u);
     const shift: u7 = @intCast(128 - @as(u8, @intCast(i.bits)));
     return @as(i128, @bitCast(u << shift)) >> shift;

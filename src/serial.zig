@@ -67,12 +67,44 @@ pub const ReadOptions = struct {
 };
 
 /// Writes the objects reachable from `roots` (through `Ref`s) to `w`.
-pub fn write(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer) WriteError!void {
-    return writeWith(r, al, roots, w, .{});
+/// As binary (`binary.zig`, Mnemopyx 2026-12-20: files are binary,
+/// JSON is the readable form).
+pub const write = binary.write;
+pub const writeWith = binary.writeWith;
+pub const binary = @import("binary.zig");
+
+/// The readable form: JSON.
+pub fn writeJson(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer) WriteError!void {
+    return writeJsonWith(r, al, roots, w, .{});
 }
 
-/// `write`, with options (the identity layer's IDs).
-pub fn writeWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer, opts: WriteOptions) WriteError!void {
+/// Every object reachable from `roots` through `Ref`s, each once,
+/// breadth-first (the roots first), and each one's place.
+pub fn gather(r: *const Registry, al: Allocator, roots: []const *Header, order: *std.ArrayList(*Header), index: *std.AutoHashMapUnmanaged(*Header, u32)) Allocator.Error!void {
+    for (roots) |o| try reach(r, al, o, order, index);
+    var i: usize = 0;
+    while (i < order.items.len) : (i += 1) {
+        const C = struct {
+            al: Allocator,
+            r: *const Registry,
+            order: *std.ArrayList(*Header),
+            index: *std.AutoHashMapUnmanaged(*Header, u32),
+            err: ?Allocator.Error = null,
+            fn f(c: *@This(), to: *Header) void {
+                if (c.err != null) return;
+                reach(c.r, c.al, to, c.order, c.index) catch |e| {
+                    c.err = e;
+                };
+            }
+        };
+        var c: C = .{ .al = al, .r = r, .order = order, .index = index };
+        r.eachRef(order.items[i], &c, C.f);
+        if (c.err) |e| return e;
+    }
+}
+
+/// `writeJson`, with options (the identity layer's IDs).
+pub fn writeJsonWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *std.Io.Writer, opts: WriteOptions) WriteError!void {
     var order: std.ArrayList(*Header) = .empty;
     defer order.deinit(al);
     var index: std.AutoHashMapUnmanaged(*Header, u32) = .empty;
@@ -260,7 +292,7 @@ fn writeTypes(r: *const Registry, al: Allocator, s: *std.json.Stringify, objects
     try s.endArray();
 }
 
-fn collect(r: *const Registry, al: Allocator, t: TypeId, list: *std.ArrayList(TypeId), at: *std.AutoHashMapUnmanaged(TypeId, u32)) Allocator.Error!void {
+pub fn collect(r: *const Registry, al: Allocator, t: TypeId, list: *std.ArrayList(TypeId), at: *std.AutoHashMapUnmanaged(TypeId, u32)) Allocator.Error!void {
     if (t == .none) return;
     const g = try at.getOrPut(al, t);
     if (g.found_existing) return;
@@ -354,7 +386,7 @@ fn shapeInto(r: *const Registry, t: TypeId, h: *std.hash.Wyhash, top: bool) void
     if (inf.codec) |cd| shapeInto(r, cd.file, h, false);
 }
 
-fn reach(r: *const Registry, al: Allocator, o: *Header, order: *std.ArrayList(*Header), index: *std.AutoHashMapUnmanaged(*Header, u32)) Allocator.Error!void {
+pub fn reach(r: *const Registry, al: Allocator, o: *Header, order: *std.ArrayList(*Header), index: *std.AutoHashMapUnmanaged(*Header, u32)) Allocator.Error!void {
     _ = r;
     const g = try index.getOrPut(al, o);
     if (g.found_existing) return;
@@ -363,7 +395,7 @@ fn reach(r: *const Registry, al: Allocator, o: *Header, order: *std.ArrayList(*H
 }
 
 /// Whether a value of `t` is written at all.
-fn writable(r: *const Registry, t: TypeId) bool {
+pub fn writable(r: *const Registry, t: TypeId) bool {
     return switch (r.get(t).?.type) {
         .void, .namespace, .@"opaque", .class => false,
         .pointer => |p| p.size == .slice and p.child != .none and writable(r, p.child),
@@ -377,12 +409,12 @@ fn writable(r: *const Registry, t: TypeId) bool {
 /// The objects written and to write: reached through the type table
 /// first; a reference found only while writing (inside a value saved in a
 /// form of its own: a codec) joins the end.
-const Seen = struct {
+pub const Seen = struct {
     al: Allocator,
     order: *std.ArrayList(*Header),
     index: *std.AutoHashMapUnmanaged(*Header, u32),
 
-    fn get(x: Seen, o: *Header) Allocator.Error!u32 {
+    pub fn get(x: Seen, o: *Header) Allocator.Error!u32 {
         const g = try x.index.getOrPut(x.al, o);
         if (!g.found_existing) {
             g.value_ptr.* = @intCast(x.order.items.len);
@@ -470,8 +502,10 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId
     }
 }
 
-fn loadInt(b: []const u8, i: model.Int) i129 {
-    const raw = std.mem.readVarInt(u128, b, .little);
+pub fn loadInt(b: []const u8, i: model.Int) i129 {
+    // The value in memory, in the host's byte order (its whole size: a
+    // u24 takes four bytes).
+    const raw = std.mem.readVarInt(u128, b, native);
     const bits: u8 = @intCast(@min(i.bits, 128));
     if (bits == 0) return 0;
     const masked: u128 = if (bits == 128) raw else raw & ((@as(u128, 1) << @intCast(bits)) - 1);
@@ -481,12 +515,15 @@ fn loadInt(b: []const u8, i: model.Int) i129 {
     return masked;
 }
 
-fn storeInt(b: []u8, v: i129) void {
+pub fn storeInt(b: []u8, v: i129) void {
     const raw: u128 = @truncate(@as(u129, @bitCast(v)));
     var buf: [16]u8 = undefined;
-    std.mem.writeInt(u128, &buf, raw, .little);
-    @memcpy(b, buf[0..b.len]);
+    std.mem.writeInt(u128, &buf, raw, native);
+    // Its low bytes, where the host keeps them.
+    if (native == .little) @memcpy(b, buf[0..b.len]) else @memcpy(b, buf[16 - b.len ..]);
 }
+
+const native = @import("builtin").cpu.arch.endian();
 
 fn writeInt(s: *std.json.Stringify, b: []const u8, i: model.Int) std.Io.Writer.Error!void {
     if (b.len > 16) return s.write(null);
@@ -527,7 +564,7 @@ fn writeBytes(s: *std.json.Stringify, b: []const u8) WriteError!void {
     try s.endObject();
 }
 
-fn readFloat(b: [*]const u8, bits: u16) f64 {
+pub fn readFloat(b: [*]const u8, bits: u16) f64 {
     return switch (bits) {
         16 => @floatCast(@as(*align(1) const f16, @ptrCast(b)).*),
         32 => @floatCast(@as(*align(1) const f32, @ptrCast(b)).*),
@@ -537,7 +574,7 @@ fn readFloat(b: [*]const u8, bits: u16) f64 {
     };
 }
 
-fn storeFloat(b: [*]u8, bits: u16, v: f64) void {
+pub fn storeFloat(b: [*]u8, bits: u16, v: f64) void {
     switch (bits) {
         16 => @as(*align(1) f16, @ptrCast(b)).* = @floatCast(v),
         32 => @as(*align(1) f32, @ptrCast(b)).* = @floatCast(v),
@@ -574,6 +611,10 @@ pub fn read(r: *Registry, al: Allocator, data: Allocator, text: []const u8) Read
 
 /// `read`, with options (the identity layer's IDs).
 pub fn readWith(r: *Registry, al: Allocator, data: Allocator, text: []const u8, opts: ReadOptions) ReadError!Tree {
+    if (binary.isBinary(text)) return binary.readWith(r, al, data, text, opts) catch |e| switch (e) {
+        error.Truncated => error.BadFile,
+        else => |x| x,
+    };
     var arena: std.heap.ArenaAllocator = .init(al);
     defer arena.deinit();
     const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{});
@@ -718,27 +759,7 @@ const Ctx = struct {
     /// A value about to be read: its type's defaults where it has them
     /// (fields the file lacks, or never saved, keep them), else zeros.
     fn initValue(c: Ctx, t: TypeId, ptr: *anyopaque) void {
-        const inf = c.r.get(t).?;
-        const bytes: [*]u8 = @ptrCast(ptr);
-        if (inf.type == .@"struct") {
-            const st = inf.type.@"struct";
-            if (st.defaults) |d| {
-                const src: [*]const u8 = @ptrCast(d);
-                @memcpy(bytes[0..inf.size], src[0..inf.size]);
-                return;
-            }
-            // Field by field: a field's own default, else its type's.
-            @memset(bytes[0..inf.size], 0);
-            for (st.fields) |f| {
-                const fs = c.r.get(f.type).?.size;
-                if (f.default) |d| {
-                    const src: [*]const u8 = @ptrCast(d);
-                    @memcpy(bytes[f.offset..][0..fs], src[0..fs]);
-                } else c.initValue(f.type, @ptrCast(bytes + f.offset));
-            }
-            return;
-        }
-        @memset(bytes[0..inf.size], 0);
+        initValueOf(c.r, t, ptr);
     }
 
     fn indexOf(c: Ctx, v: std.json.Value) ReadError!?usize {
@@ -890,6 +911,32 @@ const Ctx = struct {
     }
 };
 
+/// A value about to be read: its type's defaults where it has them
+/// (fields the file lacks, or never saved, keep them), else zeros.
+pub fn initValueOf(r: *const Registry, t: TypeId, ptr: *anyopaque) void {
+    const inf = r.get(t).?;
+    const bytes: [*]u8 = @ptrCast(ptr);
+    if (inf.type == .@"struct") {
+        const st = inf.type.@"struct";
+        if (st.defaults) |d| {
+            const src: [*]const u8 = @ptrCast(d);
+            @memcpy(bytes[0..inf.size], src[0..inf.size]);
+            return;
+        }
+        // Field by field: a field's own default, else its type's.
+        @memset(bytes[0..inf.size], 0);
+        for (st.fields) |f| {
+            const fs = r.get(f.type).?.size;
+            if (f.default) |d| {
+                const src: [*]const u8 = @ptrCast(d);
+                @memcpy(bytes[f.offset..][0..fs], src[0..fs]);
+            } else initValueOf(r, f.type, @ptrCast(bytes + f.offset));
+        }
+        return;
+    }
+    @memset(bytes[0..inf.size], 0);
+}
+
 // ----------------------------------------------------------------- tests
 
 const Shape = union(enum) { circle: f64, rect: struct { w: f64, h: f64 }, none };
@@ -945,7 +992,7 @@ test "a tree written and read again through the field tables" {
 
     var buf: std.Io.Writer.Allocating = .init(al);
     defer buf.deinit();
-    try write(&r, al, &.{a}, &buf.writer);
+    try writeJson(&r, al, &.{a}, &buf.writer);
     const text = buf.written();
     // The unsaved field is left out.
     try std.testing.expect(std.mem.indexOf(u8, text, "cache") == null);
@@ -1044,7 +1091,7 @@ test "lists saved as their items, types in a form of their own, defaults for wha
     try bk.index.map.put(a, 1, 10);
     var out: std.Io.Writer.Allocating = .init(al);
     defer out.deinit();
-    try write(&r, al, &.{b}, &out.writer);
+    try writeJson(&r, al, &.{b}, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "capacity") == null);
     var squeezed: std.ArrayList(u8) = .empty;
     defer squeezed.deinit(al);
@@ -1104,7 +1151,7 @@ test "objects referred to only inside a value saved in a form of its own are wri
     try bd.notes.list.append(a, .{ .obj = n });
     var out: std.Io.Writer.Allocating = .init(al);
     defer out.deinit();
-    try write(&r, al, &.{b}, &out.writer);
+    try writeJson(&r, al, &.{b}, &out.writer);
     const back = try read(&r, a, a, out.written());
     const nb = r.partAs(Board, back.roots[0]).?;
     try std.testing.expectEqual(@as(usize, 1), nb.notes.list.items.len);
@@ -1144,7 +1191,7 @@ test "a file carries its type descriptors: renamed fields, changed types and upg
     r1.partAs(OldNote, o).?.* = .{ .text = "hello", .size = 12, .colour = 3 };
     var buf: std.Io.Writer.Allocating = .init(al);
     defer buf.deinit();
-    try write(&r1, al, &.{o}, &buf.writer);
+    try writeJson(&r1, al, &.{o}, &buf.writer);
     // The descriptors: the class, its part's fields and their types.
     try std.testing.expect(std.mem.indexOf(u8, buf.written(), "\"types\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, buf.written(), "\"kind\": \"class\"") != null);
@@ -1175,7 +1222,7 @@ test "a file carries its type descriptors: renamed fields, changed types and upg
     var buf2: std.Io.Writer.Allocating = .init(al);
     defer buf2.deinit();
     n.content = .{ .text = "kept" };
-    try write(&r2, al, back.roots, &buf2.writer);
+    try writeJson(&r2, al, back.roots, &buf2.writer);
     const again = try read(&r2, al, arena.allocator(), buf2.written());
     defer again.deinit(&r2, al);
     try std.testing.expectEqualStrings("kept", r2.partAs(NewNote, again.roots[0]).?.content.text);
@@ -1209,7 +1256,7 @@ test "bytes that are not text, floats JSON has no number for, and what of a valu
     p.* = .{ .bytes = "\x89PNG\x00\xff", .scale = std.math.nan(f64), .lo = -std.math.inf(f64), .hi = std.math.inf(f64), .zero = -0.0, .cache = "made again" };
     var out: std.Io.Writer.Allocating = .init(al);
     defer out.deinit();
-    try write(&r, al, &.{o}, &out.writer);
+    try writeJson(&r, al, &.{o}, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "made again") == null);
     try std.testing.expectEqualStrings("made again", p.cache);
     const back = try read(&r, a, a, out.written());

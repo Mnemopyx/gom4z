@@ -43,6 +43,7 @@ test {
     _ = model;
     _ = layout;
     _ = serial;
+    _ = serial.binary;
     _ = identity;
     _ = uses;
     _ = txn;
