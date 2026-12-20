@@ -27,8 +27,10 @@
 //!   units with their 24 prefixes (`km`, `µm`, `ms`, …: prefixes apply
 //!   only to units marked SI, never by guessing: `mm` is a millimetre,
 //!   `min` a minute, `mil` a thousandth of an inch), inch, foot, yard,
-//!   mile, mil, microinch, degree, plus point, pica, percent, minute, hour
-//!   and `u` (a size a provider gives at conversion: a layout's pitch).
+//!   mile, mil, microinch, degree, plus point, pica, percent, minute and
+//!   hour. No unit's size depends on context (a layout's `u`, a font's em):
+//!   such a size is a value a formula reads (Mnemopyx, 2026-12-20:
+//!   "scaling is code").
 //! - **Saved** as the number and its unit's symbol (`Quantity.File`), so a
 //!   file names every unit it uses and another program reads it with no
 //!   table of ids.
@@ -36,7 +38,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const Error = error{ DimensionMismatch, UnknownUnit, BadNumber, NeedsContext, TooManyUnits, OutOfMemory };
+pub const Error = error{ DimensionMismatch, UnknownUnit, BadNumber, TooManyUnits, OutOfMemory };
 
 // ---------------------------------------------------------------- dimensions
 
@@ -241,8 +243,6 @@ pub const UnitDef = struct {
     si: bool = false,
     /// The interface it declares (nominal), if any.
     iface: ?Iface = null,
-    /// Its size is given by a provider when it is converted (`u`).
-    context: bool = false,
     /// A unit made from others (mm², mm/min): its factors; empty for a
     /// named unit.
     factors: []const Factor = &.{},
@@ -262,17 +262,16 @@ pub const mil: Unit = @enumFromInt(10);
 pub const uin: Unit = @enumFromInt(11);
 pub const pt: Unit = @enumFromInt(12);
 pub const pc: Unit = @enumFromInt(13);
-pub const u: Unit = @enumFromInt(14);
-pub const deg: Unit = @enumFromInt(15);
-pub const rad: Unit = @enumFromInt(16);
-pub const mrad: Unit = @enumFromInt(17);
-pub const urad: Unit = @enumFromInt(18);
-pub const percent: Unit = @enumFromInt(19);
-pub const g: Unit = @enumFromInt(20);
-pub const kg: Unit = @enumFromInt(21);
-pub const s: Unit = @enumFromInt(22);
-pub const min: Unit = @enumFromInt(23);
-pub const h: Unit = @enumFromInt(24);
+pub const deg: Unit = @enumFromInt(14);
+pub const rad: Unit = @enumFromInt(15);
+pub const mrad: Unit = @enumFromInt(16);
+pub const urad: Unit = @enumFromInt(17);
+pub const percent: Unit = @enumFromInt(18);
+pub const g: Unit = @enumFromInt(19);
+pub const kg: Unit = @enumFromInt(20);
+pub const s: Unit = @enumFromInt(21);
+pub const min: Unit = @enumFromInt(22);
+pub const h: Unit = @enumFromInt(23);
 /// Multiples of π radians: shown and typed as "π/2", "3π/4", "2π".
 pub const pirad: Unit = blk: {
     for (builtin_units, 0..) |d, i| if (std.mem.eql(u8, d.name, "pi radian")) break :blk @enumFromInt(i);
@@ -296,7 +295,6 @@ const builtin_units = [_]UnitDef{
     .{ .name = "microinch", .symbol = "µin", .aliases = &.{"uin"}, .dim = L, .factor = 0.0254e-6 },
     .{ .name = "point", .symbol = "pt", .dim = L, .factor = 0.0254 / 72.0 },
     .{ .name = "pica", .symbol = "pc", .dim = L, .factor = 0.0254 / 6.0 },
-    .{ .name = "u", .symbol = "u", .dim = L, .factor = std.math.nan(f64), .context = true },
     .{ .name = "degree", .symbol = "°", .aliases = &.{ "deg", "degree" }, .dim = .{ .angle = 1 }, .factor = pi / 180.0 },
     .{ .name = "radian", .symbol = "rad", .dim = .{ .angle = 1 }, .factor = 1, .si = true },
     .{ .name = "milliradian", .symbol = "mrad", .dim = .{ .angle = 1 }, .factor = 1e-3 },
@@ -405,8 +403,8 @@ fn lookupLocked(sym: []const u8) ?Unit {
 /// built-in ones that implement it, in table order.
 pub fn unitsOf(i: Iface, buf: []Unit) []Unit {
     var n: usize = 0;
-    for (builtin_units, 0..) |d, k| {
-        if (k == 0 or d.context or n == buf.len) continue;
+    for (builtin_units, 0..) |_, k| {
+        if (k == 0 or n == buf.len) continue;
         const x: Unit = @enumFromInt(k);
         if (x.implements(i)) {
             buf[n] = x;
@@ -512,7 +510,7 @@ fn combine(a: Unit, b: Unit, sign: i8, out: *std.ArrayList(Factor)) Error!f64 {
                 break;
             }
             const da = fa.unit.def();
-            if (da.dim.eql(db.dim) and da.offset == 0 and db.offset == 0 and !da.context and !db.context) {
+            if (da.dim.eql(db.dim) and da.offset == 0 and db.offset == 0) {
                 scale *= std.math.pow(f64, db.factor / da.factor, @floatFromInt(e));
                 fa.exp += e;
                 merged = true;
@@ -530,12 +528,6 @@ fn combine(a: Unit, b: Unit, sign: i8, out: *std.ArrayList(Factor)) Error!f64 {
 
 // ---------------------------------------------------------------- values
 
-/// What a unit needs from outside to be converted: `u`'s size.
-pub const Context = struct {
-    /// One `u` in metres, when there is one.
-    u: ?f64 = null,
-};
-
 /// A number and the unit it was given in.
 pub const Quantity = extern struct {
     v: f64,
@@ -549,28 +541,22 @@ pub const Quantity = extern struct {
     }
 
     /// Its size in coherent SI.
-    pub fn si(q: Quantity, ctx: Context) Error!f64 {
+    pub fn si(q: Quantity) Error!f64 {
         const d = q.unit.def();
-        const f = try factorIn(q.unit, ctx);
+        const f = try factorIn(q.unit);
         return q.v * f + d.offset;
     }
 
     /// The same quantity in `to` (`x -> in`).
     pub fn convert(q: Quantity, to: Unit) Error!Quantity {
-        return q.convertIn(to, .{});
-    }
-    pub fn convertIn(q: Quantity, to: Unit, ctx: Context) Error!Quantity {
         if (q.unit == to) return q;
         if (!q.dim().eql(to.dim())) return error.DimensionMismatch;
-        const x = try q.si(ctx);
-        return .{ .v = (x - to.def().offset) / try factorIn(to, ctx), .unit = to };
+        const x = try q.si();
+        return .{ .v = (x - to.def().offset) / try factorIn(to), .unit = to };
     }
     /// Its number in `to` (what geometry reads: `q.in(units.mm)`).
     pub fn in(q: Quantity, to: Unit) Error!f64 {
         return (try q.convert(to)).v;
-    }
-    pub fn inCtx(q: Quantity, to: Unit, ctx: Context) Error!f64 {
-        return (try q.convertIn(to, ctx)).v;
     }
 
     /// `a + b` in `a`'s unit. For affine units the right side is taken as
@@ -651,12 +637,11 @@ pub const Quantity = extern struct {
     }
 };
 
-fn factorIn(x: Unit, ctx: Context) Error!f64 {
+fn factorIn(x: Unit) Error!f64 {
     const d = x.def();
-    if (d.context) return ctx.u orelse error.NeedsContext;
     if (d.factors.len > 0) {
         var f: f64 = 1;
-        for (d.factors) |k| f *= std.math.pow(f64, try factorIn(k.unit, ctx), @floatFromInt(k.exp));
+        for (d.factors) |k| f *= std.math.pow(f64, try factorIn(k.unit), @floatFromInt(k.exp));
         return f;
     }
     return d.factor;
@@ -666,7 +651,7 @@ fn factorIn(x: Unit, ctx: Context) Error!f64 {
 fn diffIn(b: Quantity, to: Unit) Error!f64 {
     if (b.unit == to) return b.v;
     if (!b.dim().eql(to.dim())) return error.DimensionMismatch;
-    return b.v * try factorIn(b.unit, .{}) / try factorIn(to, .{});
+    return b.v * try factorIn(b.unit) / try factorIn(to);
 }
 
 fn product(a: Quantity, b: Quantity, sign: i8) Error!Quantity {
@@ -874,9 +859,6 @@ pub fn Measure(comptime i: Iface) type {
         pub fn in(x: Self, to: Unit) Error!f64 {
             return x.quantity().in(to);
         }
-        pub fn inCtx(x: Self, to: Unit, ctx: Context) Error!f64 {
-            return x.quantity().inCtx(to, ctx);
-        }
         pub fn format(x: Self, buf: []u8) []const u8 {
             return x.quantity().format(buf);
         }
@@ -950,7 +932,7 @@ pub fn bareUnit(i: Iface) Unit {
     if (k < bare_units.len and bare_units[k] != .one) return bare_units[k];
     for (1..builtin_units.len) |n| {
         const x: Unit = @enumFromInt(n);
-        if (!builtin_units[n].context and x.implements(i)) return x;
+        if (x.implements(i)) return x;
     }
     return .one;
 }
@@ -1031,7 +1013,8 @@ fn expectQ(want_v: f64, want_unit: []const u8, q: Quantity) !void {
 test "built-in places" {
     try testing.expectEqualStrings("mm", mm.symbol());
     try testing.expectEqualStrings("in", inch.symbol());
-    try testing.expectEqualStrings("u", u.symbol());
+    try testing.expectEqualStrings("pc", pc.symbol());
+    try testing.expectError(error.UnknownUnit, bySymbol("u"));
     try testing.expectEqualStrings("°", deg.symbol());
     try testing.expectEqualStrings("%", percent.symbol());
     try testing.expectEqualStrings("h", h.symbol());
@@ -1118,7 +1101,7 @@ test "parse and format" {
     try testing.expectEqualStrings("12", Quantity.of(12, .one).format(&buf));
 }
 
-test "conversion, angles, affine and context units" {
+test "conversion, angles and affine units" {
     try testing.expectApproxEqRel(25.4, try Quantity.of(1, inch).in(mm), 1e-12);
     try testing.expectApproxEqRel(pi, try Quantity.of(180, deg).in(rad), 1e-12);
     try testing.expectApproxEqRel(72, try Quantity.of(1, inch).in(pt), 1e-12);
@@ -1129,8 +1112,6 @@ test "conversion, angles, affine and context units" {
     const c = try bySymbol("°C");
     try testing.expectApproxEqRel(212, try Quantity.of(100, c).in(try bySymbol("°F")), 1e-12);
     try expectQ(25, "°C", try Quantity.of(20, c).add(Quantity.of(5, try bySymbol("K"))));
-    try testing.expectError(error.NeedsContext, Quantity.of(2, u).in(mm));
-    try testing.expectApproxEqRel(38.1, try Quantity.of(2, u).inCtx(mm, .{ .u = 0.01905 }), 1e-12);
 }
 
 test "units and interfaces declared at run time" {
