@@ -932,6 +932,28 @@ pub const Registry = struct {
         r.walk(obj, &c, Ctx.visit);
     }
 
+    /// As `eachRef`, leaving out fields noted `unsaved` (what a file
+    /// holds: serialization writes the objects these reach).
+    pub fn eachSavedRef(r: *const Registry, obj: *Header, ctx: anytype, comptime f: fn (@TypeOf(ctx), *Header) void) void {
+        const Ctx = struct {
+            r: *const Registry,
+            inner: @TypeOf(ctx),
+            fn visit(c: *const @This(), v: Visit) bool {
+                if (v.notes.unsaved) return false;
+                const inf = c.r.get(v.type).?;
+                if (inf.codec != null) return false;
+                if (inf.type == .ref) {
+                    const p: *const ?*Header = @ptrCast(@alignCast(v.ptr));
+                    if (p.*) |t| f(c.inner, t);
+                    return false;
+                }
+                return inf.holds_refs;
+            }
+        };
+        const c: Ctx = .{ .r = r, .inner = ctx };
+        r.walk(obj, &c, Ctx.visit);
+    }
+
     /// Each reference `obj` holds, as the slot holding it (inside `obj`,
     /// or in a slice it holds): `f(ctx, slot)`. A slot may be null, or be
     /// rewritten (to move what it refers to).

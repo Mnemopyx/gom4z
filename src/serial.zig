@@ -59,11 +59,17 @@ pub const WriteError = std.Io.Writer.Error || Allocator.Error;
 pub const WriteOptions = struct {
     /// Records the ID of each object that has one in this table.
     identity: ?*const Identity = null,
+    /// Binary: the type descriptors go into this table, shared by several
+    /// files (an archive's entries), not into the file.
+    types: ?*binary.TypeTable = null,
 };
 
 pub const ReadOptions = struct {
     /// Gives each object read with an ID that ID in this table.
     identity: ?*Identity = null,
+    /// Binary: the shared type table a file written with one needs
+    /// (`binary.readTypes`).
+    types: ?*const binary.Types = null,
 };
 
 /// Writes the objects reachable from `roots` (through `Ref`s) to `w`.
@@ -98,7 +104,7 @@ pub fn gather(r: *const Registry, al: Allocator, roots: []const *Header, order: 
             }
         };
         var c: C = .{ .al = al, .r = r, .order = order, .index = index };
-        r.eachRef(order.items[i], &c, C.f);
+        r.eachSavedRef(order.items[i], &c, C.f);
         if (c.err) |e| return e;
     }
 }
