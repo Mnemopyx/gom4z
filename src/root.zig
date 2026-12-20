@@ -37,6 +37,8 @@ pub const layoutOf = model.layoutOf;
 /// Layout rules (sizes and alignments as Zig lays types out), checked
 /// against `@sizeOf` / `@alignOf` / `@offsetOf`.
 pub const layout = @import("layout.zig");
+/// Units: unit types, interfaces over dimension exponents, quantities.
+pub const units = @import("units.zig");
 pub const Layout = layout.Layout;
 
 test {
@@ -48,4 +50,5 @@ test {
     _ = uses;
     _ = txn;
     _ = react;
+    _ = units;
 }

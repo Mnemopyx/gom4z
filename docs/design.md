@@ -477,67 +477,20 @@ An action used to play four roles at once: a transaction over the object graph, 
 - Does the propagation pool share threads with Graven’s other jobs (3D mesh jobs, glyph fields), or have its own?
 - Should post effects run before the safepoint closes (proposed: yes, so `react.settled()` covers them) or after, overlapping the next action?
 
-## Units: an optional layer (design)
+## Units (decided and built 2026-12-20)
 
-The GOM adds almost everything needed for units on values; units become another extension, using types that extend primitive types (Mnemopyx, 2026-12-19). It builds on what is decided for Graven and zliveval: Numbat-style dimensions, the seven SI bases plus angle as a dimension of its own with honest exponents (angle × length is angle·length, not length); the magnitude stored canonical; SI prefixes only on units marked SI; the unit a value was typed in kept as a display hint; a run-time unit table extensions add to. Starting point: zparades’ `units.zig` (Graven’s unit table, STEP’s units) and Graven’s docs/units.md. Design only: nothing here is built.
+Mnemopyx, 2026-12-20: units follow Numbat's way of declaring them, and "each new unit [is] a new type, not a new value in an enum"; "Length and Angle [are] more like interfaces for the unit type, determining how it may be used"; interfaces carry dimension exponents underneath ("A is much more useful" than interfaces listing only their operations); units supported by STEP files are always available. Built in `src/units.zig`, to be put into effect and judged in use. This replaces the earlier design here (magnitudes stored in a canonical unit, the typed unit as a display hint in a side table).
 
-### Types that extend a primitive (a base addition)
+- **A unit is a type of its own**, declared with what one of it is worth in coherent SI (`declare(.{ .name = "hand", .symbol = "hh", .dim = …, .factor = 0.1016 })`; Numbat: `unit hand: Length = 4 in`). The built-in ones are at fixed places (`units.mm`, `units.inch`, `units.deg` …); extensions and users declare more at run time.
+- **Interfaces** (`Iface`: Length, Angle, Area, Speed, Density, Energy, Torque …) name dimension exponents (`Dim`: the seven SI bases and angle, its own dimension with honest exponents, packed in one `u64`). A unit implements an interface when the exponents match and it declares no other: joule declares Energy, so a Torque field refuses it, while N·m (a product, declaring nothing) fits either. Products and quotients need no declaration: `Length / Time` is a Speed. Extensions declare interfaces too (`declareIface`).
+- **A value keeps the unit it was given** (`Quantity`: `v: f64` and `unit`, 16 bytes). `1 in` stays exactly 1 in; geometry reads `q.in(units.mm)`.
+- **Results:** `add`, `sub`, `order` convert the right side to the left's unit (`20 mm + 1 in = 45.4 mm`; for °C/°F the right side is a difference). `mul`, `div`, `pow` merge a right factor into a left one of the same dimension, converted to the left's unit (`20 mm * 1 in = 508 mm²`), and keep the others as written (`300 mm / 2 min = 150 mm/min`). A unit made so (`mm²`, `mm/min`, `g/cm³`) is itself a unit, made the first time it is needed.
+- **STEP's units** are all built in: the SI units (si_unit_name) with the 24 SI prefixes (on SI-marked units only, never by guessing: `mm` is a millimetre, `min` a minute, `mil` a thousandth of an inch, `kin` refused), inch, foot, yard, mile, mil, microinch, degree, radian and its parts, °C, °F, litre; and point, pica, percent, minute, hour, turn, and `u` (a size given by a `Context` at conversion: a layout's pitch).
+- **Typed fields:** `Measure(iface)` (`units.Length`, `units.Angle`, `units.Speed` …) holds a number and a unit implementing the interface, checked on the way in (`from`, `parse`: `error.DimensionMismatch`).
+- **Saved** through the codec hook as `{ v, unit: "<symbol>" }` (`"mm/min"`), in JSON and binary files alike: a file names every unit it uses, and reading parses the symbol (a made unit is made again).
+- **Text:** `Quantity.parse("2in" | "2″" | "150 mm/min" | "9.81 m/s^2" | "1.24 g/cm³", default)`, a bare number in the default; `format` gives up to six significant digits (`25.4 mm`, `45°`, `120%`). `unitsOf(iface)` lists the built-in units a pop-up offers.
 
-The base gains one small, general feature: a **distinct type over a primitive**, nominal, with the primitive’s layout and room for a layer’s data. In the type table: `Type.distinct = .{ .base = <f64's TypeId>, .layer = <tag>, .data = <the layer's> }`. Its size and alignment are the base’s (checked like every layout). The units layer is its first user; other uses: IDs, indices, angles of other kinds, colour channels.
-
-From Zig a quantity is a one-field extern struct, laid out exactly as an `f64`, tagged so the registry knows it:
-
-```zig
-pub fn Quantity(comptime dim: Dim) type {
-    return extern struct {
-        v: f64, // in the canonical unit of `dim`
-        pub const _quantity = dim;
-        pub fn add(a: @This(), b: @This()) @This() { ... }
-        pub fn mul(a: @This(), b: anytype) Quantity(dim.plus(@TypeOf(b)._quantity)) { ... }
-    };
-}
-pub const Length = Quantity(.{ .m = 1 });
-pub const Angle = Quantity(.{ .angle = 1 });
-```
-
-### Dimensions
-
-- A `Dim` is eight exponents (metre, kilogram, second, ampere, kelvin, mole, candela, and angle), small integers packed in a `u64`, so it compares and hashes as one word, at compile time and at run time.
-- **Compile time (Zig):** arithmetic on `Quantity` types computes the result’s dimension in the type, so adding a length to an angle does not compile. Dimensionless results are plain `f64`.
-- **Run time (extensions, scripts, files):** a value crossing in carries its dimension (`Dyn = .{ v: f64, dim: Dim }`) and is checked against the field’s type when written (`error.DimensionMismatch`), at the same points the type table checks a reference’s class.
-
-### Units and canonical magnitudes
-
-- **Stored canonical:** a quantity field holds its magnitude in its dimension’s canonical unit, so geometry and arithmetic read it without converting. The canonical unit of each base dimension is coherent SI by default (metre, radian), and a host may choose its own once, when its registry is made (Graven: millimetre and degree, as today). Saved files name the canonical units they were written in, so another host converts on reading.
-- **The unit table** is run-time data: each unit’s name, symbols, dimension, factor to canonical (an offset for affine units later: °C, °F), and whether it is SI-marked. The 24 SI prefixes apply only to SI-marked units (m, g, s, rad …), never by guessing (mm is a millimetre, min is a minute, not a milli-inch). Graven registers pt, pc and mil; extensions register their own the same way. `parse("2 in")`, `format(v, unit)` and `convert` go through it.
-- **Display hint:** the unit a value was typed in is not in the value (8 bytes stay 8). A field may name a default in its notes (`_fields = .{ .width = .{ .unit = "mm" } }`); a value typed in another unit records it in the layer’s side table, by (object, field), like the reactive layer’s memos: Graven’s `measure_units` moves there.
-
-### Serialization, reactivity, zliveval
-
-- **Serialization:** `serial` writes a quantity field as a number in the canonical unit, and the file’s header lists the canonical units; display hints are written beside the objects (like IDs). On reading, a value written in other canonical units is converted; a value with a unit string (`"0.5 in"`, from a hand-written or older file) is parsed; a bare number is taken as canonical; a wrong dimension is refused, by name.
-- **Reactivity:** `$state` and derived fields may be quantities; a cutoff can be a tolerance in canonical units (`.cutoff = .{ .width = within(1e-9) }`). Nothing else changes: keys, steps and effects are by field.
-- **zliveval:** its values carry the same `Dim` (one definition, the same eight exponents and packing), so a formula reading a quantity field gets its dimension, and a formula result written to a field is checked by it. Unit literals in formulas (`3 mm`, `x -> in`) parse through the same unit table.
-
-### What gom4z needs
-
-| Piece | Where | Size |
-| --- | --- | --- |
-| Distinct types over primitives in the type table (`Type.distinct`), layout-checked, nominal | `model.zig` | small |
-| `Dim`: packing, arithmetic, names; `Quantity(dim)` for Zig with comptime dimension algebra | `units.zig` | medium |
-| Unit table: symbols, factors, SI marks and prefixes, parse/format/convert; host canonicals | `units.zig` | medium |
-| `Dyn` values and the run-time dimension check where values cross in | `units.zig` + the crossing points | small |
-| Display-hint side table (object, field) → unit | `units.zig` | small |
-| Serialization: canonical units in the header, unit strings and conversion on reading | `serial.zig` | small |
-
-### Open questions
-
-- Canonical units: coherent SI by default with Graven choosing mm and degrees (proposed), or fixed SI everywhere and Graven converts at its edges?
-- Integer exponents only (proposed), or rational ones as Numbat has (square roots of areas)?
-- Display hints per value in a side table (proposed), or per field only?
-- Relative values (+2 pt, 120 %): Graven’s `Quantity` holds them today. Do they stay in Graven (proposed: they are expressions against a reference, zliveval’s business), or join the layer?
-- One `Dim` for gom4z and zliveval: should zliveval (in zparades) import gom4z’s units module, or keep its own copy with the same encoding and a test that they agree?
-- Context units (`u`, a layout’s pitch): a unit whose size a provider gives at conversion time, in the table, or Graven’s only?
-- Is “distinct types over a primitive” welcome in the base, as a general feature (proposed), rather than inside the units layer?
+Next, to see how it works in use: Graven's fields onto `Measure` (one first), `measure_units` and zparades' `Unit` enum retired, zliveval's values carrying a `Quantity`'s unit. Still to decide: a space's default units and bare numbers, relative values (`+2pt`, `120%` of a reference), whether unit types join the type table as distinct types (`Type.distinct`) so a file's descriptors carry their declarations, and rational exponents.
 
 ## Status and open questions
 
