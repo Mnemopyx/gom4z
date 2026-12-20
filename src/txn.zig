@@ -307,7 +307,7 @@ pub const Txns = struct {
         var h = std.hash.Wyhash.init(1);
         for (t.writes.items) |w| {
             const part = t.r.part(w.obj, w.class) orelse continue;
-            h.update(std.mem.asBytes(&w.obj));
+            h.update(std.mem.asBytes(&w.obj.ptr));
             h.update(std.mem.asBytes(&w.offset));
             h.update(part[w.offset..][0..w.size]);
         }

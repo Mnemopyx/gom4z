@@ -372,7 +372,7 @@ fn viaOf(comptime C: type, comptime field: []const u8) *const fn (*const Registr
             } else if (comptime @typeInfo(F) == .pointer) {
                 for (v) |x| if (x.obj()) |o| try out.append(al, o);
             } else if (comptime @typeInfo(F) == .optional) {
-                if (v) |x| if (x.obj) |o| try out.append(al, o);
+                if (v) |x| if (x.obj()) |o| try out.append(al, o);
             } else @compileError("via: " ++ field ++ " is not a Ref, a slice of Refs or an optional Ref");
         }
     }.f;
