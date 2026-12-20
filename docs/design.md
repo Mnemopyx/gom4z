@@ -477,6 +477,12 @@ An action used to play four roles at once: a transaction over the object graph, 
 - Does the propagation pool share threads with Graven’s other jobs (3D mesh jobs, glyph fields), or have its own?
 - Should post effects run before the safepoint closes (proposed: yes, so `react.settled()` covers them) or after, overlapping the next action?
 
+## Classes a reader lacks (built 2026-12-20)
+
+A file carries its type table, so a class the reader does not have is defined at run time from that table (`binary.Define`). It extends the nearest class the reader has, and its part is laid out from the file's fields, in the file's order. The object then loads as itself: code that knows only the base class sees it as that base class, the inspector and Properties show its own fields by name and type, and writing it back produces the same values under the same class name. Value types it needs (structs, enums, optionals, arrays, slices, references, numbers) are defined the same way. A union, a type saved through a codec, or an opaque type cannot be defined from a table, so a class needing one is still refused (`error.UnknownClass`). `ReadOptions.types_al` is the allocator the registry is freed with.
+
+Why (Mnemopyx, 2026-12-20): "I only approve composite as having types because we now ship a type schema. We can introduce new composite types that work in older app versions." And: "All composite types are unknown except to their build routine." In Graven, composite (parameterized builder) objects such as a polygon are each a class extending `Composite`. Only the type's build routine knows the class. Everything else works through the base class and the schema. The members (geometry, constraints) are saved, and their lengths and angles are formulas over the parameters, so changing a parameter works in any Graven, including one that never saw the type. Only creating the object needs its build routine.
+
 ## Units (decided and built 2026-12-20)
 
 Mnemopyx, 2026-12-20: units follow Numbat's way of declaring them, and "each new unit [is] a new type, not a new value in an enum"; "Length and Angle [are] more like interfaces for the unit type, determining how it may be used"; interfaces carry dimension exponents underneath ("A is much more useful" than interfaces listing only their operations); units supported by STEP files are always available. Built in `src/units.zig`, to be put into effect and judged in use. This replaces the earlier design here (magnitudes stored in a canonical unit, the typed unit as a display hint in a side table).

@@ -154,6 +154,10 @@ pub const ReadOptions = struct {
     /// Binary: the shared type table a file written with one needs
     /// (`binary.readTypes`).
     types: ?*const binary.Types = null,
+    /// Binary: the allocator the registry was made with (`Registry.deinit`
+    /// is given), for classes the file names that the registry lacks,
+    /// defined from the file's type table; null: the objects' allocator.
+    types_al: ?Allocator = null,
 };
 
 /// Writes the objects reachable from `roots` (through `Ref`s) to `w`.
@@ -498,7 +502,7 @@ pub fn writable(r: *const Registry, t: TypeId) bool {
         .void, .namespace, .@"opaque", .class => false,
         .pointer => |p| p.size == .slice and p.child != .none and writable(r, p.child),
         .@"union" => |u| u.access != null,
-        .optional => |o| o.some != null and writable(r, o.child),
+        .optional => |o| (o.some != null or o.payload_size != 0) and writable(r, o.child),
         .array => |a| writable(r, a.child),
         else => true,
     };
@@ -591,7 +595,7 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId
             for (0..sl.len) |k| try writeValue(r, s, index, p.child, @ptrCast(sl.ptr + k * ci.size));
             try s.endArray();
         },
-        .optional => |o| if (o.some.?(ptr)) |pl| try writeValue(r, s, index, o.child, pl) else try s.write(null),
+        .optional => |o| if (o.get(ptr)) |pl| try writeValue(r, s, index, o.child, pl) else try s.write(null),
         .@"union" => |u| {
             const acc = u.access.?;
             const fd = u.fields[acc.active(ptr)];
@@ -986,11 +990,11 @@ const Ctx = struct {
                 sl.* = mem.ptr[0..n];
             },
             .optional => |o| {
-                const set = o.set orelse return;
+                if (o.set == null and o.payload_size == 0) return;
                 if (v == .null) {
-                    _ = set(ptr, false);
+                    _ = o.put(ptr, false);
                 } else {
-                    const pl = set(ptr, true).?;
+                    const pl = o.put(ptr, true).?;
                     c.initValue(o.child, pl);
                     try c.readValue(o.child, pl, v);
                 }

@@ -185,6 +185,10 @@ pub const Info = struct {
     type: Type,
     /// Saved in a form of its own (`Codec`), if so.
     codec: ?*const Codec = null,
+    /// Defined at run time from a file's type table (a class the reader
+    /// did not have, `binary.read`): its name and an enum's names and
+    /// values are the registry's to free.
+    from_file: bool = false,
 };
 
 pub const Type = union(enum) {
@@ -330,6 +334,32 @@ pub const Optional = struct {
     /// Null is the payload's zero value (a pointer's, an error set's): no
     /// flag byte after it.
     zero_null: bool = false,
+    /// For one defined at run time (`some` null): its payload's size, and
+    /// where its flag byte is (after the payload; unused when
+    /// `zero_null`, where the payload's first word is the address).
+    payload_size: u32 = 0,
+    flag_at: u32 = 0,
+
+    /// The payload when there is one (through `some`, or by the layout
+    /// recorded for a type defined at run time).
+    pub fn get(o: Optional, ptr: *anyopaque) ?*anyopaque {
+        if (o.some) |f| return f(ptr);
+        const b: [*]u8 = @ptrCast(ptr);
+        if (o.zero_null) {
+            const w: *const usize = @ptrCast(@alignCast(ptr));
+            return if (w.* != 0) ptr else null;
+        }
+        return if (b[o.flag_at] != 0) ptr else null;
+    }
+
+    /// Sets it to a zeroed payload (the payload) or to null (null).
+    pub fn put(o: Optional, ptr: *anyopaque, present: bool) ?*anyopaque {
+        if (o.set) |f| return f(ptr, present);
+        const b: [*]u8 = @ptrCast(ptr);
+        @memset(b[0..o.payload_size], 0);
+        if (!o.zero_null) b[o.flag_at] = @intFromBool(present);
+        return if (present) ptr else null;
+    }
 };
 
 /// `len` elements; a sentinel's place after them when `sentinel`.
@@ -399,6 +429,15 @@ pub const Registry = struct {
     pub fn deinit(r: *Registry, al: Allocator) void {
         for (r.infos.items) |inf| {
             if (inf.codec) |c| al.destroy(c);
+            if (inf.from_file) {
+                al.free(inf.name);
+                if (inf.type == .@"struct") for (inf.type.@"struct".fields) |f| al.free(f.name);
+                if (inf.type == .@"enum") {
+                    for (inf.type.@"enum".names) |n| al.free(n);
+                    al.free(inf.type.@"enum".names);
+                    al.free(inf.type.@"enum".values);
+                }
+            }
             switch (inf.type) {
                 .@"struct" => |s| al.free(s.fields),
                 .@"union" => |u| al.free(u.fields),
@@ -418,7 +457,7 @@ pub const Registry = struct {
         return if (t.index() < r.infos.items.len) &r.infos.items[t.index()] else null;
     }
 
-    fn add(r: *Registry, al: Allocator, inf: Info) Allocator.Error!TypeId {
+    pub fn add(r: *Registry, al: Allocator, inf: Info) Allocator.Error!TypeId {
         try r.infos.append(al, inf);
         return @enumFromInt(r.infos.items.len - 1);
     }
@@ -959,7 +998,7 @@ pub const Registry = struct {
                     if (f(ctx, x)) r.walkInside(x, ctx, f);
                 }
             },
-            .optional => |o| if (o.some) |some| if (some(v.ptr)) |pp| {
+            .optional => |o| if (o.get(v.ptr)) |pp| {
                 const x: Visit = .{ .name = v.name, .type = o.child, .ptr = pp, .depth = d };
                 if (f(ctx, x)) r.walkInside(x, ctx, f);
             },
@@ -1138,10 +1177,10 @@ pub const Registry = struct {
                 } else return false;
             },
             .optional => |o| {
-                if (o.some) |some| if (some(v.ptr) == null) {
+                if (o.get(v.ptr) == null) {
                     try w.writeAll("null");
                     return true;
-                };
+                }
                 return false;
             },
             .@"opaque" => try w.writeAll("(opaque)"),

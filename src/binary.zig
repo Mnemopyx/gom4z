@@ -361,7 +361,7 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
             if (ci.type == .int and ci.size == 1) return o.raw(sl.ptr[0..sl.len]);
             for (0..sl.len) |k| try writeValue(r, o, seen, p.child, @ptrCast(sl.ptr + k * ci.size));
         },
-        .optional => |op| if (op.some.?(ptr)) |pl| {
+        .optional => |op| if (op.get(ptr)) |pl| {
             try o.int(u8, 1);
             try writeValue(r, o, seen, op.child, pl);
         } else try o.int(u8, 0),
@@ -599,8 +599,13 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8,
         for (out[0..made]) |o| r.destroy(al, o);
         al.free(out);
     }
+    const memo = try sa.alloc(?TypeId, h.types.len);
+    @memset(memo, null);
+    const defining = try sa.alloc(bool, h.types.len);
+    @memset(defining, false);
+    var def: Define = .{ .r = r, .al = opts.types_al orelse al, .types = h.types, .memo = memo, .defining = defining };
     for (h.classes, h.ids) |c, id| {
-        const t = serial.byQualifiedName(r, h.types[c].name) orelse return error.UnknownClass;
+        const t = serial.byQualifiedName(r, h.types[c].name) orelse (try def.typeOf(c)) orelse return error.UnknownClass;
         out[made] = try r.create(al, t);
         made += 1;
         if (opts.identity) |ids| if (id) |v| try ids.assign(al, out[made - 1], @enumFromInt(v));
@@ -630,6 +635,148 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8,
     for (h.roots, roots) |x, *o| o.* = out[x];
     return .{ .objects = out, .roots = roots };
 }
+
+/// Types a file's table names that the reader lacks, defined from the
+/// table at run time (Mnemopyx, 2026-12-20: the type schema a file carries
+/// lets a newer type work in an older Graven; every composite type is
+/// unknown but to its build routine). A class is defined extending the
+/// nearest class the reader has, its part laid out from the file's
+/// fields; read and written back as itself. Null where the table cannot
+/// say enough (a union, a codec's type, an opaque one).
+const rules = @import("layout.zig");
+
+const Define = struct {
+    r: *Registry,
+    al: Allocator,
+    types: []const FType,
+    memo: []?TypeId,
+    /// Classes being defined (a reference back to one is refused).
+    defining: []bool,
+
+    const Error = serial.ReadError;
+
+    fn typeOf(d: *Define, f: u32) Error!?TypeId {
+        if (d.memo[f]) |t| return t;
+        const t = try d.make(f) orelse return null;
+        d.memo[f] = t;
+        return t;
+    }
+
+    fn layoutOf(d: *Define, t: TypeId) model.Layout {
+        return d.r.layout(t).?;
+    }
+
+    fn add(d: *Define, ft: *const FType, lay: model.Layout, ty: model.Type) Error!TypeId {
+        return d.r.add(d.al, .{ .name = try d.al.dupe(u8, ft.name), .size = @intCast(lay.size), .alignment = .fromByteUnits(lay.alignment), .type = ty, .from_file = true });
+    }
+
+    fn make(d: *Define, f: u32) Error!?TypeId {
+        const ft = &d.types[f];
+        switch (ft.kind) {
+            .class, .@"struct", .@"enum" => if (serial.byQualifiedName(d.r, ft.name)) |t| return t,
+            else => {},
+        }
+        if (ft.codec != null) return null;
+        return switch (ft.kind) {
+            .void => try d.add(ft, rules.zero, .void),
+            .bool => try d.add(ft, rules.bool, .bool),
+            .int => try d.add(ft, rules.int(ft.bits), .{ .int = .{ .signedness = if (ft.signed) .signed else .unsigned, .bits = ft.bits } }),
+            .float => try d.add(ft, rules.float(ft.bits), .{ .float = ft.bits }),
+            .@"enum" => blk: {
+                const tag = try d.typeOf(ft.tag orelse return null) orelse return null;
+                const names = try d.al.alloc([]const u8, ft.names.len);
+                for (ft.names, names) |n, *o| o.* = try d.al.dupe(u8, n);
+                const t = try d.r.add(d.al, .{ .name = try d.al.dupe(u8, ft.name), .size = d.r.get(tag).?.size, .alignment = d.r.get(tag).?.alignment, .type = .{ .@"enum" = .{ .tag = tag, .names = names, .values = try d.al.dupe(i64, ft.values) } }, .from_file = true });
+                break :blk t;
+            },
+            .@"struct" => blk: {
+                const fields = try d.al.alloc(model.Field, ft.fields.len);
+                const st = d.fieldsOf(ft.fields, fields) catch |e| {
+                    d.al.free(fields);
+                    return if (e == error.Unsaid) null else @as(Error, @errorCast(e));
+                };
+                break :blk try d.add(ft, st, .{ .@"struct" = .{ .fields = fields, .list = ft.list } });
+            },
+            .optional => blk: {
+                const child = try d.typeOf(ft.child orelse return null) orelse return null;
+                const cl = d.layoutOf(child);
+                const zn = switch (d.r.get(child).?.type) {
+                    .pointer => |p| p.size == .slice or p.size == .one,
+                    else => false,
+                };
+                const lay = rules.optional(cl, zn);
+                break :blk try d.add(ft, lay, .{ .optional = .{ .child = child, .some = null, .zero_null = zn, .payload_size = @intCast(cl.size), .flag_at = @intCast(cl.size) } });
+            },
+            .array => blk: {
+                const child = try d.typeOf(ft.child orelse return null) orelse return null;
+                break :blk try d.add(ft, rules.array(d.layoutOf(child), ft.len, false), .{ .array = .{ .child = child, .len = ft.len } });
+            },
+            .pointer => blk: {
+                if (ft.size != .slice and ft.size != .one) return null;
+                const child = try d.typeOf(ft.child orelse return null) orelse return null;
+                break :blk try d.add(ft, if (ft.size == .slice) rules.slice else rules.pointer, .{ .pointer = .{ .child = child, .size = ft.size, .is_const = false } });
+            },
+            .ref => blk: {
+                const c = ft.child orelse return null;
+                // A reference to a class still being defined: refused.
+                if (d.defining[c]) return null;
+                const target = try d.typeOf(c) orelse return null;
+                break :blk try d.add(ft, rules.pointer, .{ .ref = target });
+            },
+            .class => blk: {
+                const parent: TypeId = if (ft.parent) |p| try d.typeOf(p) orelse return null else .none;
+                const part = &d.types[ft.part];
+                if (part.kind != .@"struct" or part.codec != null) return null;
+                const fields = try d.al.alloc(model.Field, part.fields.len);
+                defer d.al.free(fields);
+                d.defining[f] = true;
+                defer d.defining[f] = false;
+                const lay = d.fieldsOf(part.fields, fields) catch |e| return if (e == error.Unsaid) null else @as(Error, @errorCast(e));
+                // Its name in its scope: namespaces made for the scopes
+                // the reader lacks.
+                var scope: TypeId = .none;
+                var it = std.mem.splitScalar(u8, ft.name, '.');
+                var last = it.next().?;
+                while (it.next()) |next| {
+                    scope = d.r.lookup(scope, last) orelse try d.r.namespace(d.al, scope, try d.keepName(last));
+                    last = next;
+                }
+                const name = try d.al.dupe(u8, last);
+                const t = d.r.defineClass(d.al, name, scope, parent, fields, lay.size, .fromByteUnits(lay.alignment)) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.BadFile,
+                };
+                d.r.infos.items[t.index()].from_file = true;
+                // Its part: a name of its own to free, and its fields'.
+                const pi = d.r.get(t).?.type.class.part.index();
+                d.r.infos.items[pi].name = try d.al.dupe(u8, last);
+                d.r.infos.items[pi].from_file = true;
+                break :blk t;
+            },
+            else => null,
+        };
+    }
+
+    /// A namespace's name, kept for the registry's life (freed with it).
+    fn keepName(d: *Define, n: []const u8) Error![]const u8 {
+        return d.al.dupe(u8, n);
+    }
+
+    /// Fields laid out in the file's order, each at its alignment.
+    fn fieldsOf(d: *Define, from: []const FField, out: []model.Field) (Error || error{Unsaid})!model.Layout {
+        var end: u64 = 0;
+        var al: u64 = 1;
+        for (from, out) |ff, *o| {
+            const t = try d.typeOf(ff.type) orelse return error.Unsaid;
+            const l = d.layoutOf(t);
+            end = std.mem.alignForward(u64, end, l.alignment);
+            o.* = .{ .name = try d.al.dupe(u8, ff.name), .type = t, .offset = @intCast(end) };
+            end += l.size;
+            al = @max(al, l.alignment);
+        }
+        return .{ .size = std.mem.alignForward(u64, end, al), .alignment = al };
+    }
+};
 
 const Ctx = struct {
     r: *Registry,
@@ -841,18 +988,18 @@ const Ctx = struct {
                 sl.* = mem.ptr[0..n];
             },
             .optional => |o| {
-                const set = o.set orelse return c.skip(f);
+                if (o.set == null and o.payload_size == 0) return c.skip(f);
                 if (ftype.kind == .optional) {
                     if ((try c.in.int(u8)) == 0) {
-                        _ = set(ptr, false);
+                        _ = o.put(ptr, false);
                         return;
                     }
-                    const pl = set(ptr, true).?;
+                    const pl = o.put(ptr, true).?;
                     initValue(r, o.child, pl);
                     return c.readValue(ftype.child.?, o.child, pl);
                 }
                 // A value turned optional.
-                const pl = set(ptr, true).?;
+                const pl = o.put(ptr, true).?;
                 initValue(r, o.child, pl);
                 try c.readValue(f, o.child, pl);
             },
@@ -1576,4 +1723,69 @@ test "an object nested in another file's object: saved there, referred to by num
     try std.testing.expectEqual(@as(i32, 3), S.partAs(&r, Pin, ra).?.x);
     try std.testing.expectEqual(ra, S.partAs(&r, Pin, rb).?.peer.obj.?);
     try std.testing.expectEqual(rb, S.partAs(&r, Pin, ra).?.peer.obj.?);
+}
+
+test "a class the reader lacks: defined from the file's types, read and written back as itself" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const Composite = struct {
+        pub const _class = .{};
+        name: []const u8 = "",
+    };
+    const Pt = struct { x: f64 = 0, y: f64 = 0 };
+    const Mode = enum(u8) { inscribed, circumscribed };
+    const Star = struct {
+        pub const _class = .{ .extends = Composite };
+        points: u32 = 5,
+        r: f64 = 1,
+        inner: ?f64 = null,
+        mode: Mode = .inscribed,
+        corners: []const Pt = &.{},
+        label: ?[]const u8 = null,
+        base: model.Ref(Composite) = .{},
+    };
+    // The newer app: knows Star.
+    var rn: Registry = .{ .track = false };
+    defer rn.deinit(al);
+    const N = model.Static(.{ Composite, Star });
+    try N.register(&rn, al);
+    const plain = try N.create(&rn, aa, Composite);
+    N.partAs(&rn, Composite, plain).?.name = "plain";
+    const o = try N.create(&rn, aa, Star);
+    N.partAs(&rn, Composite, o).?.name = "star";
+    const sp = N.partAs(&rn, Star, o).?;
+    sp.* = .{ .points = 7, .r = 12.5, .inner = 4, .mode = .circumscribed, .corners = &.{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 } }, .label = "S", .base = .{ .obj = plain } };
+    var f: std.Io.Writer.Allocating = .init(al);
+    defer f.deinit();
+    try write(&rn, al, &.{ o, plain }, &f.writer);
+
+    // The older app: knows only Composite.
+    var ro: Registry = .{ .track = false };
+    defer ro.deinit(al);
+    const O = model.Static(.{Composite});
+    try O.register(&ro, al);
+    const t = try serial.readWith(&ro, aa, aa, f.written(), .{ .types_al = al });
+    const got = t.roots[0];
+    try std.testing.expect(O.isA(&ro, got, Composite));
+    try std.testing.expectEqualStrings("star", O.partAs(&ro, Composite, got).?.name);
+    var nb: [64]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, ro.qualifiedName(got.type, &nb), "Star"));
+    var g: std.Io.Writer.Allocating = .init(al);
+    defer g.deinit();
+    try write(&ro, al, t.roots, &g.writer);
+
+    // Back in the newer app: as it was.
+    const u = try serial.readWith(&rn, aa, aa, g.written(), .{});
+    const b = N.partAs(&rn, Star, u.roots[0]).?;
+    try std.testing.expectEqualStrings("star", N.partAs(&rn, Composite, u.roots[0]).?.name);
+    try std.testing.expectEqual(@as(u32, 7), b.points);
+    try std.testing.expectEqual(@as(f64, 12.5), b.r);
+    try std.testing.expectEqual(@as(?f64, 4), b.inner);
+    try std.testing.expectEqual(Mode.circumscribed, b.mode);
+    try std.testing.expectEqual(@as(usize, 2), b.corners.len);
+    try std.testing.expectEqual(@as(f64, 4), b.corners[1].y);
+    try std.testing.expectEqualStrings("S", b.label.?);
+    try std.testing.expectEqualStrings("plain", N.partAs(&rn, Composite, b.base.obj.?).?.name);
 }
