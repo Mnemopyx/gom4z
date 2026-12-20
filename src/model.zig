@@ -196,6 +196,9 @@ pub const Notes = struct {
     unsaved: bool = false,
     /// An ID naming an object of this class (`.none`: not a reference).
     id_of: TypeId = .none,
+    /// The name it had in older files (`.{ .was = "text" }`): read from
+    /// there when a file has no field of its own name.
+    was: []const u8 = "",
 };
 
 pub const Struct = struct {
@@ -206,7 +209,25 @@ pub const Struct = struct {
     /// A growable list (`std.ArrayList`: `items` and `capacity`): saved as
     /// its items; read with its capacity its length.
     list: bool = false,
+    /// What brings a value read from a file written with another shape of
+    /// it up to date (`pub fn _upgrade(self: *T, old: *const
+    /// gom4z.serial.Old) !void`): called after its fields are read, with
+    /// the value as the file held it.
+    upgrade: ?*const fn (value: *anyopaque, old: *const anyopaque) anyerror!void = null,
 };
+
+/// `T._upgrade` behind a pointer that does not name `T`.
+fn UpgradeOf(comptime T: type) type {
+    return struct {
+        fn f(value: *anyopaque, old: *const anyopaque) anyerror!void {
+            return T._upgrade(@ptrCast(@alignCast(value)), @ptrCast(@alignCast(old)));
+        }
+    };
+}
+
+fn upgradeOf(comptime T: type) ?*const fn (*anyopaque, *const anyopaque) anyerror!void {
+    return if (comptime @hasDecl(T, "_upgrade")) &UpgradeOf(T).f else null;
+}
 
 /// A type saved in a form of its own (`pub const File`, `toFile`,
 /// `fromFile`): a hash map, an index (Mnemopyx, 2026-12-19: sheets'
@@ -445,6 +466,7 @@ pub const Registry = struct {
                     .fields = fields,
                     .defaults = if (comptime allDefaults(T)) @ptrCast(&DefaultOf(T).value) else null,
                     .list = list,
+                    .upgrade = upgradeOf(T),
                 } };
             },
             .@"union" => |u| blk: {
@@ -522,6 +544,7 @@ pub const Registry = struct {
         var out: Notes = .{};
         if (comptime @hasField(@TypeOf(n), "unsaved")) out.unsaved = n.unsaved;
         if (comptime @hasField(@TypeOf(n), "id_of")) out.id_of = try r.class(al, n.id_of);
+        if (comptime @hasField(@TypeOf(n), "was")) out.was = n.was;
         return out;
     }
 
@@ -547,7 +570,7 @@ pub const Registry = struct {
         inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
             fields[i] = .{ .name = fname, .type = try r.zigType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
         }
-        const pk: Type = .{ .@"struct" = .{ .fields = fields } };
+        const pk: Type = .{ .@"struct" = .{ .fields = fields, .upgrade = upgradeOf(T) } };
         r.infos.items[part_t.index()].type = pk;
         r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
         r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);

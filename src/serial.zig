@@ -23,12 +23,24 @@
 //!   file lacks keeps its class's default; one the class lacks is skipped.
 //!   A class, part or field renamed is therefore a change to look at, not a
 //!   crash.
+//! - **Type descriptors** (Mnemopyx, 2026-12-20). The file carries every
+//!   type its values are made of (`"types"`): kind, fields by name and
+//!   type, enum names, children by index, and each type's shape hash
+//!   (`shapeHash`). Reading compares each struct's hash with its own: a
+//!   struct written in another shape reads what still fits (a field
+//!   whose type changed keeps its default), a field renamed is found by
+//!   its old name (`_fields = .{ .x = .{ .was = "old" } }`), and the
+//!   type's `_upgrade(self, old)` brings the rest over from the value as
+//!   the file held it (`Old`). A file without descriptors (version 1) is
+//!   taken as changed wherever it holds a field the type lacks.
 //!
 //! The text is JSON:
 //!
-//!     { "gom": 1, "roots": [0],
+//!     { "gom": 2, "roots": [0],
 //!       "objects": [ { "class": "WorkArea",
-//!                      "parts": { "Space": { "name": "Frame1" }, … } }, … ] }
+//!                      "parts": { "Space": { "name": "Frame1" }, … } }, … ],
+//!       "types": [ { "name": "WorkArea", "kind": "class", "extends": 1,
+//!                    "part": 2, "hash": "…" }, … ] }
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -39,7 +51,8 @@ const TypeId = model.TypeId;
 const identity = @import("identity.zig");
 const Identity = identity.Identity;
 
-pub const version = 1;
+/// 2: the file carries its type descriptors (`"types"`).
+pub const version = 2;
 
 pub const WriteError = std.Io.Writer.Error || Allocator.Error;
 
@@ -122,7 +135,223 @@ pub fn writeWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *
         try s.endObject();
     }
     try s.endArray();
+    // Every type the objects' values are made of, described (Mnemopyx,
+    // 2026-12-20: "The new type descriptors should be serialized into the
+    // file"): the file says what shape it was written in.
+    try s.objectField("types");
+    try writeTypes(r, al, &s, order.items);
     try s.endObject();
+}
+
+/// The types of `objects`' classes and every type their values are made
+/// of, each once: `{ "name", "kind", …, "hash" }`, children by index in
+/// this list. `hash` is the type's shape (`shapeHash`): a reader compares
+/// it with its own to tell a type changed.
+fn writeTypes(r: *const Registry, al: Allocator, s: *std.json.Stringify, objects: []const *Header) WriteError!void {
+    var list: std.ArrayList(TypeId) = .empty;
+    defer list.deinit(al);
+    var at: std.AutoHashMapUnmanaged(TypeId, u32) = .empty;
+    defer at.deinit(al);
+    for (objects) |o| try collect(r, al, o.type, &list, &at);
+    try s.beginArray();
+    var nb: [256]u8 = undefined;
+    for (list.items) |t| {
+        const inf = r.get(t).?;
+        try s.beginObject();
+        try s.objectField("name");
+        try s.write(if (inf.type == .class) r.qualifiedName(t, &nb) else inf.name);
+        try s.objectField("kind");
+        try s.write(@tagName(inf.type));
+        switch (inf.type) {
+            .int => |i| {
+                try s.objectField("signed");
+                try s.write(i.signedness == .signed);
+                try s.objectField("bits");
+                try s.write(i.bits);
+            },
+            .float => |bits| {
+                try s.objectField("bits");
+                try s.write(bits);
+            },
+            .@"enum" => |e| {
+                try s.objectField("tag");
+                try s.write(at.get(e.tag).?);
+                try s.objectField("names");
+                try s.write(e.names);
+                try s.objectField("values");
+                try s.write(e.values);
+            },
+            .@"struct" => |st| {
+                if (st.list) {
+                    try s.objectField("list");
+                    try s.write(true);
+                }
+                try s.objectField("fields");
+                try s.beginArray();
+                for (st.fields) |f| {
+                    // Only what the file holds.
+                    if (f.notes.unsaved or !writable(r, f.type)) continue;
+                    try s.beginObject();
+                    try s.objectField("name");
+                    try s.write(f.name);
+                    try s.objectField("type");
+                    try s.write(at.get(f.type).?);
+                    if (f.notes.was.len > 0) {
+                        try s.objectField("was");
+                        try s.write(f.notes.was);
+                    }
+                    try s.endObject();
+                }
+                try s.endArray();
+            },
+            .@"union" => |u| {
+                if (u.tag != .none) {
+                    try s.objectField("tag");
+                    try s.write(at.get(u.tag).?);
+                }
+                try s.objectField("fields");
+                try s.beginArray();
+                for (u.fields) |f| {
+                    try s.beginObject();
+                    try s.objectField("name");
+                    try s.write(f.name);
+                    try s.objectField("type");
+                    try s.write(at.get(f.type).?);
+                    try s.endObject();
+                }
+                try s.endArray();
+            },
+            .optional => |o| {
+                try s.objectField("child");
+                try s.write(at.get(o.child).?);
+            },
+            .array => |a| {
+                try s.objectField("child");
+                try s.write(at.get(a.child).?);
+                try s.objectField("len");
+                try s.write(a.len);
+            },
+            .pointer => |p| {
+                try s.objectField("size");
+                try s.write(@tagName(p.size));
+                try s.objectField("child");
+                if (p.child == .none) try s.write(null) else try s.write(at.get(p.child).?);
+            },
+            .ref => |target| {
+                try s.objectField("target");
+                try s.write(at.get(target).?);
+            },
+            .class => |c| {
+                try s.objectField("extends");
+                if (c.parent == .none) try s.write(null) else try s.write(at.get(c.parent).?);
+                try s.objectField("part");
+                try s.write(at.get(c.part).?);
+            },
+            else => {},
+        }
+        if (inf.codec) |cd| {
+            try s.objectField("codec");
+            try s.write(at.get(cd.file).?);
+        }
+        try s.objectField("hash");
+        try s.print("\"{x:0>16}\"", .{shapeHash(r, t)});
+        try s.endObject();
+    }
+    try s.endArray();
+}
+
+fn collect(r: *const Registry, al: Allocator, t: TypeId, list: *std.ArrayList(TypeId), at: *std.AutoHashMapUnmanaged(TypeId, u32)) Allocator.Error!void {
+    if (t == .none) return;
+    const g = try at.getOrPut(al, t);
+    if (g.found_existing) return;
+    g.value_ptr.* = @intCast(list.items.len);
+    try list.append(al, t);
+    const inf = r.get(t).?;
+    if (inf.codec) |cd| try collect(r, al, cd.file, list, at);
+    switch (inf.type) {
+        .@"enum" => |e| try collect(r, al, e.tag, list, at),
+        .@"struct" => |st| for (st.fields) |f| {
+            if (!f.notes.unsaved and writable(r, f.type)) try collect(r, al, f.type, list, at);
+        },
+        .@"union" => |u| {
+            try collect(r, al, u.tag, list, at);
+            for (u.fields) |f| try collect(r, al, f.type, list, at);
+        },
+        .optional => |o| try collect(r, al, o.child, list, at),
+        .array => |a| try collect(r, al, a.child, list, at),
+        .pointer => |p| try collect(r, al, p.child, list, at),
+        .ref => |target| try collect(r, al, target, list, at),
+        .class => |c| {
+            try collect(r, al, c.parent, list, at);
+            try collect(r, al, c.part, list, at);
+        },
+        else => {},
+    }
+}
+
+/// A type's shape: its kind and what a file holds of it (fields by name
+/// and type, enum names, sizes), the types it is made of by their own
+/// shape where they have no name of their own (an optional, a slice, an
+/// array) and by name where they do (a struct, union, enum or class, each
+/// compared on its own). Equal in two type tables: read the same way.
+pub fn shapeHash(r: *const Registry, t: TypeId) u64 {
+    var h = std.hash.Wyhash.init(0);
+    shapeInto(r, t, &h, true);
+    return h.final();
+}
+
+fn shapeInto(r: *const Registry, t: TypeId, h: *std.hash.Wyhash, top: bool) void {
+    if (t == .none) return h.update("none");
+    const inf = r.get(t).?;
+    h.update(@tagName(inf.type));
+    const named = switch (inf.type) {
+        .@"struct", .@"union", .@"enum", .class => true,
+        else => false,
+    };
+    if (named and !top) {
+        var nb: [256]u8 = undefined;
+        h.update(if (inf.type == .class) r.qualifiedName(t, &nb) else inf.name);
+        return;
+    }
+    switch (inf.type) {
+        .int => |i| h.update(std.mem.asBytes(&[2]u16{ @intFromEnum(i.signedness), i.bits })),
+        .float => |bits| h.update(std.mem.asBytes(&bits)),
+        .@"enum" => |e| {
+            shapeInto(r, e.tag, h, false);
+            for (e.names, e.values) |n, v| {
+                h.update(n);
+                h.update(std.mem.asBytes(&v));
+            }
+        },
+        .@"struct" => |st| {
+            h.update(if (st.list) "list" else "fields");
+            for (st.fields) |f| {
+                if (f.notes.unsaved or !writable(r, f.type)) continue;
+                h.update(f.name);
+                shapeInto(r, f.type, h, false);
+            }
+        },
+        .@"union" => |u| for (u.fields) |f| {
+            h.update(f.name);
+            shapeInto(r, f.type, h, false);
+        },
+        .optional => |o| shapeInto(r, o.child, h, false),
+        .array => |a| {
+            h.update(std.mem.asBytes(&a.len));
+            shapeInto(r, a.child, h, false);
+        },
+        .pointer => |p| {
+            h.update(@tagName(p.size));
+            shapeInto(r, p.child, h, false);
+        },
+        .ref => |target| shapeInto(r, target, h, false),
+        .class => |c| {
+            shapeInto(r, c.parent, h, false);
+            shapeInto(r, c.part, h, false);
+        },
+        else => {},
+    }
+    if (inf.codec) |cd| shapeInto(r, cd.file, h, false);
 }
 
 fn reach(r: *const Registry, al: Allocator, o: *Header, order: *std.ArrayList(*Header), index: *std.AutoHashMapUnmanaged(*Header, u32)) Allocator.Error!void {
@@ -329,7 +558,10 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, text: []const u8, 
             try ids.assign(al, out[made - 1], id);
         };
     }
-    const ctx: Ctx = .{ .r = r, .data = data, .objects = out };
+    var files: FileTypes = .{};
+    defer files.deinit(al);
+    if (top.get("types")) |tv| try files.load(al, tv);
+    const ctx: Ctx = .{ .r = r, .data = data, .objects = out, .files = if (top.get("types") != null) &files else null };
     var nb: [256]u8 = undefined;
     for (objs, out) |ov, obj| {
         const parts = (ov.object.get("parts") orelse continue);
@@ -357,10 +589,88 @@ pub fn byQualifiedName(r: *const Registry, name: []const u8) ?TypeId {
     return scope;
 }
 
+/// The type descriptors a file carries (`"types"`): each named type's
+/// shape hash, by kind and name.
+const FileTypes = struct {
+    hashes: std.StringHashMapUnmanaged(?u64) = .empty,
+    keys: std.ArrayList([]u8) = .empty,
+
+    fn deinit(f: *FileTypes, al: Allocator) void {
+        for (f.keys.items) |k| al.free(k);
+        f.keys.deinit(al);
+        f.hashes.deinit(al);
+    }
+
+    fn load(f: *FileTypes, al: Allocator, v: std.json.Value) ReadError!void {
+        if (v != .array) return error.BadFile;
+        for (v.array.items) |d| {
+            if (d != .object) return error.BadFile;
+            const name = d.object.get("name") orelse continue;
+            const kind = d.object.get("kind") orelse continue;
+            const hv = d.object.get("hash") orelse continue;
+            if (name != .string or kind != .string or hv != .string) return error.BadFile;
+            const h = std.fmt.parseInt(u64, hv.string, 16) catch return error.BadFile;
+            const key = try std.fmt.allocPrint(al, "{s}:{s}", .{ kind.string, name.string });
+            const g = try f.hashes.getOrPut(al, key);
+            if (g.found_existing) {
+                al.free(key);
+                // Two types of one name: which one a value is cannot be
+                // told; taken as unchanged.
+                if (g.value_ptr.* != h) g.value_ptr.* = null;
+            } else {
+                try f.keys.append(al, key);
+                g.value_ptr.* = h;
+            }
+        }
+    }
+
+    /// Whether struct `t` was written in another shape than it has now.
+    fn changed(f: *const FileTypes, r: *const Registry, t: TypeId) bool {
+        var kb: [300]u8 = undefined;
+        const key = std.fmt.bufPrint(&kb, "struct:{s}", .{r.get(t).?.name}) catch return false;
+        const h = f.hashes.get(key) orelse return true;
+        return (h orelse return false) != shapeHash(r, t);
+    }
+};
+
+/// A value as an older file held it, for a type's `_upgrade`: its fields
+/// by name as the file wrote them (JSON values).
+pub const Old = struct {
+    fields: *const std.json.ObjectMap,
+    /// Where what the upgrade keeps is made (the data allocator).
+    data: Allocator,
+
+    pub fn get(o: *const Old, name: []const u8) ?std.json.Value {
+        return o.fields.get(name);
+    }
+
+    /// Field `name` if the file held it as a string, copied into `data`.
+    pub fn string(o: *const Old, name: []const u8) Allocator.Error!?[]const u8 {
+        const v = o.fields.get(name) orelse return null;
+        return if (v == .string) try o.data.dupe(u8, v.string) else null;
+    }
+};
+
 const Ctx = struct {
     r: *Registry,
     data: Allocator,
     objects: []*Header,
+    /// The file's type descriptors (null: a file written before they were).
+    files: ?*const FileTypes = null,
+
+    /// Whether struct `t`'s value `v` was written in another shape: by
+    /// the file's descriptors, else (an older file) by a field the type
+    /// does not have.
+    fn changed(c: Ctx, t: TypeId, st: model.Struct, v: *const std.json.ObjectMap) bool {
+        if (c.files) |f| return f.changed(c.r, t);
+        var it = v.iterator();
+        while (it.next()) |e| {
+            for (st.fields) |fd| {
+                if (std.mem.eql(u8, fd.name, e.key_ptr.*) or std.mem.eql(u8, fd.notes.was, e.key_ptr.*)) break;
+            } else return true;
+        }
+        return false;
+    }
 
     /// A value about to be read: its type's defaults where it has them
     /// (fields the file lacks, or never saved, keep them), else zeros.
@@ -447,15 +757,26 @@ const Ctx = struct {
                     return;
                 }
                 if (v != .object) return error.BadFile;
+                const reshaped = c.changed(t, st, &v.object);
                 for (st.fields) |f| {
                     if (f.notes.unsaved) continue;
-                    const fv = v.object.get(f.name) orelse continue;
+                    const fv = v.object.get(f.name) orelse
+                        (if (f.notes.was.len > 0) v.object.get(f.notes.was) else null) orelse continue;
                     // A value the file has starts from its type's
                     // defaults (not whatever the field held: a part's
                     // field may be `undefined` by default).
                     c.initValue(f.type, @ptrCast(bytes + f.offset));
-                    try c.readValue(f.type, @ptrCast(bytes + f.offset), fv);
+                    c.readValue(f.type, @ptrCast(bytes + f.offset), fv) catch |e| {
+                        // A field whose type changed since: its default,
+                        // for the upgrade to fill.
+                        if (!(reshaped and e == error.BadFile)) return e;
+                        c.initValue(f.type, @ptrCast(bytes + f.offset));
+                    };
                 }
+                if (reshaped) if (st.upgrade) |up| {
+                    const old: Old = .{ .fields = &v.object, .data = c.data };
+                    up(ptr, &old) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadFile;
+                };
             },
             .array => |a| {
                 if (v != .array) return error.BadFile;
@@ -740,4 +1061,74 @@ test "objects referred to only inside a value saved in a form of its own are wri
     const nb = r.partAs(Board, back.roots[0]).?;
     try std.testing.expectEqual(@as(usize, 1), nb.notes.list.items.len);
     try std.testing.expectEqualStrings("hello", r.partAs(Note, nb.notes.list.items[0].obj.?).?.text);
+}
+
+const OldNote = struct {
+    pub const _class = .{ .name = "Note" };
+    text: []const u8 = "",
+    size: u32 = 0,
+    colour: u8 = 0,
+};
+
+const NewNote = struct {
+    pub const _class = .{ .name = "Note" };
+    pub const _fields = .{ .points = .{ .was = "size" } };
+    content: Content = .empty,
+    points: u32 = 0,
+    /// Was a number, now a name: an old file's number is not read.
+    colour: []const u8 = "",
+    pub const Content = union(enum) { empty, text: []const u8 };
+
+    pub fn _upgrade(n: *NewNote, old: *const Old) !void {
+        if (try old.string("text")) |t| n.content = .{ .text = t };
+    }
+};
+
+test "a file carries its type descriptors: renamed fields, changed types and upgrades read older files" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    var r1: Registry = .{ .track = false };
+    defer r1.deinit(al);
+    _ = try r1.class(al, OldNote);
+    const o = try r1.create(al, r1.idOf(OldNote).?);
+    defer r1.destroy(al, o);
+    r1.partAs(OldNote, o).?.* = .{ .text = "hello", .size = 12, .colour = 3 };
+    var buf: std.Io.Writer.Allocating = .init(al);
+    defer buf.deinit();
+    try write(&r1, al, &.{o}, &buf.writer);
+    // The descriptors: the class, its part's fields and their types.
+    try std.testing.expect(std.mem.indexOf(u8, buf.written(), "\"types\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.written(), "\"kind\": \"class\"") != null);
+
+    var r2: Registry = .{ .track = false };
+    defer r2.deinit(al);
+    _ = try r2.class(al, NewNote);
+    // The part's shape differs: read with the upgrade.
+    try std.testing.expect(shapeHash(&r1, r1.get(r1.idOf(OldNote).?).?.type.class.part) != shapeHash(&r2, r2.get(r2.idOf(NewNote).?).?.type.class.part));
+    const back = try read(&r2, al, arena.allocator(), buf.written());
+    defer back.deinit(&r2, al);
+    const n = r2.partAs(NewNote, back.roots[0]).?;
+    try std.testing.expectEqualStrings("hello", n.content.text);
+    try std.testing.expectEqual(@as(u32, 12), n.points);
+    try std.testing.expectEqualStrings("", n.colour);
+
+    // A file written before descriptors were (version 1): the same, told
+    // by the field the type no longer has.
+    const v1 =
+        \\{"gom":1,"roots":[0],"objects":[{"class":"Note","parts":{"Note":{"text":"hi","size":9}}}]}
+    ;
+    const b1 = try read(&r2, al, arena.allocator(), v1);
+    defer b1.deinit(&r2, al);
+    try std.testing.expectEqualStrings("hi", r2.partAs(NewNote, b1.roots[0]).?.content.text);
+    try std.testing.expectEqual(@as(u32, 9), r2.partAs(NewNote, b1.roots[0]).?.points);
+
+    // Written and read by the same shape: no upgrade.
+    var buf2: std.Io.Writer.Allocating = .init(al);
+    defer buf2.deinit();
+    n.content = .{ .text = "kept" };
+    try write(&r2, al, back.roots, &buf2.writer);
+    const again = try read(&r2, al, arena.allocator(), buf2.written());
+    defer again.deinit(&r2, al);
+    try std.testing.expectEqualStrings("kept", r2.partAs(NewNote, again.roots[0]).?.content.text);
 }
