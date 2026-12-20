@@ -145,13 +145,13 @@ pub fn writeWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *
     defer order.deinit(al);
     var index: std.AutoHashMapUnmanaged(*Header, u32) = .empty;
     defer index.deinit(al);
-    try serial.gather(r, al, roots, &order, &index);
+    try serial.gatherWith(r, al, roots, &order, &index, opts.outside);
 
     // The values first: writing may reach objects only a form of its own
     // refers to, which join the end.
     var body: Out = .{ .al = al };
     defer body.buf.deinit(al);
-    const seen: serial.Seen = .{ .al = al, .order = &order, .index = &index };
+    const seen: serial.Seen = .{ .al = al, .order = &order, .index = &index, .outside = opts.outside };
     var k: usize = 0;
     while (k < order.items.len) : (k += 1) {
         const o = order.items[k];
@@ -173,7 +173,7 @@ pub fn writeWith(r: *const Registry, al: Allocator, roots: []const *Header, w: *
     defer head.buf.deinit(al);
     try head.raw(magic);
     try head.int(u16, version);
-    try head.int(u16, @as(u16, if (opts.identity != null) 1 else 0) | @as(u16, if (opts.types != null) 2 else 0));
+    try head.int(u16, @as(u16, if (opts.identity != null) 1 else 0) | @as(u16, if (opts.types != null) 2 else 0) | @as(u16, if (opts.outside != null) 4 else 0));
     if (opts.types == null) try own.writeInto(r, &head);
     try head.int(u32, @intCast(order.items.len));
     for (order.items) |o| {
@@ -374,13 +374,19 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
         },
         .ref => {
             const p: *const ?*Header = @ptrCast(@alignCast(ptr));
-            try o.int(u32, if (p.*) |to| try seen.get(to) + 1 else 0);
+            // 0 none, then this file's objects (plus one); with the top
+            // bit, an object saved in another file of the set, by number.
+            try o.int(u32, if (p.*) |to| if (seen.elsewhere(to)) |n| outside_bit | n else try seen.get(to) + 1 else 0);
         },
         else => {},
     }
 }
 
 // ------------------------------------------------------------- reading
+
+/// A reference's top bit: its target is saved in another file of the set
+/// (`serial.Outside`), the rest its number there.
+const outside_bit: u32 = 1 << 31;
 
 pub const ReadError = serial.ReadError || error{Truncated};
 
@@ -599,7 +605,7 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8,
         made += 1;
         if (opts.identity) |ids| if (id) |v| try ids.assign(al, out[made - 1], @enumFromInt(v));
     }
-    var ctx: Ctx = .{ .r = r, .data = data, .scratch = sa, .types = h.types, .objects = out, .in = &h.in };
+    var ctx: Ctx = .{ .r = r, .data = data, .scratch = sa, .types = h.types, .objects = out, .in = &h.in, .later = opts.later, .later_al = opts.later_al orelse al };
     var nb: [256]u8 = undefined;
     for (h.classes, out) |c, obj| {
         var fb: [32]u32 = undefined;
@@ -632,6 +638,8 @@ const Ctx = struct {
     types: []const FType,
     objects: []*Header,
     in: *In,
+    later: ?*serial.Later = null,
+    later_al: ?Allocator = null,
 
     fn ft(c: *const Ctx, i: u32) *const FType {
         return &c.types[i];
@@ -858,7 +866,12 @@ const Ctx = struct {
                 if (ftype.kind != .ref) return c.skip(f);
                 const x = try c.in.int(u32);
                 const p: *?*Header = @ptrCast(@alignCast(ptr));
-                if (x == 0) {
+                if (x & outside_bit != 0) {
+                    // In another file of the set: set once all are read.
+                    const l = c.later orelse return error.BadFile;
+                    p.* = null;
+                    try l.list.append(c.later_al.?, .{ .slot = p, .n = x & ~outside_bit });
+                } else if (x == 0) {
                     p.* = null;
                 } else {
                     if (x - 1 >= c.objects.len) return error.BadFile;
@@ -991,6 +1004,11 @@ const JsonCtx = struct {
             },
             .ref => blk: {
                 const x = try c.in.int(u32);
+                if (x & outside_bit != 0) {
+                    var m: std.json.ObjectMap = .empty;
+                    try m.put(c.a, "outside", .{ .integer = x & ~outside_bit });
+                    break :blk .{ .object = m };
+                }
                 break :blk if (x == 0) .null else .{ .integer = x - 1 };
             },
             else => .null,
@@ -1267,4 +1285,57 @@ test "files sharing one type table: each holds only its values" {
     const t1 = try serial.readWith(&r, aa, aa, f1.written(), .{ .types = &types });
     try std.testing.expectEqualStrings("two", S.partAs(&r, Space, t1.roots[0]).?.name);
     try std.testing.expectEqualStrings("one", S.partAs(&r, Space, S.partAs(&r, Sketch, t1.roots[0]).?.back.obj.?).?.name);
+}
+
+test "files of one set: an object saved once, referred to from another file by number" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const S = model.Static(.{ Frame, Sketch });
+    var r: Registry = .{ .track = false };
+    defer r.deinit(al);
+    try S.register(&r, al);
+    const a = try S.create(&r, aa, Frame);
+    S.partAs(&r, Space, a).?.name = "one";
+    const b = try S.create(&r, aa, Sketch);
+    S.partAs(&r, Space, b).?.name = "two";
+    S.partAs(&r, Sketch, b).?.back = .{ .obj = a };
+    S.partAs(&r, Frame, a).?.shown_in = .{ .obj = b };
+    // The set: a is its object 0, b its object 1.
+    var outside: serial.Outside = .{};
+    defer outside.deinit(al);
+    try outside.put(al, a, 0);
+    try outside.put(al, b, 1);
+    var table: TypeTable = .{};
+    defer table.deinit(al);
+    var fa: std.Io.Writer.Allocating = .init(al);
+    defer fa.deinit();
+    var fb: std.Io.Writer.Allocating = .init(al);
+    defer fb.deinit();
+    try serial.writeWith(&r, al, &.{a}, &fa.writer, .{ .types = &table, .outside = &outside });
+    try serial.writeWith(&r, al, &.{b}, &fb.writer, .{ .types = &table, .outside = &outside });
+    var tf: std.Io.Writer.Allocating = .init(al);
+    defer tf.deinit();
+    try table.write(&r, al, &tf.writer);
+    var types = try readTypes(al, tf.written());
+    defer types.deinit();
+    // Without somewhere for the other file's references: refused.
+    try std.testing.expectError(error.BadFile, serial.readWith(&r, aa, aa, fb.written(), .{ .types = &types }));
+    var later: serial.Later = .{};
+    defer later.deinit(al);
+    const ta = try serial.readWith(&r, aa, aa, fa.written(), .{ .types = &types, .later = &later, .later_al = al });
+    const tb = try serial.readWith(&r, aa, aa, fb.written(), .{ .types = &types, .later = &later, .later_al = al });
+    // Each file holds its own object only.
+    try std.testing.expectEqual(@as(usize, 1), ta.objects.len);
+    try std.testing.expectEqual(@as(usize, 1), tb.objects.len);
+    try later.resolve(&.{ ta.roots[0], tb.roots[0] });
+    try std.testing.expectEqual(ta.roots[0], S.partAs(&r, Sketch, tb.roots[0]).?.back.obj.?);
+    try std.testing.expectEqual(tb.roots[0], S.partAs(&r, Frame, ta.roots[0]).?.shown_in.obj.?);
+    try std.testing.expectError(error.BadFile, later.resolve(&.{ta.roots[0]}));
+    // The dump names the number.
+    var d: std.Io.Writer.Allocating = .init(al);
+    defer d.deinit();
+    try dump(al, fb.written(), &types, &d.writer);
+    try std.testing.expect(std.mem.indexOf(u8, d.written(), "\"outside\"") != null);
 }

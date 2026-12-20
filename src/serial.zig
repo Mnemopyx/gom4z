@@ -56,7 +56,51 @@ pub const version = 2;
 
 pub const WriteError = std.Io.Writer.Error || Allocator.Error;
 
+/// Objects saved in other files of one set (an archive's entries), each
+/// by its number in the set. A file written with it holds a reference to
+/// one of them as that number, not the object: each object is saved once,
+/// in its own file, however many files refer to it (Mnemopyx 2026-12-20:
+/// "getting everything in the GOM tree to be legit serializable GOM
+/// objects").
+pub const Outside = struct {
+    at: std.AutoHashMapUnmanaged(*Header, u32) = .empty,
+
+    pub fn deinit(o: *Outside, al: Allocator) void {
+        o.at.deinit(al);
+    }
+
+    /// Numbers `obj` as the set's object `n`.
+    pub fn put(o: *Outside, al: Allocator, obj: *Header, n: u32) Allocator.Error!void {
+        try o.at.put(al, obj, n);
+    }
+};
+
+/// References to objects in other files of the set, as read: each slot
+/// and the number its object has in the set. Set once every file of the
+/// set is read (`resolve`).
+pub const Later = struct {
+    list: std.ArrayList(Slot) = .empty,
+
+    pub const Slot = struct { slot: *?*Header, n: u32 };
+
+    pub fn deinit(l: *Later, al: Allocator) void {
+        l.list.deinit(al);
+    }
+
+    /// Points every slot at its object: `objects[n]`, the set's object
+    /// `n`. A number past them, or one with no object, is a bad file.
+    pub fn resolve(l: *const Later, objects: []const ?*Header) error{BadFile}!void {
+        for (l.list.items) |x| {
+            if (x.n >= objects.len) return error.BadFile;
+            x.slot.* = objects[x.n] orelse return error.BadFile;
+        }
+    }
+};
+
 pub const WriteOptions = struct {
+    /// Binary: objects saved in other files of the set; references to
+    /// them are written by number (`Outside`).
+    outside: ?*const Outside = null,
     /// Records the ID of each object that has one in this table.
     identity: ?*const Identity = null,
     /// Binary: the type descriptors go into this table, shared by several
@@ -65,6 +109,12 @@ pub const WriteOptions = struct {
 };
 
 pub const ReadOptions = struct {
+    /// Binary: where references to objects in other files of the set go,
+    /// to be set once they are all read (`Later.resolve`). A file with
+    /// such references read without it is a bad file.
+    later: ?*Later = null,
+    /// The allocator `later` grows by.
+    later_al: ?Allocator = null,
     /// Gives each object read with an ID that ID in this table.
     identity: ?*Identity = null,
     /// Binary: the shared type table a file written with one needs
@@ -87,6 +137,12 @@ pub fn writeJson(r: *const Registry, al: Allocator, roots: []const *Header, w: *
 /// Every object reachable from `roots` through `Ref`s, each once,
 /// breadth-first (the roots first), and each one's place.
 pub fn gather(r: *const Registry, al: Allocator, roots: []const *Header, order: *std.ArrayList(*Header), index: *std.AutoHashMapUnmanaged(*Header, u32)) Allocator.Error!void {
+    return gatherWith(r, al, roots, order, index, null);
+}
+
+/// `gather`, stopping at objects saved in other files of the set
+/// (`outside`; the roots are always gathered).
+pub fn gatherWith(r: *const Registry, al: Allocator, roots: []const *Header, order: *std.ArrayList(*Header), index: *std.AutoHashMapUnmanaged(*Header, u32), outside: ?*const Outside) Allocator.Error!void {
     for (roots) |o| try reach(r, al, o, order, index);
     var i: usize = 0;
     while (i < order.items.len) : (i += 1) {
@@ -95,15 +151,17 @@ pub fn gather(r: *const Registry, al: Allocator, roots: []const *Header, order: 
             r: *const Registry,
             order: *std.ArrayList(*Header),
             index: *std.AutoHashMapUnmanaged(*Header, u32),
+            outside: ?*const Outside,
             err: ?Allocator.Error = null,
             fn f(c: *@This(), to: *Header) void {
                 if (c.err != null) return;
+                if (c.outside) |os| if (os.at.contains(to) and !c.index.contains(to)) return;
                 reach(c.r, c.al, to, c.order, c.index) catch |e| {
                     c.err = e;
                 };
             }
         };
-        var c: C = .{ .al = al, .r = r, .order = order, .index = index };
+        var c: C = .{ .al = al, .r = r, .order = order, .index = index, .outside = outside };
         r.eachSavedRef(order.items[i], &c, C.f);
         if (c.err) |e| return e;
     }
@@ -419,6 +477,14 @@ pub const Seen = struct {
     al: Allocator,
     order: *std.ArrayList(*Header),
     index: *std.AutoHashMapUnmanaged(*Header, u32),
+    outside: ?*const Outside = null,
+
+    /// Object `o`'s number in the set, if it is saved in another file.
+    pub fn elsewhere(x: Seen, o: *Header) ?u32 {
+        const os = x.outside orelse return null;
+        if (x.index.contains(o)) return null;
+        return os.at.get(o);
+    }
 
     pub fn get(x: Seen, o: *Header) Allocator.Error!u32 {
         const g = try x.index.getOrPut(x.al, o);
