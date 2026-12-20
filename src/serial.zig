@@ -500,7 +500,7 @@ pub fn reach(r: *const Registry, al: Allocator, o: *Header, order: *std.ArrayLis
 pub fn writable(r: *const Registry, t: TypeId) bool {
     return switch (r.get(t).?.type) {
         .void, .namespace, .@"opaque", .class => false,
-        .pointer => |p| p.size == .slice and p.child != .none and writable(r, p.child),
+        .pointer => |p| p.child != .none and (p.size == .slice or (p.size == .one and p.is_const and r.get(p.child).?.type != .class and !r.get(p.child).?.is_part)) and writable(r, p.child),
         .@"union" => |u| u.reachable(),
         .optional => |o| (o.some != null or o.payload_size != 0) and writable(r, o.child),
         .array => |a| writable(r, a.child),
@@ -588,6 +588,11 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId
             try s.endArray();
         },
         .pointer => |p| {
+            // One value (a transform held out of line): written as itself.
+            if (p.size == .one) {
+                const one: *const *anyopaque = @ptrCast(@alignCast(ptr));
+                return writeValue(r, s, index, p.child, one.*);
+            }
             const sl: *const []u8 = @ptrCast(@alignCast(ptr));
             const ci = r.get(p.child).?;
             if (ci.type == .int and ci.size == 1) return writeBytes(s, sl.ptr[0..sl.len]);
@@ -961,7 +966,17 @@ const Ctx = struct {
                     try c.readValue(a.child, @ptrCast(bytes + k * sz), x);
             },
             .pointer => |p| {
-                if (p.size != .slice or p.child == .none) return;
+                if (p.child == .none) return;
+                if (p.size == .one) {
+                    const ci = r.get(p.child).?;
+                    const mem = c.data.rawAlloc(@max(1, ci.size), ci.alignment, @returnAddress()) orelse return error.OutOfMemory;
+                    c.initValue(p.child, mem);
+                    try c.readValue(p.child, mem, v);
+                    const one: **anyopaque = @ptrCast(@alignCast(ptr));
+                    one.* = mem;
+                    return;
+                }
+                if (p.size != .slice) return;
                 const ci = r.get(p.child).?;
                 const sl: *[]u8 = @ptrCast(@alignCast(ptr));
                 if (v == .string and ci.type == .int and ci.size == 1) {

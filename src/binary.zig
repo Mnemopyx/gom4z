@@ -355,6 +355,11 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
             for (0..a.len) |k| try writeValue(r, o, seen, a.child, @ptrCast(bytes + k * sz));
         },
         .pointer => |p| {
+            // One value (a transform held out of line): written as itself.
+            if (p.size == .one) {
+                const one: *const *anyopaque = @ptrCast(@alignCast(ptr));
+                return writeValue(r, o, seen, p.child, one.*);
+            }
             const sl: *const []u8 = @ptrCast(@alignCast(ptr));
             const ci = r.get(p.child).?;
             try o.int(u32, @intCast(sl.len));
@@ -755,7 +760,7 @@ const Define = struct {
             .pointer => blk: {
                 if (ft.size != .slice and ft.size != .one) return null;
                 const child = try d.typeOf(ft.child orelse return null) orelse return null;
-                break :blk try d.add(ft, if (ft.size == .slice) rules.slice else rules.pointer, .{ .pointer = .{ .child = child, .size = ft.size, .is_const = false } });
+                break :blk try d.add(ft, if (ft.size == .slice) rules.slice else rules.pointer, .{ .pointer = .{ .child = child, .size = ft.size, .is_const = ft.size == .one } });
             },
             .ref => blk: {
                 const c = ft.child orelse return null;
@@ -849,6 +854,7 @@ const Ctx = struct {
             .array => for (0..t.len) |_| try c.skip(t.child.?),
             .pointer => {
                 if (!t.writable) return;
+                if (t.size == .one) return c.skip(t.child.?);
                 const n = try c.in.int(u32);
                 const ch = c.ft(t.child.?);
                 if (ch.kind == .int and ch.bits == 8) {
@@ -1008,7 +1014,18 @@ const Ctx = struct {
                 }
             },
             .pointer => |p| {
-                if (p.size != .slice or p.child == .none) return c.skip(f);
+                if (p.child == .none) return c.skip(f);
+                if (p.size == .one) {
+                    if (ftype.kind != .pointer or ftype.size != .one or !ftype.writable) return c.skip(f);
+                    const ci = r.get(p.child).?;
+                    const mem = c.data.rawAlloc(@max(1, ci.size), ci.alignment, @returnAddress()) orelse return error.OutOfMemory;
+                    initValue(r, p.child, mem);
+                    try c.readValue(ftype.child.?, p.child, mem);
+                    const one: **anyopaque = @ptrCast(@alignCast(ptr));
+                    one.* = mem;
+                    return;
+                }
+                if (p.size != .slice) return c.skip(f);
                 // An enum value that is text now: its name.
                 if (ftype.kind == .@"enum") {
                     const ci = r.get(p.child).?;
@@ -1881,4 +1898,40 @@ test "a class the reader lacks: defined from the file's types, read and written 
     try std.testing.expectEqualStrings("plain", N.partAs(&rn, Composite, b.base.obj.?).?.name);
     try std.testing.expectEqual(@as(u16, 3), b.shape.notched.count);
     try std.testing.expectEqual(@as(f64, 0.5), b.shape.notched.depth);
+}
+
+test "a value held out of line (a pointer to one value): saved as itself, read into the data allocator" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const Xf = struct { rotate: f64 = 0, skew_x: f64 = 0, scale: [2]f64 = .{ 1, 1 }, move: [2]f64 = .{ 0, 0 } };
+    const Probe = struct {
+        pub const _class = .{};
+        name: []const u8 = "",
+        xf: ?*const Xf = null,
+        other: ?*const Xf = null,
+    };
+    var r: Registry = .{ .track = false };
+    defer r.deinit(al);
+    const S = model.Static(.{Probe});
+    try S.register(&r, al);
+    const o = try S.create(&r, aa, Probe);
+    const xf: Xf = .{ .rotate = 30, .skew_x = 5, .scale = .{ 2, -1 }, .move = .{ 7, 8 } };
+    S.partAs(&r, Probe, o).?.* = .{ .name = "p", .xf = &xf };
+    var f: std.Io.Writer.Allocating = .init(al);
+    defer f.deinit();
+    try write(&r, al, &.{o}, &f.writer);
+    const t = try serial.readWith(&r, aa, aa, f.written(), .{});
+    const b = S.partAs(&r, Probe, t.roots[0]).?;
+    try std.testing.expectEqual(@as(f64, 30), b.xf.?.rotate);
+    try std.testing.expectEqual(@as(f64, -1), b.xf.?.scale[1]);
+    try std.testing.expect(b.xf.? != &xf);
+    try std.testing.expect(b.other == null);
+    // JSON too.
+    var j: std.Io.Writer.Allocating = .init(al);
+    defer j.deinit();
+    try serial.writeJson(&r, al, &.{o}, &j.writer);
+    const tj = try serial.readWith(&r, aa, aa, j.written(), .{});
+    try std.testing.expectEqual(@as(f64, 8), S.partAs(&r, Probe, tj.roots[0]).?.xf.?.move[1]);
 }

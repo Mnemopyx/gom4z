@@ -190,6 +190,9 @@ pub const Info = struct {
     /// did not have, `binary.read`): its name and an enum's names and
     /// values are the registry's to free.
     from_file: bool = false,
+    /// A class's own part (`Class.part`): a pointer to one is a pointer
+    /// to an object, never a value held out of line.
+    is_part: bool = false,
 };
 
 pub const Type = union(enum) {
@@ -680,7 +683,7 @@ pub const Registry = struct {
             .optional => |o| r.get(o.child).?.holds_refs,
             .array => |a| r.get(a.child).?.holds_refs,
             // Only slices are walked: a single pointer may point anywhere.
-            .pointer => |p| p.size == .slice and p.child != .none and r.get(p.child).?.holds_refs,
+            .pointer => |p| (p.size == .slice or p.size == .one) and p.child != .none and r.get(p.child).?.holds_refs,
             .class => |c| r.get(c.part).?.holds_refs or (c.parent != .none and r.get(c.parent).?.holds_refs),
             else => false,
         };
@@ -787,6 +790,7 @@ pub const Registry = struct {
             alignment = p.alignment;
             depth = p.type.class.depth + 1;
         }
+        r.infos.items[part_t.index()].is_part = true;
         const offset = part_align.forward(base_end);
         alignment = alignment.max(part_align);
         const size = alignment.forward(offset + part_size);
@@ -1045,7 +1049,11 @@ pub const Registry = struct {
                     if (f(ctx, x)) r.walkInside(x, ctx, f);
                 }
             },
-            .pointer => |p| if (p.size == .slice and p.child != .none) {
+            .pointer => |p| if (p.size == .one and p.child != .none) {
+                const one: *const *anyopaque = @ptrCast(@alignCast(v.ptr));
+                const x: Visit = .{ .name = v.name, .type = p.child, .ptr = one.*, .depth = d };
+                if (f(ctx, x)) r.walkInside(x, ctx, f);
+            } else if (p.size == .slice and p.child != .none) {
                 const sl: *const []u8 = @ptrCast(@alignCast(v.ptr));
                 const sz = r.get(p.child).?.size;
                 if (sz == 0) return;
