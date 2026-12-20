@@ -968,6 +968,19 @@ const Ctx = struct {
             },
             .pointer => |p| {
                 if (p.size != .slice or p.child == .none) return c.skip(f);
+                // An enum value that is text now: its name.
+                if (ftype.kind == .@"enum") {
+                    const ci = r.get(p.child).?;
+                    if (ci.type != .int or ci.size != 1) return c.skip(f);
+                    const tg = c.ft(ftype.tag.?);
+                    const v = try c.in.num(intBytes(tg.bits), tg.signed);
+                    const sl: *[]u8 = @ptrCast(@alignCast(ptr));
+                    for (ftype.names, ftype.values) |nm, x| if (x == v) {
+                        sl.* = try c.data.dupe(u8, nm);
+                        return;
+                    };
+                    return;
+                }
                 const from = if (ftype.kind == .@"struct" and ftype.list) (listItems(c.types, ftype) orelse return error.BadFile) else f;
                 const fp = c.ft(from);
                 if (fp.kind != .pointer or !fp.writable) return c.skip(from);
@@ -1419,6 +1432,42 @@ test "a binary file of an older shape: by name, converted, upgraded" {
     try std.testing.expectEqual(@as(u32, 42), n.gone_twice);
     // A union field gone: its default.
     try std.testing.expectEqual(@as(u8, 9), r2.partAs(NewNote, tree.roots[1]).?.shape.ring);
+}
+
+// An enum field that became text (a unit's name, now its symbol).
+const OldMeasure = struct {
+    pub const _class = .{ .name = "Measured" };
+    q: struct { v: f64 = 0, unit: enum { mm, pt, percent } = .mm } = .{},
+    name: enum { first, second } = .first,
+};
+const NewMeasure = struct {
+    pub const _class = .{ .name = "Measured" };
+    q: @import("units.zig").Quantity = .{ .v = 0 },
+    name: []const u8 = "",
+};
+
+test "an enum value read where text is held now: its name" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var r1: Registry = .{ .track = false };
+    defer r1.deinit(al);
+    _ = try r1.class(al, OldMeasure);
+    const o = try r1.create(aa, r1.idOf(OldMeasure).?);
+    r1.partAs(OldMeasure, o).?.* = .{ .q = .{ .v = 12, .unit = .pt }, .name = .second };
+    var buf: std.Io.Writer.Allocating = .init(al);
+    defer buf.deinit();
+    try write(&r1, al, &.{o}, &buf.writer);
+
+    var r2: Registry = .{ .track = false };
+    defer r2.deinit(al);
+    _ = try r2.class(al, NewMeasure);
+    const tree = try read(&r2, aa, aa, buf.written());
+    const n = r2.partAs(NewMeasure, tree.roots[0]).?;
+    try std.testing.expectEqualStrings("second", n.name);
+    try std.testing.expectEqual(@as(f64, 12), n.q.v);
+    try std.testing.expectEqual(@import("units.zig").pt, n.q.unit);
 }
 
 test "a truncated or damaged binary file is refused, not read past" {
