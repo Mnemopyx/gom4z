@@ -705,8 +705,15 @@ pub const Registry = struct {
     /// `Owner.field` (`Geometry.kind.circle`), never by the compiler's
     /// numbered name, which moves with any edit to the source.
     fn fieldType(r: *Registry, al: Allocator, comptime F: type, comptime owner: []const u8, comptime fname: []const u8) Error!TypeId {
-        if (comptime isClass(F) or !isAnonymous(F)) return r.valueType(al, F);
+        if (comptime isClass(F) or !(isAnonymous(F) or holdsAnonymous(F))) return r.valueType(al, F);
         return r.zigTypeAs(al, F, owner ++ "." ++ fname);
+    }
+
+    /// What an optional, array or pointer holds: an anonymous one named
+    /// `label.item` (`DrawnPath.marks.item`).
+    fn innerType(r: *Registry, al: Allocator, comptime C: type, comptime label: []const u8) Error!TypeId {
+        if (comptime isClass(C) or !(isAnonymous(C) or holdsAnonymous(C))) return r.valueType(al, C);
+        return r.zigTypeAs(al, C, label ++ ".item");
     }
 
     fn zigTypeAs(r: *Registry, al: Allocator, comptime T: type, comptime label: []const u8) Error!TypeId {
@@ -773,12 +780,12 @@ pub const Registry = struct {
                     .access = if (u.tag_type != null) &UnionAccessOf(T).access else null,
                 } };
             },
-            .optional => |o| .{ .optional = .{ .child = try r.valueType(al, o.child), .some = &OptionalAccessOf(T).some, .set = &OptionalAccessOf(T).set, .zero_null = comptime rules.zeroNull(o.child) } },
+            .optional => |o| .{ .optional = .{ .child = try r.innerType(al, o.child, label), .some = &OptionalAccessOf(T).some, .set = &OptionalAccessOf(T).set, .zero_null = comptime rules.zeroNull(o.child) } },
             // An error set: its value, an error's number.
             .error_set => .{ .int = .{ .signedness = .unsigned, .bits = @bitSizeOf(anyerror) } },
-            .array => |a| .{ .array = .{ .child = try r.valueType(al, a.child), .len = a.len, .sentinel = a.sentinel_ptr != null } },
+            .array => |a| .{ .array = .{ .child = try r.innerType(al, a.child, label), .len = a.len, .sentinel = a.sentinel_ptr != null } },
             .pointer => |p| .{ .pointer = .{
-                .child = if (comptime hasSize(p.child)) try r.valueType(al, p.child) else .none,
+                .child = if (comptime hasSize(p.child)) try r.innerType(al, p.child, label) else .none,
                 .size = p.size,
                 .is_const = p.attrs.@"const",
             } },
@@ -1620,6 +1627,17 @@ fn isAnonymous(comptime T: type) bool {
     return false;
 }
 
+/// An optional, array or pointer of an anonymous type (at any depth).
+fn holdsAnonymous(comptime T: type) bool {
+    const C = switch (@typeInfo(T)) {
+        .optional => |o| o.child,
+        .array => |a| a.child,
+        .pointer => |p| p.child,
+        else => return false,
+    };
+    return isAnonymous(C) or holdsAnonymous(C);
+}
+
 fn shortName(comptime T: type) []const u8 {
     const full = @typeName(T);
     // The last part outside brackets: `space_list.Canvas` -> `Canvas`.
@@ -2088,4 +2106,17 @@ test "anonymous types are named by where they are" {
     const u = r.get(kind).?.type.@"union";
     try std.testing.expectEqualStrings("Shape2.kind.bar", r.get(u.fields[1].type).?.name);
     try std.testing.expectEqualStrings("Shape2.kind.tag", r.get(u.tag).?.name);
+}
+
+const Marks = struct {
+    marks: []const struct { x: f64 } = &.{},
+};
+
+test "an anonymous type inside a slice is named by its field" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const t = try r.zigType(al, Marks);
+    const sl = r.get(t).?.type.@"struct".fields[0].type;
+    try std.testing.expectEqualStrings("Marks.marks.item", r.get(r.get(sl).?.type.pointer.child).?.name);
 }
