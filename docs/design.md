@@ -676,6 +676,7 @@ gom4z is its own repository, github.com/Mnemopyx/gom4z (MIT), and work happens o
 
 **Planned (not built):**
 
+- Direction (Mnemopyx, 21 Dec): eventually zparades leans into the GOM, with its OCCT Zig API built on classes and reactivity. For now, gom4z work serves Graven's march to 1.0.
 - Typed reactive access (`c.get(self, .level)`) and no allocation per recompute.
 - Wasm thunks and trampolines, handle tables, per-class field imports, and imports checked for scope and type hash at instantiation.
 - Functions and interfaces saved in files. Interfaces in the type table as a kind of their own.
