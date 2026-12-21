@@ -529,6 +529,12 @@ A value that is not an object can still be referred to by its place in a list. A
 
 A type the source never named (`kind: union(enum) { … }`, a union's `struct { … }` payloads, what an optional or slice holds) is named by where it is: `Geometry.kind`, `Geometry.kind.circle`, `Geometry.kind.tag`, `DrawnPath.stroke.item`. The compiler's own names (`Geometry__union_7415`) moved with any edit to the source, and files carry type names.
 
+## Fields by name, scoped classes (built 2026-12-21)
+
+`Registry.fieldOf(obj, name)` finds a field of an object through the type table: in its own part or any part above. `number` and `setNumber` read and write ints, floats, bools and enums as f64. `clone` copies an object's bytes into a new one. These let code work on a class it does not know, such as a composite type that only a file described, by its parameters' names.
+
+A class may name its scope: `_class = .{ .scope = "zparades" }` puts it in that namespace from the root, made on first use. A library's names then never clash with its host's: `zparades.Dial` sits beside Graven's `Dial`. Files carry the qualified name.
+
 ## Status and open questions
 
 The code lives in Graven for now, in `lib/core/typed`, on Graven’s `ui-dev` branch. It depends only on `std`, so it can move to its own repository; no repository has been created yet.
