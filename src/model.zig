@@ -697,6 +697,19 @@ pub const Registry = struct {
     /// Zig type `T` in the table (and every type it is made of): its ID. A
     /// tagged struct comes in as a class.
     pub fn zigType(r: *Registry, al: Allocator, comptime T: type) Error!TypeId {
+        return r.zigTypeAs(al, T, comptime shortName(T));
+    }
+
+    /// A field's type: an anonymous one (`kind: union(enum) { … }`, a
+    /// union's `struct { … }` payloads) is named by where it is,
+    /// `Owner.field` (`Geometry.kind.circle`), never by the compiler's
+    /// numbered name, which moves with any edit to the source.
+    fn fieldType(r: *Registry, al: Allocator, comptime F: type, comptime owner: []const u8, comptime fname: []const u8) Error!TypeId {
+        if (comptime isClass(F) or !isAnonymous(F)) return r.valueType(al, F);
+        return r.zigTypeAs(al, F, owner ++ "." ++ fname);
+    }
+
+    fn zigTypeAs(r: *Registry, al: Allocator, comptime T: type, comptime label: []const u8) Error!TypeId {
         if (r.zig.get(zigKey(T))) |t| return t;
         if (comptime isClass(T)) return r.class(al, T);
         comptime rules.check(T);
@@ -704,7 +717,7 @@ pub const Registry = struct {
         const size: u32 = if (comptime hasSize(T)) @sizeOf(T) else 0;
         const alignment: Alignment = if (comptime hasSize(T)) .of(T) else .@"1";
         // Its place first, so a type reached again through a pointer finds it.
-        const t = try r.add(al, .{ .name = shortName(T), .size = size, .alignment = alignment, .type = .@"opaque" });
+        const t = try r.add(al, .{ .name = label, .size = size, .alignment = alignment, .type = .@"opaque" });
         try r.zig.put(al, zigKey(T), t);
         const ty: Type = switch (info) {
             .void => .void,
@@ -733,7 +746,7 @@ pub const Registry = struct {
                 const fields = try al.alloc(Field, s.field_names.len);
                 const list = comptime isList(T);
                 inline for (s.field_names, s.field_types, s.field_attrs, 0..) |fname, ftype, at, i| {
-                    fields[i] = .{ .name = fname, .type = try r.valueType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname), .alignment = if (at.@"align") |x| @intCast(x) else 0, .default = at.default_value_ptr };
+                    fields[i] = .{ .name = fname, .type = try r.fieldType(al, ftype, label, fname), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname), .alignment = if (at.@"align") |x| @intCast(x) else 0, .default = at.default_value_ptr };
                     if (list and comptime std.mem.eql(u8, fname, "capacity")) fields[i].notes.unsaved = true;
                 }
                 if (comptime hasCodec(T)) {
@@ -752,10 +765,10 @@ pub const Registry = struct {
             .@"union" => |u| blk: {
                 const fields = try al.alloc(Field, u.field_names.len);
                 inline for (u.field_names, u.field_types, 0..) |fname, ftype, i| {
-                    fields[i] = .{ .name = fname, .type = try r.valueType(al, ftype), .offset = 0 };
+                    fields[i] = .{ .name = fname, .type = try r.fieldType(al, ftype, label, fname), .offset = 0 };
                 }
                 break :blk .{ .@"union" = .{
-                    .tag = if (u.tag_type) |Tag| try r.zigType(al, Tag) else .none,
+                    .tag = if (u.tag_type) |Tag| (if (comptime isAnonymous(Tag)) try r.zigTypeAs(al, Tag, label ++ ".tag") else try r.zigType(al, Tag)) else .none,
                     .fields = fields,
                     .access = if (u.tag_type != null) &UnionAccessOf(T).access else null,
                 } };
@@ -855,7 +868,7 @@ pub const Registry = struct {
         const s = @typeInfo(T).@"struct";
         const fields = try al.alloc(Field, s.field_names.len);
         inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
-            fields[i] = .{ .name = fname, .type = try r.valueType(al, ftype), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
+            fields[i] = .{ .name = fname, .type = try r.fieldType(al, ftype, name, fname), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
         }
         const pk: Type = .{ .@"struct" = .{ .fields = fields, .upgrade = upgradeOf(T), .saved = savedOf(T) } };
         r.infos.items[part_t.index()].type = pk;
@@ -1592,6 +1605,21 @@ fn hasSize(comptime T: type) bool {
     };
 }
 
+/// A struct, union, enum or opaque type the source never named: the
+/// compiler calls it `Owner__union_7415`, a number any edit moves.
+fn isAnonymous(comptime T: type) bool {
+    switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => {},
+        else => return false,
+    }
+    @setEvalBranchQuota(100_000);
+    const n = @typeName(T);
+    inline for (.{ "__struct_", "__union_", "__enum_", "__opaque_" }) |k| {
+        if (comptime std.mem.indexOf(u8, n, k) != null) return true;
+    }
+    return false;
+}
+
 fn shortName(comptime T: type) []const u8 {
     const full = @typeName(T);
     // The last part outside brackets: `space_list.Canvas` -> `Canvas`.
@@ -2041,4 +2069,23 @@ test "an int may name a place in a list of values (index_of)" {
     _ = try r.format(.{ .name = "a", .depth = 0, .ptr = &s.a, .type = fields[0].type, .notes = fields[0].notes }, &w);
     _ = try r.format(.{ .name = "b", .depth = 0, .ptr = &s.b, .type = fields[1].type, .notes = fields[1].notes }, &w);
     try std.testing.expectEqualStrings("@3@none", w.buffered());
+}
+
+const Shape2 = struct {
+    kind: union(enum) {
+        dot: struct { r: f64 },
+        bar: struct { w: f64, h: f64 },
+    },
+};
+
+test "anonymous types are named by where they are" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const t = try r.zigType(al, Shape2);
+    const kind = r.get(t).?.type.@"struct".fields[0].type;
+    try std.testing.expectEqualStrings("Shape2.kind", r.get(kind).?.name);
+    const u = r.get(kind).?.type.@"union";
+    try std.testing.expectEqualStrings("Shape2.kind.bar", r.get(u.fields[1].type).?.name);
+    try std.testing.expectEqualStrings("Shape2.kind.tag", r.get(u.tag).?.name);
 }
