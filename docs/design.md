@@ -523,6 +523,12 @@ Calling statically compiled code from code made at run time, and back (Mnemopyx:
 - **The calculator** (`examples/calc`, `zig build calc`): `math.zig` is its whole Zig side (std.math exposed, plus `integrate`, `root` and `slope` taking `Fn(fn (f64) f64)`). At the prompt, `x = …` assigns a local and `f(x) = x^2 + 1` defines a function (a run-time signature, a thunk evaluating the body with its parameters bound); either kind is handed to `integrate`, which calls back through the thunk.
 - Not yet: functions in files (they are never saved), Wasm thunks (the same `Thunk` shape over WAMR calls), interfaces in the type table as a kind of their own (they are Zig types and vtables today), more than 3 parameters in `at` and interface adapters.
 
+## References by place and anonymous type names (built 2026-12-21)
+
+A value that is not an object can still be referred to by its place in a list. A field noted `.{ .index_of = T }` holds an int naming `items[i]` of the nearest list of `T` its owner holds; its maximum value means none. zparades notes a sketch's geometry, constraint, group and unknown numbers this way, after Mnemopyx chose (21 Dec) union values in a typed list over one object per element. `format` shows such a value as `@n`.
+
+A type the source never named (`kind: union(enum) { … }`, a union's `struct { … }` payloads, what an optional or slice holds) is named by where it is: `Geometry.kind`, `Geometry.kind.circle`, `Geometry.kind.tag`, `DrawnPath.stroke.item`. The compiler's own names (`Geometry__union_7415`) moved with any edit to the source, and files carry type names.
+
 ## Status and open questions
 
 The code lives in Graven for now, in `lib/core/typed`, on Graven’s `ui-dev` branch. It depends only on `std`, so it can move to its own repository; no repository has been created yet.
