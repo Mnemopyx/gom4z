@@ -695,3 +695,7 @@ gom4z is its own repository, github.com/Mnemopyx/gom4z (MIT), and work happens o
 - Whether extension-owned objects live in Wasm linear memory or in host memory (the default).
 - Whether `id_of` stays a base note or moves fully into the identity layer.
 - Multiple dispatch: when, if ever, it is needed beyond single dispatch.
+
+## Value files (built 2026-12-21)
+
+One value with the objects it reaches, for what is saved outside an object tree (a host's action arguments, edits, layouts): `binary.writeValueFile(r, al, t, ptr, w, opts)` / `encodeValue`, read back with `readValueFile` / `decodeValue(T, …)`. The file is a tree file (flag 8) with no roots; the value follows the objects, under its type descriptor, and reads by name like an object's part. `serial.RefIds` (in `WriteOptions.refs` / `ReadOptions.refs`) lets the host write references to objects that outlive the file by ID (`idOf`; a reference is then `0xFFFFFFFF` and a u128) and find them again (`find(target class, id)`; without it they read as none); `shallow(class)` names classes always written so, described by name alone where only references reach them (no part in the type table), which keeps such files small. Graven uses it for history arguments, sheet edits, its recovery log and its views (21 Dec).
