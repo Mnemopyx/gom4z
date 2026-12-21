@@ -534,6 +534,17 @@ A type the source never named (`kind: union(enum) { … }`, a union's `struct { 
 `Registry.fieldOf(obj, name)` finds a field of an object through the type table: in its own part or any part above. `number` and `setNumber` read and write ints, floats, bools and enums as f64. `clone` copies an object's bytes into a new one. These let code work on a class it does not know, such as a composite type that only a file described, by its parameters' names.
 
 A class may name its scope: `_class = .{ .scope = "zparades" }` puts it in that namespace from the root, made on first use. A library's names then never clash with its host's: `zparades.Dial` sits beside Graven's `Dial`. Files carry the qualified name.
+## Reflection shaped like `@typeInfo` (built 2026-12-21)
+
+Mnemopyx asked how far run-time reflection can be made to look like Zig's compile-time reflection. `src/reflect.zig` has two reflectors with one interface: `reflect.ct` over Zig types and `reflect.Runtime` over a registry. `typeInfo` returns the same union, `TypeInfo(H)`, for both, shaped like Zig 0.17's `std.builtin.Type` (parallel `field_names` / `field_types` / `field_attrs`, `tag_type`, `field_values` …), with `H = type` at compile time and `TypeId` at run time. Both have `typeName`, `sizeOf`, `alignOf`, `offsetOf`, `hasField`, `FieldType`, `isA`, `field(v, name)`, `kindOf(v)`, `eachChild(v, ctx)` and readers for leaf values (`int`, `float`, `boolean`, `tagName`, `bytes`, `refObj`). Generic code takes either as `R: anytype` and is written once. The tests dump the same value through both reflectors and get identical text. A class reflects as one struct of all its parts, root class first, offsets from the object's start, with `base` naming the class it extends. A class defined at run time reflects the same way. `Runtime.toComptime(types, id, ctx)` goes back from a run-time ID to a compile-time `type`.
+
+The differences that remain are in Zig's language rules, not in the table:
+
+- **Switching on a value's type.** A function returning `type` cannot take a run-time value, so generic code switches on `R.kindOf(v)`. That function is `inline`, so with `ct` the result is still known at compile time and only the matching prong compiles.
+- **Loops.** `inline for` can't loop over a run-time list, so field, element and payload visits go through `eachChild`, which unrolls for `ct` and loops for `Runtime`.
+- **Missing fields.** Where Zig gives a compile error for a missing field, both reflectors return null.
+- **What the table cannot hold.** `comptime` fields, `type`, generic and inline functions, vectors and undeclared declarations. `ct` reports these as `.@"opaque"`, as the table does. Error sets are their numbers.
+- **gom4z's own kinds.** `.ref`, `.function` and `.namespace` have no `std.builtin.Type` counterpart.
 
 ## Status and open questions
 

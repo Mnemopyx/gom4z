@@ -53,6 +53,7 @@ test {
     _ = react;
     _ = units;
     _ = fns;
+    _ = reflect;
 }
 /// Functions exposed to run-time callers: reflected at compile time,
 /// called through generated thunks.
@@ -61,3 +62,5 @@ pub const Functions = fns.Functions;
 pub const Fn = fns.Fn;
 pub const Dyn = fns.Dyn;
 pub const Signature = model.Signature;
+/// Run-time reflection shaped like compile-time reflection.
+pub const reflect = @import("reflect.zig");
