@@ -199,7 +199,7 @@ fn writeTree(r: *const Registry, al: Allocator, roots: []const Obj, value: ?Valu
     defer own.deinit(al);
     const table = opts.types orelse &own;
     for (order.items) |o| try serial.collect(r, al, o.type, &table.list, &table.at);
-    if (value) |v| try serial.collect(r, al, v.t, &table.list, &table.at);
+    if (value) |v| try serial.collectWith(r, al, v.t, &table.list, &table.at, opts.refs);
     const at = &table.at;
 
     var head: Out = .{ .al = al };
@@ -345,9 +345,14 @@ fn writeDescriptor(r: *const Registry, o: *Out, at: *const std.AutoHashMapUnmana
             try o.int(u8, @intFromBool(g.fallible));
         },
         .function => |g| try o.int(u32, at.get(g).?),
-        .class => |c| {
+        // A class described by name alone (`serial.RefIds.shallow`):
+        // no parent, its part `no_part`.
+        .class => |c| if (at.get(c.part)) |pi| {
             try o.int(u32, plusOne(at, c.parent));
-            try o.int(u32, at.get(c.part).?);
+            try o.int(u32, pi);
+        } else {
+            try o.int(u32, 0);
+            try o.int(u32, no_part);
         },
         else => {},
     }
@@ -377,6 +382,9 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
                 const items = for (st.fields) |f| {
                     if (std.mem.eql(u8, f.name, "items")) break f;
                 } else unreachable;
+                // Items that are no values (pointers into objects): none
+                // written, as the type table describes the list.
+                if (!serial.writable(r, items.type)) return;
                 return writeValue(r, o, seen, items.type, @ptrCast(bytes + items.offset));
             }
             var arena: ?std.heap.ArenaAllocator = null;
@@ -438,6 +446,8 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
 /// A reference's top bit: its target is saved in another file of the set
 /// (`serial.Outside`), the rest its number there.
 const outside_bit: u32 = 1 << 31;
+/// A class's part in a file that describes it by name alone.
+const no_part: u32 = std.math.maxInt(u32);
 /// A reference written by ID (`serial.RefIds`): the ID follows, as u128.
 const by_id: u32 = 0xFFFF_FFFF;
 
@@ -530,7 +540,7 @@ fn readHead(a: Allocator, bytes: []const u8, shared: ?*const Types) ReadError!He
     const ids = try a.alloc(?u128, no);
     for (classes, ids) |*c, *id| {
         c.* = try in.int(u32);
-        if (c.* >= nt or types[c.*].kind != .class) return error.BadFile;
+        if (c.* >= nt or types[c.*].kind != .class or types[c.*].part == no_part) return error.BadFile;
         id.* = null;
         if (flags & 1 != 0) {
             if ((try in.int(u8)) != 0) id.* = try in.int(u128);
@@ -632,7 +642,7 @@ fn readDescriptors(a: Allocator, in_: *In) ReadError![]FType {
     // Every index in range.
     for (types) |t| {
         inline for (.{ "codec", "tag", "child", "parent" }) |f| if (@field(t, f)) |x| if (x >= nt) return error.BadFile;
-        if (t.kind == .class and t.part >= nt) return error.BadFile;
+        if (t.kind == .class and t.part >= nt and t.part != no_part) return error.BadFile;
         for (t.fields) |f| if (f.type >= nt) return error.BadFile;
     }
     return types;
@@ -866,6 +876,7 @@ const Define = struct {
                 break :blk try d.add(ft, rules.ref, .{ .ref = target });
             },
             .class => blk: {
+                if (ft.part == no_part) return null;
                 const parent: TypeId = if (ft.parent) |p| try d.typeOf(p) orelse return null else .none;
                 const part = &d.types[ft.part];
                 if (part.kind != .@"struct" or part.codec != null) return null;
@@ -945,7 +956,7 @@ const Ctx = struct {
             .float => _ = try c.in.take(floatBytes(t.bits)),
             .@"enum" => _ = try c.in.take(intBytes(c.ft(t.tag.?).bits)),
             .@"struct" => {
-                if (t.list) return c.skip(listItems(c.types, t) orelse return error.BadFile);
+                if (t.list) return if (listItems(c.types, t)) |it| c.skip(it);
                 for (t.fields) |fd| try c.skip(fd.type);
             },
             .array => for (0..t.len) |_| try c.skip(t.child.?),
@@ -1074,7 +1085,9 @@ const Ctx = struct {
                     const cap = for (st.fields) |fd| {
                         if (std.mem.eql(u8, fd.name, "capacity")) break fd;
                     } else unreachable;
-                    const from = if (ftype.kind == .@"struct" and ftype.list) (listItems(c.types, ftype) orelse return error.BadFile) else f;
+                    // A list the file holds no items of (pointers into
+                    // objects): left empty.
+                    const from = if (ftype.kind == .@"struct" and ftype.list) (listItems(c.types, ftype) orelse return) else f;
                     try c.readValue(from, items.type, @ptrCast(bytes + items.offset));
                     const sl: *const []u8 = @ptrCast(@alignCast(bytes + items.offset));
                     const n: usize = sl.len;
@@ -1138,7 +1151,7 @@ const Ctx = struct {
                     };
                     return;
                 }
-                const from = if (ftype.kind == .@"struct" and ftype.list) (listItems(c.types, ftype) orelse return error.BadFile) else f;
+                const from = if (ftype.kind == .@"struct" and ftype.list) (listItems(c.types, ftype) orelse return) else f;
                 const fp = c.ft(from);
                 if (fp.kind != .pointer or !fp.writable) return c.skip(from);
                 const n = try c.in.int(u32);
@@ -1342,7 +1355,7 @@ const JsonCtx = struct {
                 break :blk number(v, c.a);
             },
             .@"struct" => blk: {
-                if (t.list) break :blk try c.value(listItems(c.types, t) orelse return error.BadFile);
+                if (t.list) break :blk if (listItems(c.types, t)) |it| try c.value(it) else .null;
                 var m: std.json.ObjectMap = .empty;
                 for (t.fields) |fd| try m.put(c.a, fd.name, try c.value(fd.type));
                 break :blk .{ .object = m };
@@ -1354,6 +1367,8 @@ const JsonCtx = struct {
             },
             .pointer => blk: {
                 if (!t.writable) break :blk .null;
+                // One value held out of line: as itself.
+                if (t.size == .one) break :blk try c.value(t.child.?);
                 const n = try c.in.int(u32);
                 const ch = &c.types[t.child.?];
                 if (ch.kind == .int and ch.bits == 8) break :blk .{ .string = try c.in.take(n) };
@@ -2083,9 +2098,16 @@ test "one value written alone: objects it reaches with it, references by ID foun
             _ = target;
             return if (id == 42) h.kept else null;
         }
+        fn shallow(ctx: *anyopaque, class: TypeId) bool {
+            _ = ctx;
+            _ = class;
+            return true;
+        }
     };
     var host: Host = .{ .kept = kept };
-    const ids: serial.RefIds = .{ .ctx = @ptrCast(&host), .idOf = Host.idOf, .find = Host.find };
+    // Every class described by name alone where only references reach it:
+    // `own`'s (Sketch) is described whole, as an object is written.
+    const ids: serial.RefIds = .{ .ctx = @ptrCast(&host), .idOf = Host.idOf, .find = Host.find, .shallow = Host.shallow };
     const bytes = try encodeValue(&r, al, r.idOf(Args).?, @ptrCast(&v), .{ .refs = &ids });
     defer al.free(bytes);
 
@@ -2101,6 +2123,16 @@ test "one value written alone: objects it reaches with it, references by ID foun
     try std.testing.expect(!own2.eql(own));
     try std.testing.expectEqualStrings("own", S.partAs(&r2, Space, own2).?.name);
     try std.testing.expectEqualStrings("text", back[3].s);
+
+    // Only references by ID: their classes by name alone (no fields).
+    const v2: Args = .{ "by id", .of(kept), null, .{ .n = 1 } };
+    const bytes2 = try encodeValue(&r, al, r.idOf(Args).?, @ptrCast(&v2), .{ .refs = &ids });
+    defer al.free(bytes2);
+    try std.testing.expect(std.mem.indexOf(u8, bytes2, "back") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "back") != null);
+    const back2 = try decodeValue(Args, &r2, aa, aa, bytes2, .{ .refs = &ids });
+    try std.testing.expect(back2[1].obj().?.eql(kept));
+    try std.testing.expectEqual(@as(u32, 1), back2[3].n);
 
     // Without the host: references by ID read as none.
     const bare = try decodeValue(Args, &r2, aa, aa, bytes, .{});

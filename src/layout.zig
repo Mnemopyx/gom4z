@@ -96,9 +96,12 @@ pub fn unionOf(payloads: []const Layout, tag: ?Layout) Layout {
         pa = @max(pa, p.alignment);
         ps = @max(ps, p.size);
     }
-    ps = std.mem.alignForward(u64, ps, pa);
-    const t = tag orelse return .{ .size = ps, .alignment = pa };
-    if (t.size == 0) return .{ .size = ps, .alignment = pa };
+    // The payloads' area is the largest payload's size: a tag placed after
+    // it may sit in the padding the union's alignment adds (a payload of
+    // 152 bytes aligned 8 beside one aligned 16: the tag at 152, 160 in all).
+    const whole = std.mem.alignForward(u64, ps, pa);
+    const t = tag orelse return .{ .size = whole, .alignment = pa };
+    if (t.size == 0) return .{ .size = whole, .alignment = pa };
     const a = @max(pa, t.alignment);
     var size: u64 = undefined;
     if (t.alignment >= pa) {
@@ -199,11 +202,14 @@ test "the rules agree with Zig" {
     const U = union(enum) { a: u8, b: u64, c: [3]u16 };
     const W = union(enum(u64)) { a: u8, b: u16 };
     const A = struct { a: u8 align(4) };
+    const P = struct { a: u64, b: [144]u8 };
+    const Q = struct { a: u128 };
+    const Un = union(enum) { p: P, q: Q };
     inline for (.{
         void,             bool,            u0,          u1,           u7,             u8,             u24,       i33,   u64,  u65,  u128, u200,
         f16,              f32,             f64,         f80,          f128,           E,              S,         U,     W,    [5]u16,
         [4:0]u8,          [0]u64,          *u8,         []const u8,   [*]u32,         ?*u8,           ?[]u8,     ?u8,   ?u64, ?S,
-        ?void,            ?[3]u8,          struct {},   struct { x: f32 }, A,
+        ?void,            ?[3]u8,          struct {},   struct { x: f32 }, A, Un,
     }) |T| {
         check(T);
         try std.testing.expect(native(T) != null);

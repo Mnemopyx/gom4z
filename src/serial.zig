@@ -154,6 +154,10 @@ pub const RefIds = struct {
     ctx: *anyopaque,
     idOf: *const fn (ctx: *anyopaque, obj: Obj) ?u128,
     find: *const fn (ctx: *anyopaque, target: TypeId, id: u128) ?Obj,
+    /// Classes whose objects are always written by ID: where only
+    /// references reach them, described by name alone (their fields not
+    /// in the file's type table). Null: none.
+    shallow: ?*const fn (ctx: *anyopaque, class: TypeId) bool = null,
 };
 
 pub const ReadOptions = struct {
@@ -412,34 +416,59 @@ fn writeTypes(r: *const Registry, al: Allocator, s: *std.json.Stringify, objects
 }
 
 pub fn collect(r: *const Registry, al: Allocator, t: TypeId, list: *std.ArrayList(TypeId), at: *std.AutoHashMapUnmanaged(TypeId, u32)) Allocator.Error!void {
+    return collectWith(r, al, t, list, at, null);
+}
+
+/// `collect`, the classes `refs.shallow` names described by name alone
+/// where only references reach them (their objects written by ID).
+pub fn collectWith(r: *const Registry, al: Allocator, t: TypeId, list: *std.ArrayList(TypeId), at: *std.AutoHashMapUnmanaged(TypeId, u32), refs: ?*const RefIds) Allocator.Error!void {
     if (t == .none) return;
     const g = try at.getOrPut(al, t);
-    if (g.found_existing) return;
+    if (g.found_existing) {
+        // A class described by name alone so far, reached itself now:
+        // described whole.
+        const inf = r.get(t).?;
+        if (inf.type == .class and !at.contains(inf.type.class.part)) {
+            try collectWith(r, al, inf.type.class.parent, list, at, refs);
+            try collectWith(r, al, inf.type.class.part, list, at, refs);
+        }
+        return;
+    }
     g.value_ptr.* = @intCast(list.items.len);
     try list.append(al, t);
     const inf = r.get(t).?;
-    if (inf.codec) |cd| try collect(r, al, cd.file, list, at);
+    if (inf.codec) |cd| try collectWith(r, al, cd.file, list, at, refs);
     switch (inf.type) {
-        .@"enum" => |e| try collect(r, al, e.tag, list, at),
+        .@"enum" => |e| try collectWith(r, al, e.tag, list, at, refs),
         .@"struct" => |st| for (st.fields) |f| {
-            if (!f.notes.unsaved and writable(r, f.type)) try collect(r, al, f.type, list, at);
+            if (!f.notes.unsaved and writable(r, f.type)) try collectWith(r, al, f.type, list, at, refs);
         },
         .@"union" => |u| {
-            try collect(r, al, u.tag, list, at);
-            for (u.fields) |f| try collect(r, al, f.type, list, at);
+            try collectWith(r, al, u.tag, list, at, refs);
+            for (u.fields) |f| try collectWith(r, al, f.type, list, at, refs);
         },
-        .optional => |o| try collect(r, al, o.child, list, at),
-        .array => |a| try collect(r, al, a.child, list, at),
-        .pointer => |p| try collect(r, al, p.child, list, at),
-        .ref => |target| try collect(r, al, target, list, at),
+        .optional => |o| try collectWith(r, al, o.child, list, at, refs),
+        .array => |a| try collectWith(r, al, a.child, list, at, refs),
+        .pointer => |p| try collectWith(r, al, p.child, list, at, refs),
+        .ref => |target| {
+            if (refs) |x| if (x.shallow) |sh| if (sh(x.ctx, target)) {
+                const tg = try at.getOrPut(al, target);
+                if (!tg.found_existing) {
+                    tg.value_ptr.* = @intCast(list.items.len);
+                    try list.append(al, target);
+                }
+                return;
+            };
+            try collectWith(r, al, target, list, at, refs);
+        },
         .signature => |sg| {
-            for (sg.params) |p| try collect(r, al, p, list, at);
-            try collect(r, al, sg.ret, list, at);
+            for (sg.params) |p| try collectWith(r, al, p, list, at, refs);
+            try collectWith(r, al, sg.ret, list, at, refs);
         },
-        .function => |sg| try collect(r, al, sg, list, at),
+        .function => |sg| try collectWith(r, al, sg, list, at, refs),
         .class => |c| {
-            try collect(r, al, c.parent, list, at);
-            try collect(r, al, c.part, list, at);
+            try collectWith(r, al, c.parent, list, at, refs);
+            try collectWith(r, al, c.part, list, at, refs);
         },
         else => {},
     }

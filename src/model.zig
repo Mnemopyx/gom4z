@@ -1771,6 +1771,7 @@ fn UnionAccessOf(comptime U: type) type {
     const u = @typeInfo(U).@"union";
     return struct {
         fn active(p: *const anyopaque) u32 {
+            @setEvalBranchQuota(100_000);
             const x: *const U = @ptrCast(@alignCast(p));
             const tag = std.meta.activeTag(x.*);
             inline for (u.field_names, 0..) |n, i| {
@@ -1779,12 +1780,14 @@ fn UnionAccessOf(comptime U: type) type {
             unreachable;
         }
         fn payload(p: *anyopaque) *anyopaque {
+            @setEvalBranchQuota(100_000);
             const x: *U = @ptrCast(@alignCast(p));
             switch (x.*) {
                 inline else => |*pl| return @ptrCast(pl),
             }
         }
         fn activate(p: *anyopaque, i: u32) *anyopaque {
+            @setEvalBranchQuota(100_000);
             const x: *U = @ptrCast(@alignCast(p));
             switch (i) {
                 inline 0...u.field_names.len - 1 => |k| {
