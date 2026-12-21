@@ -1,6 +1,6 @@
 # Graven Object Model
 
-Dec 19, 2026 · Mnemopyx
+Dec 19, 2026, updated Dec 21 · Mnemopyx
 
 The Graven Object Model (GOM) is an opt-in run-time type system for Zig, with single inheritance, run-time extension and object-tree serialization. Its layout stays compatible with Zig’s own. It depends only on Zig’s standard library and is meant to become a library of its own; Graven is its first user.
 
@@ -76,8 +76,10 @@ A `Registry` (the type table) holds one `Info` per `TypeId`; a `TypeId` is an in
 | class | base class, depth, its part’s struct type, the part’s offset |
 | namespace | nothing: a scope for names (an extension’s) |
 | opaque | size only (a function pointer, an opaque type) |
+| signature | a function's type: parameter types, result type, whether it may fail (see Functions) |
+| function | a function as a value (`Fn(F)`): a thunk and its context, of the signature named |
 
-**Fields** record a name, a type, an offset (from `@offsetOf`) and notes. Notes record what the type alone can’t say. The base model has one note, `unsaved`: the field is never saved and is rebuilt on reading. The identity layer (under References) adds its own note, `id_of`, for a field that holds a stable ID naming an object of some class.
+**Fields** record a name, a type, an offset (from `@offsetOf`), an explicit alignment, a default value and notes. Notes record what the type alone can’t say: `unsaved` (never saved, rebuilt on reading), `id_of` (a stable ID naming an object of some class; the identity layer's, under References), `index_of` (an int naming a place in a list of values) and `was` (the name the field had in older files).
 
 ## Layout: run-time sizeOf, checked against Zig
 
@@ -201,6 +203,8 @@ Some things must name an object beyond its address, or beyond the run in which i
 
 ## Interfaces (design)
 
+*Revised 21 Dec: methods on classes now follow [Methods and dispatch (plan)](#methods-and-dispatch-plan-2026-12-21). Interfaces stay for capabilities shared by unrelated classes (transforms, for example), and are built as `_interface` structs, `VTable(I)` and `Dyn(I)` (see Functions).*
+
 An interface is a named set of operations, and a class declares the interfaces it implements in its tag: `pub const _class = .{ .extends = Canvas, .implements = .{ Drawable } };`. Conformance is nominal: matching names never make a class implement an interface.
 
 - **Queries:** the GOM answers two questions, “is this object of class C?” (`isA`) and “does its class implement interface I?”.
@@ -216,7 +220,7 @@ This is design only; none of it is built. It serves the [purpose](#purpose) abov
 - `function`: parameter types, a result type and an error set, each as a `TypeId`. Errors cross a boundary as values, never as traps or unwinding.
 - `interface`: an ordered list of named operations, each with a signature.
 
-A class also lists its **virtual operations**. Because inheritance is single, a derived class’s slots extend its base’s: slot *n* means the same operation all the way down the chain, as in C++ single inheritance. Every type also gets a **type hash** over its name, scope, field table and signatures. Two sides that name the same type compare hashes to know they agree on its layout.
+*Revised 21 Dec:* a class's own overridable operations are no longer vtable slots in the class. They are generic functions, each keeping its own table keyed by class ([Methods and dispatch](#methods-and-dispatch-plan-2026-12-21)). The interface tables below stay for interfaces. Every type also gets a **type hash** over its name, scope, field table and signatures. Two sides that name the same type compare hashes to know they agree on its layout.
 
 **Zig calls into extensions: vtables and interface tables.**
 
@@ -468,7 +472,34 @@ An action used to play four roles at once: a transaction over the object graph, 
 | Transactions: begin/end (end = safepoint), write log for propagation, structure changes only inside one (debug check), dispatch queue interface; no revert | txn.zig (required by react) | small |
 | Idle settler: ranking hook, staging with input versions, settle points, cancel flag at node boundaries, power policy callback | react\_sched.zig | medium |
 
+### When a `$state` field can be trusted (2026-12-21)
+
+There are two kinds of `$state` field. **Sources** are written by actions: `Txns.set` writes the field in place at once and logs the write. **Step outputs** are written by steps.
+
+- **Sources** are always current in the struct. Outside a transaction nothing writes them.
+- **Step outputs during an action** still hold the previous transaction's result. Reading one through `get` pulls it up to date.
+- **At the transaction's end,** a step's writes are held aside and applied when the step returns, and dropped if it fails. Concurrent parts are merged in graph order at the rendezvous, so nothing sees a half-written state.
+- **After the end,** what an active subscriber observes is current. What nobody observes stays dirty: its struct bytes may be stale until read through `get`. `poison_dirty` makes such a read visible (see Debugging reactive state).
+- **Deferred steps** leave the last committed result in place until theirs commits, at a later safepoint and only if its inputs still match. **Idle settling** publishes only at settle points.
+
+So, outside a transaction, the struct holds a consistent snapshot of what has been observed. Sources are always current, and unobserved step outputs may lag.
+
+### Derived values in the side table (as built)
+
+A derived value's result is kept by the layer, never in the object: `React.nodes` maps (object, cell) to a node holding the result's bytes (`memo`), `dirty`, the `deps` recorded as it last ran, `changed_at` / `verified_at`, and any error.
+
+- **A read** returns `memo` when the node is clean. When it is dirty, the read runs the function, records its reads as the new `deps`, and compares the result with `memo` by the cutoff. If they are equal, the old result is kept and nothing downstream reruns.
+- **The reasons** are that layouts and files never change when a class gains or loses a derived value, it costs nothing for classes never read reactively, and undo, copies and saving can never capture a stale cache. The cost is a hash lookup per read.
+
+### Planned changes (2026-12-21, not built)
+
+- **Typed access in the self-method style:** `c.get(self, .level)` and `t.set(self, .level, 50)`, with the class taken from `self`'s type, the field an enum literal checked at compile time, and the object found from `self`. This replaces `c.get(c.self(), Gauge, "level")`.
+- **No allocation per recompute:** a fixed-size result is computed into a scratch buffer and copied into `memo` only when it changed.
+- **Graven re-pin:** `sheet_react.zig` writes `edits` directly, on purpose; it moves to `setQuiet`, or `check_writes` reports it.
+
 ### Open questions
+
+*The defaults chosen when this was built are under "Built (2026-12-19) and the defaults chosen". They stand until Mnemopyx decides otherwise.*
 
 - Is a derived value stored in the part (fast to read) or only in the memo table (parts stay the size of their Zig structs)? Proposed: the memo table, with a class allowed to keep a step-written field in place.
 - May a whole class be marked `$state` (every field a source), or only fields?
@@ -554,58 +585,111 @@ Mnemopyx: "Any Zig runtime support we can get for debugging is appreciated." A `
 - **`check_writes`** (on in debug and safe builds). Each safepoint compares every `$state` field with the bytes the last safepoint left. A field that changed with no logged write is reported as a problem (`error.WrittenOutsideTransaction`) and logged by name (`Sheet#0.input`). It is only reported: the check never changes what runs. `setQuiet` writes a field on purpose without propagating. Graven's sheet runtime does this for `edits`, so it should switch to `setQuiet` when it is next pinned.
 - **`poison_dirty`** (opt-in). After each safepoint, a step output nobody observed, and so left dirty, has its field filled with 0xaa (Zig's `undefined` pattern) and marked undefined for Valgrind's memcheck. Its real bytes go back when it is pulled (`get`) or at the next safepoint. A stale read then shows as garbage, or under Valgrind as an error with the reader's stack trace, instead of as a plausible old number. It's opt-in because anything that copies an object's bytes directly, such as a snapshot or a writer, sees the pattern too.
 
+## Methods and dispatch (plan, 2026-12-21)
+
+Not built. The card asking whether to build it, composites first, is open. These are the conclusions of the 21 Dec discussion: Mnemopyx asked how to simplify extending base functions, how Graven benefits from single inheritance, which inheritance model fits "appending to parent data structures and keeping metadata elsewhere", and how to fit Zig's methods with a `self` parameter.
+
+### Where Graven benefits from single inheritance
+
+- **Shared base data at a fixed place.** Spaces are the family Graven defines itself: `Space`, extended by canvas, sketch, sheet, flow and plan. The base gives one ordered list, saving, the inspector and `isA`. This is data inheritance and needs no methods. The 23 item classes are roots.
+- **Composites (zparades).** This is the one open-ended family: 12 types extend `Composite`, files can carry types an app doesn't know, and extensions will add more. `composite.setProp` shows the shape. The base does the shared work (keeping outside constraints, releasing and re-adopting members), and a `switch (kind)` does the per-type parts: whether new counts are valid, where the composite sits, and rebuilding it. Those three are the overridable operations.
+- **Not inheritance:**
+  - **Element and constraint kinds** are closed sets that need speed and contiguous storage, so they stay tagged unions.
+  - **Per-space-kind UI behaviour** (about 148 `switch` on kind in the GUI) is the host's, and belongs to handlers looked up by class.
+  - **Containers** became face designations.
+  - **Transforms** apply across unrelated classes, so they are an interface.
+
+### The model: type extension for data, generic functions for behaviour
+
+- **Data follows Wirth's type extension (Oberon).** A derived class's part is appended to its base's, and type facts live in a descriptor outside the object. gom4z already works this way. Planned from Oberon: each type keeps its ancestors in an array indexed by depth, so `isA(T, B)` is `T.ancestors[B.depth] == B`, constant time.
+- **Behaviour follows generic functions (Common Lisp's CLOS, Julia, Dylan).** An operation is an object of its own, not a slot in a class. Classes stay pure data, and each operation keeps a table of implementations keyed by `TypeId`. A call looks up the holder's type, falling back up the `extends` chain, and caches the result per type.
+- **No per-object or per-class vtable.** Objects carry no type, so the `TypeId` the holder already has finds the implementation. This is the fat-pointer model of Rust's `dyn` and Go's interfaces.
+- **Both directions stay open.** An extension can add a class implementing existing operations, or a new operation over existing classes (the expression problem). Run-time and Wasm classes register implementations by name, each checked by signature hash. A class with no implementation where one is needed is read-only, as already decided for unknown composites.
+- **Static when possible.** When the type is known at compile time, the call resolves statically with no dispatch, as Julia specialises. Lookup happens only across the run-time boundary.
+- **The same mechanism serves the host.** Graven's UI handlers by space class, and actions applying by class, use it too.
+- **Multiple dispatch** (on two arguments, such as intersecting two kinds of curve) fits the model, but nothing needs it yet.
+
+### With Zig's methods and `self`
+
+```zig
+pub const Composite = struct {
+    pub const _class = .{ .scope = "zparades",
+        .generics = .{ "validate", "placement", "build" } };
+    construction: bool = false,
+    // A method the base has is the default implementation.
+    pub fn validate(self: *const Composite) bool { … }
+    // One with no body anywhere is abstract: its signature is given.
+    pub const build = fn (self: *Composite, s: *Sketch) anyerror!void;
+};
+
+pub const RegularPolygon = struct {
+    pub const _class = .{ .scope = "zparades", .extends = Composite };
+    sides: u32 = 0,
+    pub fn validate(self: *const RegularPolygon) bool { return self.sides >= 3; }
+    pub fn build(self: *RegularPolygon, s: *Sketch) anyerror!void { … }
+};
+```
+
+- **Implementations are ordinary methods.** When a class enters the table, gom4z finds, for each generic its ancestors list, the class's method of that name. The receiver becomes the class's own part and the rest of the signature must match exactly, or it is a compile error at that method.
+- **`self` is the class's own part,** as Zig expects. `gom.base(self, Composite)` reaches a base's fields, at a constant offset known at compile time (parts are root first), much like `@fieldParentPtr`.
+- **Static calls stay plain Zig:** `poly.build(s)`.
+- **Inherited methods.** Zig's `x.f()` only looks in `x`'s own struct. `gom.call(poly, .validate, .{})` finds the nearest implementation at compile time by the same rule dispatch uses.
+- **Dynamic calls go through what holds the type:** `ref.call(.build, .{s})` on a `Ref(C)` or an `Obj`. The name is an enum literal checked at compile time against the generic's signature. Zig can't add declarations to a type (`@Struct` makes fields only), so `ref.build(s)` isn't possible.
+- **The generics are listed in `_class`** because a declaration named `build` would clash with the base's own method.
+- **`super`:** deferred. Nothing found needs an override to extend its base's version, because the base's shared work wraps the per-type parts.
+
+### Compared with C++ vtables
+
+- **Itanium ABI** (GCC and Clang): the object holds a vptr at offset 0, pointing to the table's address point. Before the address point come the offset-to-top and the RTTI pointer (and vcall/vbase offsets with virtual bases). After it come function pointers in declaration order: the root base's first, overrides replacing slots, a derived class's new ones appended, and two destructor entries. Multiple inheritance adds secondary tables and `this`-adjusting thunks.
+- **MSVC** keeps RTTI at index -1, virtual bases in a separate vbtable, and one deleting destructor.
+- **gom4z's single-inheritance table** amounts to Itanium's primary table, but is found from the holder's `TypeId` instead of from the object. A C++-facing class (OCCT's `Standard_Transient` objects, for example) could opt into a vptr at offset 0 for interop. That is not the default.
+
+### Earlier proposals this replaces
+
+- **Interface structs repeating every signature** as `fn (Obj, …)`: replaced by generics listed on the base, with signatures taken from its methods.
+- **`vtableOf(I, C)` finding methods only on `C`:** implementations are now looked up along the `extends` chain.
+- **Interface adapters limited to the receiver and two more parameters:** these become one adapter over the argument tuple (`@call`).
+
 ## Status and open questions
 
-The code lives in Graven for now, in `lib/core/typed`, on Graven’s `ui-dev` branch. It depends only on `std`, so it can move to its own repository; no repository has been created yet.
+gom4z is its own repository, github.com/Mnemopyx/gom4z (MIT), and work happens on `main`. Graven and zparades depend on it by commit. Graven moves to a new gom4z commit at stable points, not after every change (Mnemopyx, 19 Dec).
 
-| Commit | Built |
+**Built**, in order (the sections above give the details):
+
+| Area | Commits |
 | --- | --- |
-| 889d6b9 | first single-inheritance store (parts contiguous, size per type) |
-| 13261de | type information: registry, kinds, fields and notes, classes, `Ref`, run-time classes, namespaces, walks |
-| 241a54e | `layoutOf`, `Instance`: objects as plain structs |
-| f9b9d0d | debug escape checks |
-| a44d696 | `pub const class` tag; terms |
+| Type table, classes, parts, `Ref`, run-time classes, namespaces, walks, escape checks | moved from Graven `lib/core/typed` (19 Dec) |
+| Run-time `sizeOf` / `alignOf` / `offsetOf` checked against Zig | 6066bb2 |
+| Static type table, serialization, identity layer, references and the reverse index | e34bfb5, 951742c, d3dad37, 4f47da4 |
+| Transactions; reactivity (steps, push-pull, effects, concurrent parts, deferred steps, idle settling, loops, iteration) | 19debc2, c065ae1, ae7b516, 43a2ce7, a58c573, 55e6240, f5dafae |
+| Files carrying their type descriptors; binary files; shared type tables; files of a set | ba00cd6, 4b6920b, 6c48ed6, 751854c |
+| Units as types, interfaces over dimension exponents | cd4798b, 1a60dc0 |
+| Classes a reader lacks; tagged unions defined at run time; values held out of line | 72e4636, 8728cd6, 4228730 |
+| Objects carry no type (fat references) | 65b3187 |
+| Functions: signatures, thunks, methods, interfaces, the calculator | d4ff78f, a599c6b |
+| References by place; anonymous types named by place; fields by name; scoped classes | ec07b22, 3332ca5, d6bc1be, 3d6c635 |
+| Reflection shaped like `@typeInfo` | 3d2114d |
+| Debugging reactive state | e7d828a |
 
-**What “identity is a layer” means for Graven** (design, nothing changed yet):
+**Planned (not built):**
 
-- **What Graven does today.** `core.Id` (`lib/core/id.zig`) is 128 random bits, made by the action that creates an object and recorded as that action’s argument. Model objects carry their `Id` as a field, and refer to each other by `Id`, resolved by lookup. Spaces, sheets, tracks, cell content and objects in a space all work this way, and so does the space list’s `Space` base class (`id: ObjectId`).
-- **Where `core.Id` moves.** It becomes Graven’s use of the identity layer, not a field of the base model. Inside the model, references become `Ref(C)` pointers. The ID stays wherever something outside the graph names an object: recorded actions and undo, extension, MCP and script handles that last beyond a session, name links between files, and exports traced back to their source.
-- **In practice most of Graven’s model objects keep an ID**, because actions name them. But the ID then sits in the identity table instead of in each object’s part, and nothing inside the model looks an object up by ID.
-- **The “ID table” described earlier** (one table resolving every stable ID) is that identity layer, now kept apart from the base model.
-- **Code to change, in order:**
-  1. `id_of` moves out of the base `Notes` into the identity layer.
-  2. `Space.id` leaves the base class.
-  3. Model references move from `Id` to `Ref(C)`, one kind of object at a time.
-  4. The native format writes references by index, plus an ID section for identified objects.
-
-  Each step breaks the file format, which is allowed before 1.0.
-
-**Not built:**
-
-- a static compile-time type table, with compile-time `TypeId`s;
-- serialization through the type table;
-- serialization with references written by index, and a reverse index;
-- the identity layer (its ID table and the saving of IDs);
-- compile-time extension of value types;
-- interfaces and their dispatch;
-- function and interface cases of Type, signatures and type hashes;
-- vtables, interface tables and `Dyn(I)`;
-- Wasm trampolines, handle tables and per-class field imports;
-- typed exports and imports, checked for scope and type at instantiation;
-- a scripting language’s bindings and interpreter trampolines;
-- a collector.
+- Generic functions with inheritance in the self-method style ([Methods and dispatch](#methods-and-dispatch-plan-2026-12-21)). Composites would be first, with `validate`, `placement` and `build` replacing the switch in zparades' `composite.setProp`.
+- Constant-time `isA` from an ancestor array.
+- Typed reactive access (`c.get(self, .level)`) and no allocation per recompute.
+- Wasm thunks and trampolines, handle tables, per-class field imports, and imports checked for scope and type hash at instantiation.
+- Functions and interfaces saved in files. Interfaces in the type table as a kind of their own.
+- A scripting language's bindings.
+- A collector.
 
 **Open:**
 
-- Whether a reference field may point to any class, or only to classes it names.
 - Whether the reverse index is kept all the time or built when asked.
-- How objects of a missing extension’s class are kept: their bytes and field table written back unread.
-- Whether scope follows containment alone, or also definitions.
 - Whether work on other threads reads snapshots or re-resolves IDs.
 - Whether running the verifier after every action is affordable in debug builds.
-- The library’s eventual name (it keeps “Graven Object Model” for now).
-- What happens to live objects of an extension’s classes when that extension is unloaded: keep them as opaque bytes plus their field table, or forbid unloading while objects exist.
-- Whether a type hash covers only the layout, or also field names and notes, which would make a renamed field a breaking change at the boundary.
-- Whether inspection by scripts is ever scoped, for example for a script from an untrusted project, or always covers the whole model.
-- Which scripting language comes first: the AssemblyScript-like source discussed for Graven, or a small interpreter over the GOM directly.
-- Whether extension-owned objects should instead live in Wasm linear memory (fast field access from Wasm, but host and scripts would then read them through the instance) rather than in host memory (the default above).
+- What happens to live objects of an extension's classes when that extension is unloaded.
+- Whether a type hash covers only the layout, or also field names and notes.
+- Whether inspection by scripts is ever scoped (a script from an untrusted project).
+- Which scripting language comes first.
+- Whether extension-owned objects live in Wasm linear memory or in host memory (the default).
+- Whether `id_of` stays a base note or moves fully into the identity layer.
+- Multiple dispatch: when, if ever, it is needed beyond single dispatch.
