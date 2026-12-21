@@ -54,6 +54,7 @@ test {
     _ = units;
     _ = fns;
     _ = reflect;
+    _ = methods;
 }
 /// Functions exposed to run-time callers: reflected at compile time,
 /// called through generated thunks.
@@ -64,3 +65,6 @@ pub const Dyn = fns.Dyn;
 pub const Signature = model.Signature;
 /// Run-time reflection shaped like compile-time reflection.
 pub const reflect = @import("reflect.zig");
+/// Methods with inheritance: operations listed on a base class,
+/// implemented by same-named methods, dispatched by class.
+pub const methods = @import("methods.zig");

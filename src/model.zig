@@ -47,6 +47,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const rules = @import("layout.zig");
+const methods = @import("methods.zig");
 const native_endian = @import("builtin").cpu.arch.endian();
 const log = std.log.scoped(.gom);
 pub const Layout = rules.Layout;
@@ -185,6 +186,13 @@ pub fn Ref(comptime C: type) type {
 
         pub fn isNull(ref: R) bool {
             return ref.ptr == null;
+        }
+
+        /// Calls operation `name` (`_class.generics` of `C` or a class
+        /// above it) on what it refers to, dispatching on its class
+        /// (`methods.zig`): `ref.call(r, .build, .{sketch})`.
+        pub fn call(ref: R, r: *const Registry, comptime name: @EnumLiteral(), args: anytype) methods.Generic(methods.declaringBase(C, @tagName(name)) orelse @compileError("no class from " ++ @typeName(C) ++ " up lists \"" ++ @tagName(name) ++ "\" in `_class.generics`"), @tagName(name)).DynRet {
+            return methods.callOn(r, ref.obj() orelse return error.NotApplicable, C, name, args);
         }
 
         /// Whether two references name the same object.
@@ -517,6 +525,9 @@ pub const Class = struct {
     parent: TypeId,
     /// Classes above it (0 for a root).
     depth: u16,
+    /// The chain from the root to it, indexed by depth (Oberon's type
+    /// descriptors): `isA(t, b)` is `ancestors[b.depth] == b`.
+    ancestors: []const TypeId = &.{},
     /// Its own part's type (a struct) and where the part starts.
     part: TypeId,
     part_offset: u32,
@@ -561,6 +572,9 @@ pub const Registry = struct {
     /// change may happen now (the transaction layer, `txn.zig`, sets it:
     /// only inside a transaction, through it). Null: always.
     structure_guard: ?Guard = null,
+    /// Methods: each class's implementations of the operations its chain
+    /// lists (`methods.zig`).
+    methods: std.AutoHashMapUnmanaged(methods.Key, methods.Impl) = .empty,
 
     pub const Guard = struct {
         ctx: *const anyopaque,
@@ -580,6 +594,7 @@ pub const Registry = struct {
                 }
             }
             switch (inf.type) {
+                .class => |c| al.free(c.ancestors),
                 .@"struct" => |s| al.free(s.fields),
                 .signature => |g| al.free(g.params),
                 .@"union" => |u| {
@@ -599,6 +614,7 @@ pub const Registry = struct {
         r.live.deinit(al);
         r.names.deinit(al);
         r.pending.deinit(al);
+        r.methods.deinit(al);
     }
 
     pub fn get(r: *const Registry, t: TypeId) ?*const Info {
@@ -890,6 +906,7 @@ pub const Registry = struct {
         r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);
         if (comptime @hasField(@TypeOf(tag), "identified")) r.infos.items[t.index()].type.class.identified = tag.identified;
         if (comptime allDefaults(T)) r.infos.items[t.index()].type.class.defaults = @ptrCast(&DefaultOf(T).value);
+        try methods.enterOwn(r, al, T, t);
         if (checks) {
             r.expectLayout(part_t, .{ .size = @sizeOf(T), .alignment = @alignOf(T) });
             const L = comptime layoutOf(T);
@@ -918,28 +935,37 @@ pub const Registry = struct {
         var base_end: usize = 0;
         var alignment: Alignment = .@"1";
         var depth: u16 = 0;
+        var above: []const TypeId = &.{};
         if (parent != .none) {
             const p = r.get(parent).?;
             base_end = p.size;
             alignment = p.alignment;
             depth = p.type.class.depth + 1;
+            above = p.type.class.ancestors;
         }
         r.infos.items[part_t.index()].is_part = true;
         const offset = part_align.forward(base_end);
         alignment = alignment.max(part_align);
         const size = alignment.forward(offset + part_size);
         if (size > std.math.maxInt(u32)) return error.TooLarge;
+        // Owned by the info once it is in the table (freed by `deinit`).
+        const ancestors = try al.alloc(TypeId, @as(usize, depth) + 1);
+        @memcpy(ancestors[0..depth], above);
         const inf: Info = .{
             .name = name,
             .scope = scope,
             .size = @intCast(size),
             .alignment = alignment,
-            .type = .{ .class = .{ .parent = parent, .depth = depth, .part = part_t, .part_offset = @intCast(offset) } },
+            .type = .{ .class = .{ .parent = parent, .depth = depth, .ancestors = ancestors, .part = part_t, .part_offset = @intCast(offset) } },
         };
         const t = if (slot) |sl| blk: {
             r.infos.items[sl.index()] = inf;
             break :blk sl;
-        } else try r.add(al, inf);
+        } else r.add(al, inf) catch |e| {
+            al.free(ancestors);
+            return e;
+        };
+        ancestors[depth] = t;
         try r.enterName(al, scope, name, t);
         return t;
     }
@@ -1124,17 +1150,11 @@ pub const Registry = struct {
             .class => |c| c.depth,
             else => return false,
         };
-        var at = t;
-        while (r.get(at)) |inf| {
-            const c = switch (inf.type) {
-                .class => |c| c,
-                else => return false,
-            };
-            if (c.depth == want) return at == ancestor;
-            if (c.depth < want) return false;
-            at = c.parent;
-        }
-        return false;
+        const c = switch ((r.get(t) orelse return false).type) {
+            .class => |c| c,
+            else => return false,
+        };
+        return c.depth >= want and c.ancestors[want] == ancestor;
     }
 
     /// A new instance of class `t`, each part its class's

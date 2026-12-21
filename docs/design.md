@@ -203,7 +203,7 @@ Some things must name an object beyond its address, or beyond the run in which i
 
 ## Interfaces (design)
 
-*Revised 21 Dec: methods on classes now follow [Methods and dispatch (plan)](#methods-and-dispatch-plan-2026-12-21). Interfaces stay for capabilities shared by unrelated classes (transforms, for example), and are built as `_interface` structs, `VTable(I)` and `Dyn(I)` (see Functions).*
+*Revised 21 Dec: methods on classes now follow [Methods and dispatch (plan)](#methods-and-dispatch-built-2026-12-21). Interfaces stay for capabilities shared by unrelated classes (transforms, for example), and are built as `_interface` structs, `VTable(I)` and `Dyn(I)` (see Functions).*
 
 An interface is a named set of operations, and a class declares the interfaces it implements in its tag: `pub const _class = .{ .extends = Canvas, .implements = .{ Drawable } };`. Conformance is nominal: matching names never make a class implement an interface.
 
@@ -220,7 +220,7 @@ This is design only; none of it is built. It serves the [purpose](#purpose) abov
 - `function`: parameter types, a result type and an error set, each as a `TypeId`. Errors cross a boundary as values, never as traps or unwinding.
 - `interface`: an ordered list of named operations, each with a signature.
 
-*Revised 21 Dec:* a class's own overridable operations are no longer vtable slots in the class. They are generic functions, each keeping its own table keyed by class ([Methods and dispatch](#methods-and-dispatch-plan-2026-12-21)). The interface tables below stay for interfaces. Every type also gets a **type hash** over its name, scope, field table and signatures. Two sides that name the same type compare hashes to know they agree on its layout.
+*Revised 21 Dec:* a class's own overridable operations are no longer vtable slots in the class. They are generic functions, each keeping its own table keyed by class ([Methods and dispatch](#methods-and-dispatch-built-2026-12-21)). The interface tables below stay for interfaces. Every type also gets a **type hash** over its name, scope, field table and signatures. Two sides that name the same type compare hashes to know they agree on its layout.
 
 **Zig calls into extensions: vtables and interface tables.**
 
@@ -585,9 +585,11 @@ Mnemopyx: "Any Zig runtime support we can get for debugging is appreciated." A `
 - **`check_writes`** (on in debug and safe builds). Each safepoint compares every `$state` field with the bytes the last safepoint left. A field that changed with no logged write is reported as a problem (`error.WrittenOutsideTransaction`) and logged by name (`Sheet#0.input`). It is only reported: the check never changes what runs. `setQuiet` writes a field on purpose without propagating. Graven's sheet runtime does this for `edits`, so it should switch to `setQuiet` when it is next pinned.
 - **`poison_dirty`** (opt-in). After each safepoint, a step output nobody observed, and so left dirty, has its field filled with 0xaa (Zig's `undefined` pattern) and marked undefined for Valgrind's memcheck. Its real bytes go back when it is pulled (`get`) or at the next safepoint. A stale read then shows as garbage, or under Valgrind as an error with the reader's stack trace, instead of as a plausible old number. It's opt-in because anything that copies an object's bytes directly, such as a snapshot or a writer, sees the pattern too.
 
-## Methods and dispatch (plan, 2026-12-21)
+## Methods and dispatch (built 2026-12-21)
 
-Not built. The card asking whether to build it, composites first, is open. These are the conclusions of the 21 Dec discussion: Mnemopyx asked how to simplify extending base functions, how Graven benefits from single inheritance, which inheritance model fits "appending to parent data structures and keeping metadata elsewhere", and how to fit Zig's methods with a `self` parameter.
+Built in `src/methods.zig` after Mnemopyx chose it (21 Dec), composites first. These are the conclusions of the 21 Dec discussion: Mnemopyx asked how to simplify extending base functions, how Graven benefits from single inheritance, which inheritance model fits "appending to parent data structures and keeping metadata elsewhere", and how to fit Zig's methods with a `self` parameter.
+
+As built: `_class .generics` lists a base's operations; a class's same-named method is its implementation, entered when the class enters the type table, its signature checked at compile time; `methods.call(x, .name, args)` (static, inherited), `methods.base(self, P)`, `ref.call(r, .name, args)` and `methods.callOn(r, obj, B, .name, args)` (dynamic; an abstract operation with no implementation gives `error.NoMethod`), `methods.respondsTo`, `methods.implement` for classes defined at run time. Each class keeps its ancestors by depth, so `isA` is constant time. Dispatch walks up the chain with one hash lookup per class; there is no per-type cache yet (a cache written during calls would need locking, as steps run on several threads).
 
 ### Where Graven benefits from single inheritance
 
@@ -670,11 +672,11 @@ gom4z is its own repository, github.com/Mnemopyx/gom4z (MIT), and work happens o
 | References by place; anonymous types named by place; fields by name; scoped classes | ec07b22, 3332ca5, d6bc1be, 3d6c635 |
 | Reflection shaped like `@typeInfo` | 3d2114d |
 | Debugging reactive state | e7d828a |
+| Methods: operations on a base, same-named methods, dispatch by class; constant-time `isA` | (this commit) |
 
 **Planned (not built):**
 
-- Generic functions with inheritance in the self-method style ([Methods and dispatch](#methods-and-dispatch-plan-2026-12-21)). Composites would be first, with `validate`, `placement` and `build` replacing the switch in zparades' `composite.setProp`.
-- Constant-time `isA` from an ancestor array.
+- zparades' composites onto methods: `validate`, `placement` and `build` replacing the switch in `composite.setProp`.
 - Typed reactive access (`c.get(self, .level)`) and no allocation per recompute.
 - Wasm thunks and trampolines, handle tables, per-class field imports, and imports checked for scope and type hash at instantiation.
 - Functions and interfaces saved in files. Interfaces in the type table as a kind of their own.
