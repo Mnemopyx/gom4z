@@ -672,11 +672,10 @@ gom4z is its own repository, github.com/Mnemopyx/gom4z (MIT), and work happens o
 | References by place; anonymous types named by place; fields by name; scoped classes | ec07b22, 3332ca5, d6bc1be, 3d6c635 |
 | Reflection shaped like `@typeInfo` | 3d2114d |
 | Debugging reactive state | e7d828a |
-| Methods: operations on a base, same-named methods, dispatch by class; constant-time `isA` | 3c8324c |
+| Methods: operations on a base, same-named methods, dispatch by class; constant-time `isA` | 3c8324c (first use: zparades composites, `validate` / `placement` / `build`, zparades bea043e) |
 
 **Planned (not built):**
 
-- zparades' composites onto methods: `validate`, `placement` and `build` replacing the switch in `composite.setProp`.
 - Typed reactive access (`c.get(self, .level)`) and no allocation per recompute.
 - Wasm thunks and trampolines, handle tables, per-class field imports, and imports checked for scope and type hash at instantiation.
 - Functions and interfaces saved in files. Interfaces in the type table as a kind of their own.
