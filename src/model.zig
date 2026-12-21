@@ -873,7 +873,11 @@ pub const Registry = struct {
         const name: []const u8 = if (comptime @hasField(@TypeOf(tag), "name")) tag.name else comptime shortName(T);
         // The part: T as a plain struct, described but not named.
         const part_t = try r.add(al, .{ .name = name, .size = @sizeOf(T), .alignment = .of(T), .type = .@"opaque" });
-        const t = try r.placeClass(al, name, .none, parent, part_t, @sizeOf(T), .of(T), slot);
+        // Its scope (`.scope = "zparades"`): a namespace from the root,
+        // made if it is not there yet, so libraries' class names never
+        // clash with their host's (`zparades.Dial` beside a host's `Dial`).
+        const scope: TypeId = if (comptime @hasField(@TypeOf(tag), "scope")) (r.lookup(.none, tag.scope) orelse try r.namespace(al, .none, tag.scope)) else .none;
+        const t = try r.placeClass(al, name, scope, parent, part_t, @sizeOf(T), .of(T), slot);
         try r.zig.put(al, zigKey(T), t);
         const s = @typeInfo(T).@"struct";
         const fields = try al.alloc(Field, s.field_names.len);
@@ -2221,4 +2225,23 @@ test "fields by name read and set as numbers; clone copies" {
     const c = try r.clone(al, o);
     defer r.destroy(al, c);
     try std.testing.expectEqual(@as(f64, 0.5), r.partAs(Shape3, c).?.turn);
+}
+
+const LibDial = struct {
+    pub const _class = .{ .name = "Dial", .scope = "somelib" };
+    n: u32 = 0,
+};
+const HostDial = struct {
+    pub const _class = .{ .name = "Dial" };
+};
+
+test "a class may name its scope, so a library's names never clash with its host's" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const h = try r.class(al, HostDial);
+    const l = try r.class(al, LibDial);
+    try std.testing.expect(h != l);
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("somelib.Dial", r.qualifiedName(l, &b));
 }
