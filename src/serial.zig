@@ -141,6 +141,19 @@ pub const WriteOptions = struct {
     /// Binary: the type descriptors go into this table, shared by several
     /// files (an archive's entries), not into the file.
     types: ?*binary.TypeTable = null,
+    /// Binary: references this gives an ID for are written as that ID,
+    /// not followed (objects that outlive the file, such as the items an
+    /// action names: `binary.writeValueFile`).
+    refs: ?*const RefIds = null,
+};
+
+/// References by ID, outside a tree: `idOf` gives an object's ID (null:
+/// the object is written into the file, as usual); `find` the object of
+/// class `target` (or one extending it) with ID `id` (null: none).
+pub const RefIds = struct {
+    ctx: *anyopaque,
+    idOf: *const fn (ctx: *anyopaque, obj: Obj) ?u128,
+    find: *const fn (ctx: *anyopaque, target: TypeId, id: u128) ?Obj,
 };
 
 pub const ReadOptions = struct {
@@ -159,6 +172,9 @@ pub const ReadOptions = struct {
     /// is given), for classes the file names that the registry lacks,
     /// defined from the file's type table; null: the objects' allocator.
     types_al: ?Allocator = null,
+    /// Binary: where references written by ID are looked up; none: they
+    /// are read as none.
+    refs: ?*const RefIds = null,
 };
 
 /// Writes the objects reachable from `roots` (through `Ref`s) to `w`.
@@ -536,6 +552,7 @@ pub const Seen = struct {
     order: *std.ArrayList(Obj),
     index: *std.AutoHashMapUnmanaged(Obj, u32),
     outside: ?*const Outside = null,
+    refs: ?*const RefIds = null,
 
     /// Object `o`'s number in the set, if it is saved in another file.
     pub fn elsewhere(x: Seen, o: Obj) ?u32 {

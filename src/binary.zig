@@ -144,6 +144,32 @@ pub fn write(r: *const Registry, al: Allocator, roots: []const Obj, w: *std.Io.W
 
 /// `write`, with options (the identity layer's IDs).
 pub fn writeWith(r: *const Registry, al: Allocator, roots: []const Obj, w: *std.Io.Writer, opts: serial.WriteOptions) WriteError!void {
+    return writeTree(r, al, roots, null, w, opts);
+}
+
+/// One value of type `t` at `ptr` (an action's arguments, a layout), with
+/// the objects it reaches: a tree file whose roots are none and whose
+/// value follows the objects. With `opts.refs`, references to objects it
+/// gives an ID for are written by that ID (`readValueFile` finds them
+/// again), not followed.
+pub fn writeValueFile(r: *const Registry, al: Allocator, t: TypeId, ptr: *const anyopaque, w: *std.Io.Writer, opts: serial.WriteOptions) WriteError!void {
+    return writeTree(r, al, &.{}, .{ .t = t, .ptr = @constCast(ptr) }, w, opts);
+}
+
+/// `writeValueFile` into memory from `al`.
+pub fn encodeValue(r: *const Registry, al: Allocator, t: TypeId, ptr: *const anyopaque, opts: serial.WriteOptions) WriteError![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(al);
+    defer aw.deinit();
+    writeValueFile(r, al, t, ptr, &aw.writer, opts) catch |e| return switch (e) {
+        error.WriteFailed => error.OutOfMemory,
+        else => |x| x,
+    };
+    return aw.toOwnedSlice();
+}
+
+const Value = struct { t: TypeId, ptr: *anyopaque };
+
+fn writeTree(r: *const Registry, al: Allocator, roots: []const Obj, value: ?Value, w: *std.Io.Writer, opts: serial.WriteOptions) WriteError!void {
     var order: std.ArrayList(Obj) = .empty;
     defer order.deinit(al);
     var index: std.AutoHashMapUnmanaged(Obj, u32) = .empty;
@@ -152,9 +178,12 @@ pub fn writeWith(r: *const Registry, al: Allocator, roots: []const Obj, w: *std.
 
     // The values first: writing may reach objects only a form of its own
     // refers to, which join the end.
+    const seen: serial.Seen = .{ .al = al, .order = &order, .index = &index, .outside = opts.outside, .refs = opts.refs };
+    var tail: Out = .{ .al = al };
+    defer tail.buf.deinit(al);
+    if (value) |v| try writeValue(r, &tail, seen, v.t, v.ptr);
     var body: Out = .{ .al = al };
     defer body.buf.deinit(al);
-    const seen: serial.Seen = .{ .al = al, .order = &order, .index = &index, .outside = opts.outside };
     var k: usize = 0;
     while (k < order.items.len) : (k += 1) {
         const o = order.items[k];
@@ -170,13 +199,14 @@ pub fn writeWith(r: *const Registry, al: Allocator, roots: []const Obj, w: *std.
     defer own.deinit(al);
     const table = opts.types orelse &own;
     for (order.items) |o| try serial.collect(r, al, o.type, &table.list, &table.at);
+    if (value) |v| try serial.collect(r, al, v.t, &table.list, &table.at);
     const at = &table.at;
 
     var head: Out = .{ .al = al };
     defer head.buf.deinit(al);
     try head.raw(magic);
     try head.int(u16, version);
-    try head.int(u16, @as(u16, if (opts.identity != null) 1 else 0) | @as(u16, if (opts.types != null) 2 else 0) | @as(u16, if (opts.outside != null) 4 else 0));
+    try head.int(u16, @as(u16, if (opts.identity != null) 1 else 0) | @as(u16, if (opts.types != null) 2 else 0) | @as(u16, if (opts.outside != null) 4 else 0) | @as(u16, if (value != null) 8 else 0));
     if (opts.types == null) try own.writeInto(r, &head);
     try head.int(u32, @intCast(order.items.len));
     for (order.items) |o| {
@@ -190,8 +220,10 @@ pub fn writeWith(r: *const Registry, al: Allocator, roots: []const Obj, w: *std.
     }
     try head.int(u32, @intCast(roots.len));
     for (roots) |o| try head.int(u32, index.get(o).?);
+    if (value) |v| try head.int(u32, at.get(v.t).?);
     try w.writeAll(head.buf.items);
     try w.writeAll(body.buf.items);
+    try w.writeAll(tail.buf.items);
 }
 
 /// Type descriptors several files share (an archive's entries: each
@@ -388,6 +420,11 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
         },
         .ref => {
             const p: *const RefSlot = @ptrCast(@alignCast(ptr));
+            // By ID (`by_id`, then the ID): an object that outlives the file.
+            if (seen.refs) |h| if (p.get()) |to| if (h.idOf(h.ctx, to)) |id| {
+                try o.int(u32, by_id);
+                return o.int(u128, id);
+            };
             // 0 none, then this file's objects (plus one); with the top
             // bit, an object saved in another file of the set, by number.
             try o.int(u32, if (p.get()) |to| if (seen.elsewhere(to)) |n| outside_bit | n else try seen.get(to) + 1 else 0);
@@ -401,6 +438,8 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
 /// A reference's top bit: its target is saved in another file of the set
 /// (`serial.Outside`), the rest its number there.
 const outside_bit: u32 = 1 << 31;
+/// A reference written by ID (`serial.RefIds`): the ID follows, as u128.
+const by_id: u32 = 0xFFFF_FFFF;
 
 pub const ReadError = serial.ReadError || error{Truncated};
 
@@ -472,6 +511,8 @@ const Head = struct {
     classes: []u32,
     ids: []?u128,
     roots: []u32,
+    /// A value file's value's type (`writeValueFile`).
+    value: ?u32 = null,
     in: In,
 };
 
@@ -502,7 +543,12 @@ fn readHead(a: Allocator, bytes: []const u8, shared: ?*const Types) ReadError!He
         x.* = try in.int(u32);
         if (x.* >= no) return error.BadFile;
     }
-    return .{ .types = types, .classes = classes, .ids = ids, .roots = roots, .in = in };
+    var value: ?u32 = null;
+    if (flags & 8 != 0) {
+        value = try in.int(u32);
+        if (value.? >= nt) return error.BadFile;
+    }
+    return .{ .types = types, .classes = classes, .ids = ids, .roots = roots, .value = value, .in = in };
 }
 
 /// A type table's descriptors.
@@ -615,6 +661,29 @@ pub fn read(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8) Rea
 
 /// `read`, with options (the identity layer's IDs).
 pub fn readWith(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opts: serial.ReadOptions) ReadError!serial.Tree {
+    return readTree(r, al, data, bytes, opts, null);
+}
+
+/// Reads a file `writeValueFile` wrote into `ptr`, a value of type `t`
+/// (field by field by name, as objects' parts are), returning the objects
+/// it made (`al`'s; the value's slices are `data`'s). With `opts.refs`,
+/// references written by ID are found by it; without, they are none.
+pub fn readValueFile(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, t: TypeId, ptr: *anyopaque, opts: serial.ReadOptions) ReadError!serial.Tree {
+    return readTree(r, al, data, bytes, opts, .{ .t = t, .ptr = ptr });
+}
+
+/// `readValueFile` of a value of Zig type `T` (registered: `Registry.zigType`).
+/// The objects it makes stay (`al`'s: an arena suits).
+pub fn decodeValue(comptime T: type, r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opts: serial.ReadOptions) ReadError!T {
+    const t = r.idOf(T) orelse return error.UnknownClass;
+    var v: T = undefined;
+    const tree = try readValueFile(r, al, data, bytes, t, @ptrCast(&v), opts);
+    al.free(tree.objects);
+    al.free(tree.roots);
+    return v;
+}
+
+fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opts: serial.ReadOptions, value: ?Value) ReadError!serial.Tree {
     var arena: std.heap.ArenaAllocator = .init(al);
     defer arena.deinit();
     const sa = arena.allocator();
@@ -636,7 +705,7 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8,
         made += 1;
         if (opts.identity) |ids| if (id) |v| try ids.assign(al, out[made - 1], @enumFromInt(v));
     }
-    var ctx: Ctx = .{ .r = r, .data = data, .scratch = sa, .types = h.types, .objects = out, .in = &h.in, .later = opts.later, .later_al = opts.later_al orelse al };
+    var ctx: Ctx = .{ .r = r, .data = data, .scratch = sa, .types = h.types, .objects = out, .in = &h.in, .later = opts.later, .later_al = opts.later_al orelse al, .refs = opts.refs };
     var nb: [256]u8 = undefined;
     for (h.classes, out) |c, obj| {
         var fb: [32]u32 = undefined;
@@ -657,6 +726,11 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8,
             } else try ctx.skip(fpart);
         }
     }
+    if (value) |v| {
+        const vf = h.value orelse return error.BadFile;
+        initValue(r, v.t, v.ptr);
+        try ctx.readValue(vf, v.t, v.ptr);
+    } else if (h.value != null) return error.BadFile;
     const roots = try al.alloc(Obj, h.roots.len);
     for (h.roots, roots) |x, *o| o.* = out[x];
     return .{ .objects = out, .roots = roots };
@@ -855,6 +929,7 @@ const Ctx = struct {
     in: *In,
     later: ?*serial.Later = null,
     later_al: ?Allocator = null,
+    refs: ?*const serial.RefIds = null,
 
     fn ft(c: *const Ctx, i: u32) *const FType {
         return &c.types[i];
@@ -889,7 +964,9 @@ const Ctx = struct {
                 if (i >= t.fields.len) return error.BadFile;
                 if (c.ft(t.fields[i].type).writable) try c.skip(t.fields[i].type);
             },
-            .ref => _ = try c.in.int(u32),
+            .ref => if (try c.in.int(u32) == by_id) {
+                _ = try c.in.int(u128);
+            },
             else => {},
         }
     }
@@ -1154,7 +1231,10 @@ const Ctx = struct {
                 if (ftype.kind != .ref) return c.skip(f);
                 const x = try c.in.int(u32);
                 const p: *RefSlot = @ptrCast(@alignCast(ptr));
-                if (x & outside_bit != 0) {
+                if (x == by_id) {
+                    const id = try c.in.int(u128);
+                    p.set(if (c.refs) |h| h.find(h.ctx, inf.type.ref, id) else null);
+                } else if (x & outside_bit != 0) {
                     // In another file of the set: set once all are read.
                     const l = c.later orelse return error.BadFile;
                     p.set(null);
@@ -1292,6 +1372,11 @@ const JsonCtx = struct {
             },
             .ref => blk: {
                 const x = try c.in.int(u32);
+                if (x == by_id) {
+                    var m: std.json.ObjectMap = .empty;
+                    try m.put(c.a, "id", .{ .string = try std.fmt.allocPrint(c.a, "{x:0>32}", .{try c.in.int(u128)}) });
+                    break :blk .{ .object = m };
+                }
                 if (x & outside_bit != 0) {
                     var m: std.json.ObjectMap = .empty;
                     try m.put(c.a, "outside", .{ .integer = x & ~outside_bit });
@@ -1344,6 +1429,15 @@ pub fn dump(al: Allocator, bytes: []const u8, shared: ?*const Types, w: *std.Io.
         try s.endObject();
     }
     try s.endArray();
+    if (h.value) |vt| {
+        try s.objectField("value");
+        try s.beginObject();
+        try s.objectField("type");
+        try s.write(h.types[vt].name);
+        try s.objectField("of");
+        try s.write(try jc.value(vt));
+        try s.endObject();
+    }
     try s.endObject();
 }
 
@@ -1956,4 +2050,64 @@ test "a value held out of line (a pointer to one value): saved as itself, read i
     try serial.writeJson(&r, al, &.{o}, &j.writer);
     const tj = try serial.readWith(&r, aa, aa, j.written(), .{});
     try std.testing.expectEqual(@as(f64, 8), S.partAs(&r, Probe, tj.roots[0]).?.xf.?.move[1]);
+}
+
+test "one value written alone: objects it reaches with it, references by ID found again" {
+    const al = std.testing.allocator;
+    const S = model.Static(.{ Frame, Sketch });
+    var r: Registry = .{ .track = false };
+    defer r.deinit(al);
+    try S.register(&r, al);
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // `kept` outlives the file (an item the host gives IDs); `own` goes
+    // with the value.
+    const kept = try S.create(&r, aa, Sketch);
+    S.partAs(&r, Space, kept).?.name = "kept";
+    const own = try S.create(&r, aa, Sketch);
+    S.partAs(&r, Space, own).?.name = "own";
+    const Args = struct { []const u8, model.Ref(Space), ?model.Ref(Space), union(enum) { n: u32, s: []const u8 } };
+    _ = try r.zigType(al, Args);
+    const v: Args = .{ "named", .of(kept), .of(own), .{ .s = "text" } };
+
+    const Host = struct {
+        kept: Obj,
+        fn idOf(ctx: *anyopaque, o: Obj) ?u128 {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            return if (o.eql(h.kept)) 42 else null;
+        }
+        fn find(ctx: *anyopaque, target: TypeId, id: u128) ?Obj {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            _ = target;
+            return if (id == 42) h.kept else null;
+        }
+    };
+    var host: Host = .{ .kept = kept };
+    const ids: serial.RefIds = .{ .ctx = @ptrCast(&host), .idOf = Host.idOf, .find = Host.find };
+    const bytes = try encodeValue(&r, al, r.idOf(Args).?, @ptrCast(&v), .{ .refs = &ids });
+    defer al.free(bytes);
+
+    // Read in another registry: by name, the kept object found by ID.
+    var r2: Registry = .{ .track = false };
+    defer r2.deinit(al);
+    try S.register(&r2, al);
+    _ = try r2.zigType(al, Args);
+    const back = try decodeValue(Args, &r2, aa, aa, bytes, .{ .refs = &ids });
+    try std.testing.expectEqualStrings("named", back[0]);
+    try std.testing.expect(back[1].obj().?.eql(kept));
+    const own2 = back[2].?.obj().?;
+    try std.testing.expect(!own2.eql(own));
+    try std.testing.expectEqualStrings("own", S.partAs(&r2, Space, own2).?.name);
+    try std.testing.expectEqualStrings("text", back[3].s);
+
+    // Without the host: references by ID read as none.
+    const bare = try decodeValue(Args, &r2, aa, aa, bytes, .{});
+    try std.testing.expect(bare[1].obj() == null);
+
+    var out: std.Io.Writer.Allocating = .init(al);
+    defer out.deinit();
+    try dump(al, bytes, null, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "0000000000000000000000000000002a") != null);
 }
