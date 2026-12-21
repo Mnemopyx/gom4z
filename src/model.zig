@@ -509,6 +509,9 @@ pub const Pointer = struct {
     is_const: bool,
 };
 
+/// Where a field of an object is, and its type (`Registry.fieldOf`).
+pub const FieldAt = struct { ptr: *anyopaque, type: TypeId };
+
 pub const Class = struct {
     /// The class it extends; `.none` for a root.
     parent: TypeId,
@@ -1021,6 +1024,71 @@ pub const Registry = struct {
             },
             else => return null,
         }
+    }
+
+    /// Field `name` of object `obj` (its own part's or any part above):
+    /// where it is and its type, read through the type table, so it works
+    /// on a class only a file described (a composite's parameters by name).
+    pub fn fieldOf(r: *const Registry, obj: Obj, name: []const u8) ?FieldAt {
+        var at = obj.type;
+        while (at != .none) {
+            const c = (r.get(at) orelse return null).type.class;
+            for (r.get(c.part).?.type.@"struct".fields) |f| if (std.mem.eql(u8, f.name, name)) {
+                return .{ .ptr = obj.bytes() + c.part_offset + f.offset, .type = f.type };
+            };
+            at = c.parent;
+        }
+        return null;
+    }
+
+    /// A number at `ptr` of type `t` (an int, float, bool or enum) as f64;
+    /// null for anything else.
+    pub fn number(r: *const Registry, ptr: *anyopaque, t: TypeId) ?f64 {
+        const inf = r.get(t) orelse return null;
+        return switch (inf.type) {
+            .int => |i| @floatFromInt(readInt(ptr, i, inf.size)),
+            .float => |bits| switch (bits) {
+                32 => @floatCast(@as(*const f32, @ptrCast(@alignCast(ptr))).*),
+                64 => @as(*const f64, @ptrCast(@alignCast(ptr))).*,
+                else => null,
+            },
+            .bool => if (@as(*const bool, @ptrCast(ptr)).*) 1 else 0,
+            .@"enum" => |e| r.number(ptr, e.tag),
+            else => null,
+        };
+    }
+
+    /// Sets the number at `ptr` of type `t` (an int rounded and clamped to
+    /// its range, a float, a bool: not zero); false if it is no number.
+    pub fn setNumber(r: *const Registry, ptr: *anyopaque, t: TypeId, v: f64) bool {
+        const inf = r.get(t) orelse return false;
+        switch (inf.type) {
+            .int => |i| {
+                const lo: f64 = if (i.signedness == .signed) -std.math.ldexp(@as(f64, 1), @as(i32, i.bits) - 1) else 0;
+                const hi: f64 = std.math.ldexp(@as(f64, 1), @as(i32, i.bits) - @as(i32, if (i.signedness == .signed) 1 else 0)) - 1;
+                const n: i128 = @intFromFloat(@min(@max(@round(v), lo), @min(hi, 1.7e38)));
+                const b: [*]u8 = @ptrCast(ptr);
+                std.mem.writeVarPackedInt(b[0..inf.size], 0, @intCast(inf.size * 8), n, @import("builtin").cpu.arch.endian());
+            },
+            .float => |bits| switch (bits) {
+                32 => @as(*f32, @ptrCast(@alignCast(ptr))).* = @floatCast(v),
+                64 => @as(*f64, @ptrCast(@alignCast(ptr))).* = v,
+                else => return false,
+            },
+            .bool => @as(*bool, @ptrCast(ptr)).* = v != 0,
+            .@"enum" => |e| return r.setNumber(ptr, e.tag, v),
+            else => return false,
+        }
+        return true;
+    }
+
+    /// A new object of `obj`'s class, its bytes copied (a shallow copy:
+    /// for classes holding only values, as composites' parameters do).
+    pub fn clone(r: *Registry, al: Allocator, obj: Obj) Error!Obj {
+        const o = try r.create(al, obj.type);
+        const n = @max(1, r.get(obj.type).?.size);
+        @memcpy(o.bytes()[0..n], obj.bytes()[0..n]);
+        return o;
     }
 
     /// Every type whose worked-out layout differs from the size and
@@ -2119,4 +2187,36 @@ test "an anonymous type inside a slice is named by its field" {
     const t = try r.zigType(al, Marks);
     const sl = r.get(t).?.type.@"struct".fields[0].type;
     try std.testing.expectEqualStrings("Marks.marks.item", r.get(r.get(sl).?.type.pointer.child).?.name);
+}
+
+const Poly = struct {
+    pub const _class = .{ .extends = Shape3 };
+    sides: u32 = 5,
+    clockwise: bool = false,
+};
+const Shape3 = struct {
+    pub const _class = .{};
+    construction: bool = false,
+    turn: f64 = 0,
+};
+
+test "fields by name read and set as numbers; clone copies" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const t = try r.class(al, Poly);
+    const o = try r.create(al, t);
+    defer r.destroy(al, o);
+    const sides = r.fieldOf(o, "sides").?;
+    try std.testing.expectEqual(@as(?f64, 5), r.number(sides.ptr, sides.type));
+    try std.testing.expect(r.setNumber(sides.ptr, sides.type, 6.4));
+    try std.testing.expectEqual(@as(u32, 6), r.partAs(Poly, o).?.sides);
+    const turn = r.fieldOf(o, "turn").?;
+    try std.testing.expect(r.setNumber(turn.ptr, turn.type, 0.5));
+    try std.testing.expect(r.fieldOf(o, "nothing") == null);
+    try std.testing.expect(r.setNumber(sides.ptr, sides.type, -3));
+    try std.testing.expectEqual(@as(u32, 0), r.partAs(Poly, o).?.sides);
+    const c = try r.clone(al, o);
+    defer r.destroy(al, c);
+    try std.testing.expectEqual(@as(f64, 0.5), r.partAs(Shape3, c).?.turn);
 }
