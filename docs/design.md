@@ -547,6 +547,13 @@ The differences that remain are in Zig's language rules, not in the table:
 - **What the table cannot hold.** `comptime` fields, `type`, generic and inline functions, vectors and undeclared declarations. `ct` reports these as `.@"opaque"`, as the table does. Error sets are their numbers.
 - **gom4z's own kinds.** `.ref`, `.function` and `.namespace` have no `std.builtin.Type` counterpart.
 
+## Debugging reactive state (built 2026-12-21)
+
+Mnemopyx: "Any Zig runtime support we can get for debugging is appreciated." A `$state` field is a plain field, so the two mistakes the type system can't catch are a plain write (`g.level = 5`, which logs nothing and propagates nothing) and a plain read of a step output left dirty, which gives a stale value. Two checks in `react.zig` cover them:
+
+- **`check_writes`** (on in debug and safe builds). Each safepoint compares every `$state` field with the bytes the last safepoint left. A field that changed with no logged write is reported as a problem (`error.WrittenOutsideTransaction`) and logged by name (`Sheet#0.input`). It is only reported: the check never changes what runs. `setQuiet` writes a field on purpose without propagating. Graven's sheet runtime does this for `edits`, so it should switch to `setQuiet` when it is next pinned.
+- **`poison_dirty`** (opt-in). After each safepoint, a step output nobody observed, and so left dirty, has its field filled with 0xaa (Zig's `undefined` pattern) and marked undefined for Valgrind's memcheck. Its real bytes go back when it is pulled (`get`) or at the next safepoint. A stale read then shows as garbage, or under Valgrind as an error with the reader's stack trace, instead of as a plausible old number. It's opt-in because anything that copies an object's bytes directly, such as a snapshot or a writer, sees the pattern too.
+
 ## Status and open questions
 
 The code lives in Graven for now, in `lib/core/typed`, on Graven’s `ui-dev` branch. It depends only on `std`, so it can move to its own repository; no repository has been created yet.

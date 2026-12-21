@@ -23,6 +23,12 @@
 //!   dirty; only what an active subscriber observes is recomputed then
 //!   (`subscribe`). Everything else stays dirty until read (`get`), and a
 //!   recomputed value equal to the old one (the cutoff) stops the spread.
+//! - **Debugging.** `check_writes` (on in debug builds) reports a `$state`
+//!   field changed with no write logged, by name, at the next safepoint
+//!   (`error.WrittenOutsideTransaction`; `setQuiet` for one meant so).
+//!   `poison_dirty` (opt-in) fills step outputs left dirty with 0xaa and
+//!   marks them undefined for Valgrind until pulled, so a plain field read
+//!   of a stale value shows at once.
 //! - **Introspection.** The graph is data: `depsOf`, `subsOf`, `dump`
 //!   (text) and `dumpDot` (Graphviz); `trace` lists what the last
 //!   safepoint did.
@@ -53,7 +59,7 @@ pub const Key = struct { obj: Obj, cell: CellId };
 
 pub const CellKind = enum { state, derived, step, effect };
 
-pub const Error = Allocator.Error || error{ NotConverging, NoSuchType, NoSuchField, NotState, SecondWriter, ReadsOwnWrites, Cycle, WrittenByStep, NotWritable, NotInTransaction, Conflict };
+pub const Error = Allocator.Error || error{ WrittenOutsideTransaction, NotConverging, NoSuchType, NoSuchField, NotState, SecondWriter, ReadsOwnWrites, Cycle, WrittenByStep, NotWritable, NotInTransaction, Conflict };
 
 /// When an effect runs at a transaction's end: `.pre` before propagation
 /// (it sees the action's writes and the previous derived values), `.post`
@@ -135,6 +141,12 @@ pub const Node = struct {
     loop_rounds: u16 = 0,
     /// Its last run changed something it writes.
     changed_last: bool = false,
+    /// Debug checks (`React.check_writes`): a `$state` field's bytes as the
+    /// last safepoint left them.
+    shadow: []u8 = &.{},
+    /// Debug (`React.poison_dirty`): a dirty step output's real bytes while
+    /// its field holds the poison pattern.
+    stash: []u8 = &.{},
     /// Planning a concurrent propagation: its part and its place in order.
     comp: u32 = no_comp,
     order: u32 = 0,
@@ -271,6 +283,7 @@ pub const Ctx = struct {
                 // Settling: a field whose step has run but not published
                 // yet (or could not run) is not up to date.
                 if (rt.settling) if (n.dirty or rt.writerStaged(key)) return error.Conflict;
+                rt.unpoison(n);
             }
             return @field(p, name);
         } else {
@@ -443,6 +456,28 @@ pub const React = struct {
     /// Stands for "no object" in the keys of effects on the whole model.
     root_byte: u8 = 0,
 
+    // Debugging aids (Mnemopyx, 2026-12-21: "any Zig runtime support we
+    // can get for debugging").
+    /// Each safepoint compares every `$state` field with the bytes the
+    /// last one left: a field changed with no write logged (`g.level = 5`
+    /// instead of `Txns.set`, so nothing propagated) is a problem,
+    /// `error.WrittenOutsideTransaction`, and logged with its name. On in
+    /// debug and safe builds.
+    check_writes: bool = model.checks,
+    /// After each safepoint, a step's output that is left dirty (nothing
+    /// observes it, so it was not brought up to date) has its field filled
+    /// with 0xaa, Zig's `undefined` pattern, and marked undefined for
+    /// Valgrind's memcheck; its real bytes are put back when it is pulled
+    /// (`get`) or at the next safepoint. A plain field read of a stale
+    /// value then shows as garbage at once (under Valgrind: an error with
+    /// the reader's stack where the value is used) instead of as a quietly
+    /// old number. Off by default: anything that copies the object's bytes
+    /// directly (a snapshot, a writer not going through `get`) sees the
+    /// pattern too, which is the point in a test and a surprise elsewhere.
+    poison_dirty: bool = false,
+    /// Fields found written outside a transaction, all told.
+    outside_writes: usize = 0,
+
     fn rootObj(rt: *React) Obj {
         return .{ .ptr = &rt.root_byte, .type = .none };
     }
@@ -495,6 +530,8 @@ pub const React = struct {
         n.dyn.deinit(rt.al);
         n.subs.deinit(rt.al);
         if (n.memo.len > 0) rt.al.free(n.memo);
+        if (n.shadow.len > 0) rt.al.free(n.shadow);
+        if (n.stash.len > 0) rt.al.free(n.stash);
         rt.al.destroy(n);
     }
 
@@ -1135,11 +1172,14 @@ pub const React = struct {
             const part = rt.r.part(obj, wc.class) orelse continue;
             const field = part[wc.offset..][0..wc.size];
             const key: Key = .{ .obj = obj, .cell = s.cell };
+            const wn = rt.nodes.get(key);
+            if (wn) |n| rt.unpoison(n);
             if (wc.eql(field, s.bytes)) {
                 rt.noteIn(w, .cutoff, key);
                 continue;
             }
             @memcpy(field, s.bytes);
+            if (wn) |n| if (n.shadow.len == field.len) @memcpy(n.shadow, field);
             rt.noteIn(w, .wrote, key);
             rt.changed(key, w);
         }
@@ -1189,6 +1229,8 @@ pub const React = struct {
     fn safepoint(rt: *React, rec: *const txn.Record) !void {
         rt.trace.clearRetainingCapacity();
         rt.problems.clearRetainingCapacity();
+        rt.unpoisonAll();
+        if (rt.check_writes) try rt.checkOutsideWrites(rec);
         rt.publishStaged();
         for (rec.changes) |c| switch (c) {
             .created => |o| try rt.track(o),
@@ -1206,6 +1248,109 @@ pub const React = struct {
         try rt.runEffects(.pre);
         try rt.pullObserved();
         try rt.runEffects(.post);
+        if (rt.check_writes) try rt.takeShadows();
+        if (rt.poison_dirty and rt.settler == null) try rt.poisonDirty();
+    }
+
+    // --------------------------------------------------- debugging aids
+
+    /// A `$state` node's field bytes; null if the object no longer has it.
+    fn fieldOf(rt: *const React, n: *const Node) ?[]u8 {
+        const c = rt.cells.items[n.key.cell];
+        if (c.kind != .state or n.key.obj.type == .none) return null;
+        const part = rt.r.part(n.key.obj, c.class) orelse return null;
+        return part[c.offset..][0..c.size];
+    }
+
+    const poison_byte: u8 = 0xaa;
+
+    /// Puts a poisoned field's real bytes back.
+    fn unpoison(rt: *React, n: *Node) void {
+        if (n.stash.len == 0) return;
+        if (rt.fieldOf(n)) |f| {
+            std.valgrind.memcheck.makeMemDefined(f);
+            if (std.mem.allEqual(u8, f, poison_byte)) @memcpy(f, n.stash);
+        }
+        rt.al.free(n.stash);
+        n.stash = &.{};
+    }
+
+    fn unpoisonAll(rt: *React) void {
+        var it = rt.nodes.valueIterator();
+        while (it.next()) |n| rt.unpoison(n.*);
+    }
+
+    /// Fills every dirty step output with the poison pattern (its bytes
+    /// kept aside).
+    fn poisonDirty(rt: *React) Allocator.Error!void {
+        var it = rt.nodes.valueIterator();
+        while (it.next()) |np| {
+            const n = np.*;
+            if (!n.dirty or n.stash.len != 0 or n.job != null or n.staged) continue;
+            if (rt.cells.items[n.key.cell].writer == null) continue;
+            const f = rt.fieldOf(n) orelse continue;
+            n.stash = try rt.al.dupe(u8, f);
+            @memset(f, poison_byte);
+            std.valgrind.memcheck.makeMemUndefined(f);
+        }
+    }
+
+    /// Every `$state` field's bytes, as this safepoint leaves them.
+    fn takeShadows(rt: *React) Allocator.Error!void {
+        var it = rt.nodes.valueIterator();
+        while (it.next()) |np| {
+            const n = np.*;
+            const f = rt.fieldOf(n) orelse continue;
+            if (n.shadow.len != f.len) {
+                if (n.shadow.len > 0) rt.al.free(n.shadow);
+                n.shadow = &.{};
+                n.shadow = try rt.al.dupe(u8, f);
+            } else @memcpy(n.shadow, f);
+        }
+    }
+
+    /// A `$state` field written on purpose without propagating (what reads
+    /// it is not marked): the write outside a transaction `check_writes`
+    /// would otherwise report. For a host recording a value its steps
+    /// already took into account.
+    pub fn setQuiet(rt: *React, obj: Obj, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) void {
+        const p = rt.r.partAs(C, obj) orelse @panic("gom4z: setQuiet on an object that is not a " ++ @typeName(C));
+        @field(p, name) = value;
+        const cid = rt.r.idOf(C) orelse return;
+        const cell = rt.findCell(cid, name) orelse return;
+        const n = rt.nodes.get(.{ .obj = obj, .cell = cell }) orelse return;
+        if (n.shadow.len == @sizeOf(@FieldType(C, name))) @memcpy(n.shadow, std.mem.asBytes(&@field(p, name)));
+    }
+
+    /// `$state` fields changed since the last safepoint with no write
+    /// logged: problems, and logged.
+    fn checkOutsideWrites(rt: *React, rec: *const txn.Record) Allocator.Error!void {
+        var logged: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        defer logged.deinit(rt.al);
+        for (rec.writes) |w| {
+            const c = rt.offsets.get(.{ w.class, w.offset }) orelse continue;
+            try logged.put(rt.al, .{ .obj = w.obj, .cell = c }, {});
+        }
+        var destroyed: std.AutoHashMapUnmanaged(Obj, void) = .empty;
+        defer destroyed.deinit(rt.al);
+        for (rec.changes) |c| switch (c) {
+            .destroyed => |o| try destroyed.put(rt.al, o, {}),
+            else => {},
+        };
+        var it = rt.nodes.valueIterator();
+        while (it.next()) |np| {
+            const n = np.*;
+            if (n.shadow.len == 0 or logged.contains(n.key) or destroyed.contains(n.key.obj)) continue;
+            const f = rt.fieldOf(n) orelse continue;
+            if (std.mem.eql(u8, f, n.shadow)) continue;
+            rt.outside_writes += 1;
+            rt.problem(n.key, error.WrittenOutsideTransaction);
+            var b: [160]u8 = undefined;
+            std.log.scoped(.gom).warn("$state {s} changed outside a transaction (not propagated): write it with Txns.set", .{rt.cellName(n.key, &b)});
+            // Reported only: a debug check never changes what runs (a
+            // release build would not see it either).
+            @memcpy(n.shadow, f);
+        }
     }
 
     /// The dirty effects of one kind, in creation order: each runs (its
@@ -1651,6 +1796,7 @@ pub const React = struct {
     }
 
     fn anyDiffers(rt: *React, obj: Obj, staged: []const Staged) bool {
+        for (staged) |x| if (rt.nodes.get(.{ .obj = obj, .cell = x.cell })) |n| rt.unpoison(n);
         for (staged) |x| {
             const wc = rt.cells.items[x.cell];
             const part = rt.r.part(obj, wc.class) orelse continue;
@@ -2574,5 +2720,79 @@ test "react: a slice of references replaced by hand and reported rewires the ste
     f.r.partAs(Sheet, b).?.sources = &.{};
     try f.t.destroy(a);
     try f.t.destroy(b);
+    f.t.end();
+}
+
+test "react: a $state field changed outside a transaction is caught at the next safepoint" {
+    var f: Fixture = .{};
+    try f.init(.{Sheet});
+    defer f.deinit();
+    try f.rt.register(Sheet);
+    const rt = &f.rt;
+    rt.check_writes = true;
+    _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
+
+    f.t.begin();
+    const a = try f.t.createAs(Sheet);
+    try rt.set(a, Sheet, "input", 1);
+    f.t.end();
+    const sub = try rt.subscribe(a, Sheet, "values");
+    defer rt.unsubscribe(sub);
+    f.t.begin();
+    try rt.set(a, Sheet, "input", 2);
+    f.t.end();
+    try testing.expectEqual(@as(usize, 0), rt.outside_writes);
+    try testing.expectEqual(@as(i64, 2), f.r.partAs(Sheet, a).?.values);
+
+    // The mistake: a plain write, nothing logged.
+    f.r.partAs(Sheet, a).?.input = 7;
+    f.t.begin();
+    f.t.end();
+    try testing.expectEqual(@as(usize, 1), rt.outside_writes);
+    try testing.expectEqual(@as(usize, 1), rt.problems.items.len);
+    try testing.expectEqual(error.WrittenOutsideTransaction, rt.problems.items[0].err);
+    // Reported only: nothing ran because of it.
+    try testing.expectEqual(@as(i64, 2), f.r.partAs(Sheet, a).?.values);
+    // A write meant to be quiet is not reported.
+    rt.setQuiet(a, Sheet, "input", 9);
+    f.t.begin();
+    f.t.end();
+    try testing.expectEqual(@as(usize, 1), rt.outside_writes);
+    f.t.begin();
+    try f.t.destroy(a);
+    f.t.end();
+}
+
+test "react: a dirty step output nobody observes is poisoned until pulled" {
+    var f: Fixture = .{};
+    try f.init(.{Sheet});
+    defer f.deinit();
+    try f.rt.register(Sheet);
+    const rt = &f.rt;
+    rt.poison_dirty = true;
+    _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
+
+    f.t.begin();
+    const a = try f.t.createAs(Sheet);
+    try rt.set(a, Sheet, "input", 5);
+    f.t.end();
+    // Nothing observes `values`: left dirty, and its bytes poisoned.
+    const poisoned: i64 = @bitCast(@as(u64, 0xaaaaaaaaaaaaaaaa));
+    try testing.expectEqual(poisoned, f.r.partAs(Sheet, a).?.values);
+    // `get` brings it up to date, the real value in place.
+    try testing.expectEqual(@as(i64, 5), try rt.get(a, Sheet, "values"));
+    try testing.expectEqual(@as(i64, 5), f.r.partAs(Sheet, a).?.values);
+
+    // Dirty again; the next safepoint puts the old bytes back before
+    // anything compares them.
+    f.t.begin();
+    try rt.set(a, Sheet, "input", 6);
+    f.t.end();
+    try testing.expectEqual(poisoned, f.r.partAs(Sheet, a).?.values);
+    f.t.begin();
+    f.t.end();
+    try testing.expectEqual(@as(i64, 6), try rt.get(a, Sheet, "values"));
+    f.t.begin();
+    try f.t.destroy(a);
     f.t.end();
 }
