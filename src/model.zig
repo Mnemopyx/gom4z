@@ -16,7 +16,8 @@
 //! - **Opt-in from Zig.** A struct joins by declaring itself:
 //!   `pub const _class = .{ .name = "Canvas", .extends = Space };` (both
 //!   optional), and may add field notes:
-//!   `pub const _fields = .{ .draft = .unsaved, .space = .{ .id_of = Space } };`.
+//!   `pub const _fields = .{ .draft = .unsaved, .space = .{ .id_of = Space } };`
+//!   (`.{ .index_of = T }`: an int naming a place in a list of `T`).
 //!   Everything else stays plain Zig and pays nothing.
 //! - **Run-time types.** `defineClass` adds a class from a field list (an
 //!   extension's), extending a Zig class or another run-time one.
@@ -325,6 +326,12 @@ pub const Notes = struct {
     unsaved: bool = false,
     /// An ID naming an object of this class (`.none`: not a reference).
     id_of: TypeId = .none,
+    /// A position in a list of values of this type (`.{ .index_of = T }`:
+    /// a `u32` or other int naming `items[i]` of the nearest list of `T`
+    /// its owner holds): a reference by place, for values that are not
+    /// objects (a sketch's geometry, its constraints). `.none`: not one.
+    /// Its value `maxInt` of the int: none.
+    index_of: TypeId = .none,
     /// The name it had in older files (`.{ .was = "text" }`): read from
     /// there when a file has no field of its own name.
     was: []const u8 = "",
@@ -823,6 +830,7 @@ pub const Registry = struct {
         var out: Notes = .{};
         if (comptime @hasField(@TypeOf(n), "unsaved")) out.unsaved = n.unsaved;
         if (comptime @hasField(@TypeOf(n), "id_of")) out.id_of = try r.class(al, n.id_of);
+        if (comptime @hasField(@TypeOf(n), "index_of")) out.index_of = try r.valueType(al, n.index_of);
         if (comptime @hasField(@TypeOf(n), "was")) out.was = n.was;
         return out;
     }
@@ -1319,7 +1327,11 @@ pub const Registry = struct {
             .bool => try w.print("{}", .{@as(*const bool, @ptrCast(v.ptr)).*}),
             .int => |i| {
                 const n = readInt(v.ptr, i, inf.size);
-                if (v.notes.id_of != .none) try w.print("#{x}", .{@as(u128, @bitCast(n))}) else try w.print("{d}", .{n});
+                if (v.notes.id_of != .none) {
+                    try w.print("#{x}", .{@as(u128, @bitCast(n))});
+                } else if (v.notes.index_of != .none) {
+                    if (n < 0 or n == std.math.maxInt(u32) or (inf.size == 8 and n == std.math.maxInt(u64))) try w.writeAll("@none") else try w.print("@{d}", .{n});
+                } else try w.print("{d}", .{n});
             },
             .float => |bits| switch (bits) {
                 32 => try w.print("{d}", .{@as(*const f32, @ptrCast(@alignCast(v.ptr))).*}),
@@ -2006,4 +2018,27 @@ test "a static type table: IDs fixed at compile time, parts at compile-time offs
     defer other.deinit(al);
     _ = try other.zigType(al, u8);
     try std.testing.expectError(error.NotEmpty, S.register(&other, al));
+}
+
+const IndexedPoint = struct { x: f64 = 0, y: f64 = 0 };
+const IndexedSegment = struct {
+    pub const _fields = .{ .a = .{ .index_of = IndexedPoint }, .b = .{ .index_of = IndexedPoint } };
+    a: u32,
+    b: u32,
+};
+
+test "an int may name a place in a list of values (index_of)" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const seg = try r.zigType(al, IndexedSegment);
+    const pt = try r.zigType(al, IndexedPoint);
+    const fields = r.get(seg).?.type.@"struct".fields;
+    try std.testing.expectEqual(pt, fields[0].notes.index_of);
+    var s: IndexedSegment = .{ .a = 3, .b = std.math.maxInt(u32) };
+    var buf: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    _ = try r.format(.{ .name = "a", .depth = 0, .ptr = &s.a, .type = fields[0].type, .notes = fields[0].notes }, &w);
+    _ = try r.format(.{ .name = "b", .depth = 0, .ptr = &s.b, .type = fields[1].type, .notes = fields[1].notes }, &w);
+    try std.testing.expectEqualStrings("@3@none", w.buffered());
 }
