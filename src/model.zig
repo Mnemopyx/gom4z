@@ -1504,6 +1504,8 @@ pub fn Instance(comptime C: type) type {
     const L = comptime layoutOf(C);
     return struct {
         const I = @This();
+        /// The class it is an instance of (for reflection: `reflect.zig`).
+        pub const gom_instance_of = C;
         bytes: [L.size]u8 align(L.alignment) = @splat(0),
 
         /// An instance holding `parts` (one value per class, root first).
@@ -1706,7 +1708,7 @@ fn holdsAnonymous(comptime T: type) bool {
     return isAnonymous(C) or holdsAnonymous(C);
 }
 
-fn shortName(comptime T: type) []const u8 {
+pub fn shortName(comptime T: type) []const u8 {
     const full = @typeName(T);
     // The last part outside brackets: `space_list.Canvas` -> `Canvas`.
     comptime var depth = 0;
