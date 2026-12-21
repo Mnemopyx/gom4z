@@ -672,7 +672,7 @@ gom4z is its own repository, github.com/Mnemopyx/gom4z (MIT), and work happens o
 | References by place; anonymous types named by place; fields by name; scoped classes | ec07b22, 3332ca5, d6bc1be, 3d6c635 |
 | Reflection shaped like `@typeInfo` | 3d2114d |
 | Debugging reactive state | e7d828a |
-| Methods: operations on a base, same-named methods, dispatch by class; constant-time `isA` | (this commit) |
+| Methods: operations on a base, same-named methods, dispatch by class; constant-time `isA` | 3c8324c |
 
 **Planned (not built):**
 
