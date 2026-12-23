@@ -1317,6 +1317,22 @@ fn initField(r: *const Registry, f: model.Field, bytes: [*]u8) void {
     // before): what a value the reader cannot take keeps.
 }
 
+/// Field `f` of a struct at `bytes` as it is before anything is read into
+/// it (`initValue`'s, for the one field): `defaults`, the struct's whole
+/// default value when it has one, else its own.
+pub fn initFieldOf(r: *const Registry, f: model.Field, defaults: ?*const anyopaque, bytes: [*]u8) void {
+    const inf = r.get(f.type).?;
+    const to = bytes + f.offset;
+    if (inf.type == .@"struct") return initValue(r, f.type, to);
+    if (defaults) |d| {
+        const src: [*]const u8 = @ptrCast(d);
+        @memcpy(to[0..inf.size], src[f.offset..][0..inf.size]);
+    } else if (f.default) |d| {
+        const src: [*]const u8 = @ptrCast(d);
+        @memcpy(to[0..inf.size], src[0..inf.size]);
+    } else @memset(to[0..inf.size], 0);
+}
+
 /// A list's items' slice type, in the file.
 fn listItems(types: []const FType, t: *const FType) ?u32 {
     for (t.fields) |fd| if (std.mem.eql(u8, fd.name, "items")) return fd.type;

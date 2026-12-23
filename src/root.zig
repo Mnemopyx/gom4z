@@ -19,6 +19,9 @@ pub const Instance = model.Instance;
 pub const Static = model.Static;
 /// Object-tree serialization through the field tables.
 pub const serial = @import("serial.zig");
+/// Objects copied whole, as a file written and read would give them.
+pub const copy = @import("copy.zig");
+pub const Copier = copy.Copier;
 /// The identity layer: stable IDs beside the objects.
 pub const identity = @import("identity.zig");
 pub const Id = identity.Id;
@@ -47,6 +50,7 @@ test {
     _ = layout;
     _ = serial;
     _ = serial.binary;
+    _ = copy;
     _ = identity;
     _ = uses;
     _ = txn;
