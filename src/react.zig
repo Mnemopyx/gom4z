@@ -19,6 +19,14 @@
 //!   field; a step never reads its own writes; cycles between steps'
 //!   classes are refused at registration, loops between objects are found
 //!   at run time and flagged (`error.Cycle`).
+//! - **Parameters.** `.param = .{ .reach = .{ .min = 20, .max = 120 } }`
+//!   in the tag: a `$state` field meant to be set from outside (a command
+//!   line, a property sheet), with limits `set` keeps to
+//!   (`error.OutOfRange`). `params` lists a class's.
+//! - **Run-time classes** (`Registry.defineClass`: an extension's, a
+//!   script's) give the same as data: `registerClass`, `addStep`, their
+//!   functions a `Call`. Fields are then read and written by name with
+//!   their types from the type table (`read`, `write`, on `Ctx` too).
 //! - **Push-pull.** At a transaction's end, writes mark what is downstream
 //!   dirty; only what an active subscriber observes is recomputed then
 //!   (`subscribe`). Everything else stays dirty until read (`get`), and a
@@ -59,7 +67,7 @@ pub const Key = struct { obj: Obj, cell: CellId };
 
 pub const CellKind = enum { state, derived, step, effect };
 
-pub const Error = Allocator.Error || error{ WrittenOutsideTransaction, NotConverging, NoSuchType, NoSuchField, NotState, SecondWriter, ReadsOwnWrites, Cycle, WrittenByStep, NotWritable, NotInTransaction, Conflict };
+pub const Error = Allocator.Error || error{ WrittenOutsideTransaction, NotConverging, NoSuchType, NoSuchField, NotState, SecondWriter, ReadsOwnWrites, Cycle, WrittenByStep, NotWritable, NotInTransaction, Conflict, OutOfRange, WrongType };
 
 /// When an effect runs at a transaction's end: `.pre` before propagation
 /// (it sees the action's writes and the previous derived values), `.post`
@@ -80,7 +88,94 @@ const Via = struct {
     /// The cell read at the other end.
     target: CellId,
     /// The objects `obj`'s reference field refers to.
-    targets: *const fn (r: *const Registry, obj: Obj, al: Allocator, out: *std.ArrayList(Obj)) Allocator.Error!void,
+    targets: union(enum) {
+        zig: *const fn (r: *const Registry, obj: Obj, al: Allocator, out: *std.ArrayList(Obj)) Allocator.Error!void,
+        /// A field found in the type table: every reference it holds.
+        field: struct { class: TypeId, offset: u32, type: TypeId },
+    },
+
+    fn find(v: Via, r: *const Registry, obj: Obj, al: Allocator, out: *std.ArrayList(Obj)) Allocator.Error!void {
+        const f = switch (v.targets) {
+            .zig => |f| return f(r, obj, al, out),
+            .field => |f| f,
+        };
+        const part = r.part(obj, f.class) orelse return;
+        const Found = struct {
+            r: *const Registry,
+            al: Allocator,
+            out: *std.ArrayList(Obj),
+            failed: bool = false,
+            fn visit(c: *@This(), x: Registry.Visit) bool {
+                const inf = c.r.get(x.type).?;
+                if (inf.type != .ref) return inf.holds_refs;
+                const slot: *const RefSlot = @ptrCast(@alignCast(x.ptr));
+                if (slot.get()) |o| c.out.append(c.al, o) catch {
+                    c.failed = true;
+                };
+                return false;
+            }
+        };
+        var c: Found = .{ .r = r, .al = al, .out = out };
+        const x: Registry.Visit = .{ .name = "", .type = f.type, .ptr = @ptrCast(part.ptr + f.offset), .depth = 0 };
+        if (c.visit(x)) r.walkInside(x, &c, Found.visit);
+        if (c.failed) return error.OutOfMemory;
+    }
+};
+
+/// A function given at run time (a script's, compiled a moment ago): what
+/// a derived value or a step of a run-time class calls.
+pub const Call = struct {
+    ctx: ?*anyopaque = null,
+    /// A derived value's leaves its result in `out` (its type's size); a
+    /// step's `out` is empty, and it writes with `Ctx.write`.
+    run: *const fn (ctx: ?*anyopaque, c: *Ctx, obj: Obj, out: []u8) anyerror!void,
+    /// Called only on the thread the host's calls come in on, never by a
+    /// propagation's workers or the settler. Off for code that may run on
+    /// any thread.
+    serial: bool = true,
+};
+
+/// A parameter's limits, as values of its field's type.
+pub const Param = struct {
+    min: ?[]const u8 = null,
+    max: ?[]const u8 = null,
+    /// `a <= b` (`atMost(T)`); needed where there is a limit.
+    at_most: ?*const fn (a: []const u8, b: []const u8) bool = null,
+
+    pub fn allows(p: Param, v: []const u8) bool {
+        const le = p.at_most orelse return true;
+        if (p.min) |m| if (!le(m, v)) return false;
+        if (p.max) |m| if (!le(v, m)) return false;
+        return true;
+    }
+};
+
+/// `a <= b` for `Param`: numbers, and quantities (compared in one unit;
+/// different dimensions: no).
+pub fn atMost(comptime T: type) *const fn ([]const u8, []const u8) bool {
+    return struct {
+        fn f(a: []const u8, b: []const u8) bool {
+            const x: *align(1) const T = @ptrCast(a.ptr);
+            const y: *align(1) const T = @ptrCast(b.ptr);
+            const v = x.*;
+            const m = y.*;
+            if (comptime @typeInfo(T) == .@"struct") return (v.in(m.unit) catch return false) <= m.v;
+            return v <= m;
+        }
+    }.f;
+}
+
+/// A value found by name: its bytes where they are (a field's, or a
+/// derived value's memo) and its type. Good until the next write or pull.
+pub const Value = struct {
+    bytes: []const u8,
+    type: TypeId,
+
+    /// It as a `T`; null if that is not its type.
+    pub fn as(v: Value, r: *const Registry, comptime T: type) ?T {
+        if ((r.idOf(T) orelse return null) != v.type) return null;
+        return std.mem.bytesToValue(T, v.bytes);
+    }
 };
 
 pub const Cell = struct {
@@ -93,7 +188,14 @@ pub const Cell = struct {
     /// Whether two values are the same (the cutoff).
     eql: *const fn (a: []const u8, b: []const u8) bool = bytesEql,
     writer: ?CellId = null,
+    /// Meant to be set from outside, within these limits.
+    param: ?Param = null,
+    /// A derived value's or a step's function, given at run time (else
+    /// `compute`, `run`).
+    call: ?Call = null,
     // derived
+    /// Its value's type (`.none`: a Zig type not in the type table).
+    type: TypeId = .none,
     compute: ?*const fn (c: *Ctx, obj: Obj, out: []u8) anyerror!void = null,
     // step
     reads: []const CellId = &.{},
@@ -266,39 +368,66 @@ pub const Ctx = struct {
 
     /// `C`'s field or derived value `name` of `obj`, up to date.
     pub fn get(c: *Ctx, obj: Obj, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
-        const rt = c.rt;
         const T = ValueOf(C, name);
-        const cid = rt.r.idOf(C) orelse return error.NoSuchType;
+        const cid = c.rt.r.idOf(C) orelse return error.NoSuchType;
         if (comptime @hasField(C, name)) {
-            const p = rt.r.partAs(C, obj) orelse return error.NoSuchType;
+            const p = c.rt.r.partAs(C, obj) orelse return error.NoSuchType;
             // A plain field (not reactive) is read as it is.
-            const cell = rt.findCell(cid, name) orelse return @field(p, name);
-            const key: Key = .{ .obj = obj, .cell = cell };
-            if (c.tracking()) try c.depend(key);
-            if (rt.nodes.get(key)) |n| {
-                if (n.dirty) {
-                    if (c.worker != null) return error.Conflict;
-                    rt.ensure(key);
-                }
-                // Settling: a field whose step has run but not published
-                // yet (or could not run) is not up to date.
-                if (rt.settling) if (n.dirty or rt.writerStaged(key)) return error.Conflict;
-                rt.unpoison(n);
-            }
+            if (c.rt.findCell(cid, name)) |cell| try c.pull(.{ .obj = obj, .cell = cell });
             return @field(p, name);
         } else {
-            const cell = rt.findCell(cid, name) orelse return error.NoSuchField;
-            const key: Key = .{ .obj = obj, .cell = cell };
-            if (c.tracking()) try c.depend(key);
-            const n = if (c.worker != null) (rt.nodes.get(key) orelse return error.Conflict) else try rt.nodeOf(key);
-            if (c.worker != null and n.dirty) return error.Conflict;
-            if (!c.no_pull) rt.ensure(key);
-            if (rt.settling and n.dirty) return error.Conflict;
-            if (n.err) |e| return e;
-            if (!n.ran) return if (c.no_pull) error.NotComputed else error.Cycle;
-            const p: *const T = @ptrCast(@alignCast(n.memo.ptr));
+            const key: Key = .{ .obj = obj, .cell = c.rt.findCell(cid, name) orelse return error.NoSuchField };
+            const p: *const T = @ptrCast(@alignCast((try c.pullDerived(key)).ptr));
             return p.*;
         }
+    }
+
+    /// Field or derived value `name` of `obj`'s class or one above it, up
+    /// to date: `get` for a class only the type table knows.
+    pub fn read(c: *Ctx, obj: Obj, name: []const u8) anyerror!Value {
+        const rt = c.rt;
+        const f = rt.r.fieldOf(obj, name);
+        const cell = rt.cellNamed(obj, name, f) orelse {
+            const at = f orelse return error.NoSuchField;
+            return rt.valueAt(at);
+        };
+        const key: Key = .{ .obj = obj, .cell = cell };
+        switch (rt.cells.items[cell].kind) {
+            .state => {
+                try c.pull(key);
+                return rt.valueAt(f.?);
+            },
+            .derived => return .{ .bytes = try c.pullDerived(key), .type = rt.cells.items[cell].type },
+            .step, .effect => return error.NoSuchField,
+        }
+    }
+
+    /// A `$state` field brought up to date, a dependency when tracking.
+    fn pull(c: *Ctx, key: Key) anyerror!void {
+        const rt = c.rt;
+        if (c.tracking()) try c.depend(key);
+        const n = rt.nodes.get(key) orelse return;
+        if (n.dirty) {
+            if (c.worker != null) return error.Conflict;
+            rt.ensure(key);
+        }
+        // Settling: a field whose step has run but not published yet (or
+        // could not run) is not up to date.
+        if (rt.settling) if (n.dirty or rt.writerStaged(key)) return error.Conflict;
+        rt.unpoison(n);
+    }
+
+    /// The same for a derived value: its bytes.
+    fn pullDerived(c: *Ctx, key: Key) anyerror![]align(16) const u8 {
+        const rt = c.rt;
+        if (c.tracking()) try c.depend(key);
+        const n = if (c.worker != null) (rt.nodes.get(key) orelse return error.Conflict) else try rt.nodeOf(key);
+        if (c.worker != null and n.dirty) return error.Conflict;
+        if (!c.no_pull) rt.ensure(key);
+        if (rt.settling and n.dirty) return error.Conflict;
+        if (n.err) |e| return e;
+        if (!n.ran) return if (c.no_pull) error.NotComputed else error.Cycle;
+        return n.memo;
     }
 
     /// `get` without making a dependency.
@@ -319,16 +448,29 @@ pub const Ctx = struct {
     /// A step's write of a `$state` field of its own object, applied when
     /// the step returns (dropped if it fails).
     pub fn set(c: *Ctx, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) anyerror!void {
+        const cell = c.rt.findCell(c.rt.r.idOf(C) orelse return error.NoSuchType, name) orelse return error.NoSuchField;
+        try c.stage(cell, name, std.mem.asBytes(&value));
+    }
+
+    /// `set` for a class only the type table knows: `value` is of type
+    /// `ty`, which must be the field's.
+    pub fn write(c: *Ctx, name: []const u8, ty: TypeId, value: []const u8) anyerror!void {
+        const f = c.rt.r.fieldOf(c.self(), name) orelse return error.NoSuchField;
+        const cell = c.rt.cellNamed(c.self(), name, f) orelse return error.NotState;
+        if (f.type != ty or c.rt.cells.items[cell].size != value.len) return error.WrongType;
+        try c.stage(cell, name, value);
+    }
+
+    fn stage(c: *Ctx, cell: CellId, name: []const u8, value: []const u8) anyerror!void {
         const rt = c.rt;
         const st = c.staged orelse return error.NotWritable;
-        const cell = rt.findCell(rt.r.idOf(C) orelse return error.NoSuchType, name) orelse return error.NoSuchField;
         for (c.allowed) |a| {
             if (a == cell) break;
         } else {
             if (model.checks) std.debug.panic("gom4z: step writes {s}, which it does not declare", .{name});
             return error.NotWritable;
         }
-        const b = try rt.al.dupe(u8, std.mem.asBytes(&value));
+        const b = try rt.al.dupe(u8, value);
         errdefer rt.al.free(b);
         try st.append(rt.al, .{ .cell = cell, .bytes = b });
     }
@@ -372,6 +514,28 @@ fn cutoffOf(comptime T: type, comptime within: anytype) *const fn ([]const u8, [
             return within(x.*, y.*);
         }
     }.f;
+}
+
+fn paramOf(comptime F: type, comptime spec: anytype) Param {
+    const P = @TypeOf(spec);
+    const L = struct {
+        const min: F = if (@hasField(P, "min")) spec.min else undefined;
+        const max: F = if (@hasField(P, "max")) spec.max else undefined;
+    };
+    const has_min = comptime @hasField(P, "min");
+    const has_max = comptime @hasField(P, "max");
+    return .{
+        .min = if (has_min) std.mem.asBytes(&L.min) else null,
+        .max = if (has_max) std.mem.asBytes(&L.max) else null,
+        .at_most = if (has_min or has_max) atMost(F) else null,
+    };
+}
+
+/// A tuple of names as an array.
+fn nameList(comptime names: anytype) [names.len][]const u8 {
+    var out: [names.len][]const u8 = undefined;
+    for (&out, names) |*o, n| o.* = n;
+    return out;
 }
 
 fn viaOf(comptime C: type, comptime field: []const u8) *const fn (*const Registry, Obj, Allocator, *std.ArrayList(Obj)) Allocator.Error!void {
@@ -587,6 +751,7 @@ pub const React = struct {
                 .offset = @offsetOf(C, name),
                 .size = @sizeOf(F),
                 .eql = if (comptime @hasField(RT, "cutoff") and @hasField(@TypeOf(R.cutoff), name)) cutoffOf(F, @field(R.cutoff, name)) else eqlOf(F),
+                .param = if (comptime @hasField(RT, "param") and @hasField(@TypeOf(R.param), name)) paramOf(F, @field(R.param, name)) else null,
             });
         };
         if (comptime @hasField(RT, "derived")) inline for (comptime std.meta.fieldNames(@TypeOf(R.derived))) |name| {
@@ -605,16 +770,123 @@ pub const React = struct {
                 .class = cid,
                 .name = name,
                 .size = @sizeOf(T),
+                .type = rt.r.idOf(T) orelse .none,
                 .compute = W.compute,
                 .eql = if (comptime @hasField(RT, "cutoff") and @hasField(@TypeOf(R.cutoff), name)) cutoffOf(T, @field(R.cutoff, name)) else eqlOf(T),
             });
         };
     }
 
-    fn resolveNames(rt: *React, cid: TypeId, names: anytype) Error![]CellId {
+    /// A `$state` field of a class known at run time.
+    pub const StateDef = struct {
+        name: []const u8,
+        param: ?Param = null,
+        /// The cutoff; by default the same bytes.
+        eql: *const fn (a: []const u8, b: []const u8) bool = bytesEql,
+    };
+    /// A derived value of one.
+    pub const DerivedDef = struct {
+        name: []const u8,
+        type: TypeId,
+        call: Call,
+        eql: *const fn (a: []const u8, b: []const u8) bool = bytesEql,
+    };
+
+    /// What a Zig class's `_react` tag says, as data, for class `class`
+    /// (`Registry.defineClass`): fields of its own part, and values derived
+    /// from its objects. The names and limits are kept as given, not
+    /// copied, as the type table keeps names. Nothing is taken in if
+    /// something is refused.
+    pub fn registerClass(rt: *React, class: TypeId, state: []const StateDef, derived: []const DerivedDef) Error!void {
+        rt.quiet();
+        const inf = rt.r.get(class) orelse return error.NoSuchType;
+        if (inf.type != .class) return error.NoSuchType;
+        const own = rt.r.get(inf.type.class.part).?.type.@"struct".fields;
+        const first = rt.cells.items.len;
+        errdefer while (rt.cells.items.len > first) {
+            const c = rt.cells.pop().?;
+            _ = rt.names.remove(nameKey(c.class, c.name));
+            if (c.kind == .state) _ = rt.offsets.remove(.{ c.class, c.offset });
+        };
+        for (state) |d| {
+            const f = for (own) |f| {
+                if (std.mem.eql(u8, f.name, d.name)) break f;
+            } else return error.NoSuchField;
+            const size = rt.r.get(f.type).?.size;
+            if (d.param) |p| {
+                if (p.min) |m| if (m.len != size) return error.WrongType;
+                if (p.max) |m| if (m.len != size) return error.WrongType;
+            }
+            _ = try rt.addCell(.{ .kind = .state, .class = class, .name = f.name, .offset = f.offset, .size = size, .eql = d.eql, .param = d.param });
+        }
+        for (derived) |d| {
+            const t = rt.r.get(d.type) orelse return error.NoSuchType;
+            if (t.alignment.toByteUnits() > 16) return error.WrongType;
+            for (own) |f| if (std.mem.eql(u8, f.name, d.name)) return error.SecondWriter;
+            _ = try rt.addCell(.{ .kind = .derived, .class = class, .name = d.name, .size = t.size, .type = d.type, .call = d.call, .eql = d.eql });
+        }
+    }
+
+    /// A step as data.
+    pub const StepDef = struct {
+        name: []const u8,
+        on: TypeId,
+        reads: []const []const u8 = &.{},
+        via: []const ViaDef = &.{},
+        writes: []const []const u8 = &.{},
+        call: Call,
+        /// Rounds a loop through it may take (`.iterate`); 0: no loops.
+        iterate_rounds: u16 = 0,
+    };
+    /// A field read at the other end of a reference: `field` holds the
+    /// references, to objects of `target`.
+    pub const ViaDef = struct { field: []const u8, target: TypeId, name: []const u8 };
+
+    /// `step` for a class known at run time, or a function made then. What
+    /// it reads beyond `reads` and `via` is recorded as it runs, so both
+    /// may be left empty. It runs when something it writes, or the step
+    /// itself (`subscribeTo` its name), is observed.
+    pub fn addStep(rt: *React, def: StepDef) Error!CellId {
+        rt.quiet();
+        const inf = rt.r.get(def.on) orelse return error.NoSuchType;
+        if (inf.type != .class) return error.NoSuchType;
+        const reads = try rt.resolveNames(def.on, def.reads);
+        errdefer rt.al.free(reads);
+        const writes = try rt.resolveNames(def.on, def.writes);
+        errdefer rt.al.free(writes);
+        const via = try rt.al.alloc(Via, def.via.len);
+        errdefer rt.al.free(via);
+        for (via, def.via) |*v, d| {
+            const target = rt.findCell(d.target, d.name) orelse return error.NoSuchField;
+            v.* = .{ .target = target, .targets = .{ .field = at: {
+                var level = def.on;
+                while (level != .none) {
+                    const c = rt.r.get(level).?.type.class;
+                    for (rt.r.get(c.part).?.type.@"struct".fields) |f| if (std.mem.eql(u8, f.name, d.field)) {
+                        if (!rt.r.get(f.type).?.holds_refs and rt.r.get(f.type).?.type != .ref) return error.WrongType;
+                        break :at .{ .class = level, .offset = f.offset, .type = f.type };
+                    };
+                    level = c.parent;
+                }
+                return error.NoSuchField;
+            } } };
+        }
+        return rt.enterStep(.{ .kind = .step, .class = def.on, .name = def.name, .reads = reads, .via = via, .writes = writes, .call = def.call, .iterate_rounds = def.iterate_rounds });
+    }
+
+    /// The parameters of `class`, those of the classes above it first, each
+    /// class's in the order given. `out` is appended to.
+    pub fn params(rt: *const React, class: TypeId, al: Allocator, out: *std.ArrayList(CellId)) Allocator.Error!void {
+        var buf: [32]TypeId = undefined;
+        for (rt.r.chain(class, &buf)) |level| for (rt.cells.items, 0..) |c, i| {
+            if (c.class == level and c.param != null) try out.append(al, @intCast(i));
+        };
+    }
+
+    fn resolveNames(rt: *React, cid: TypeId, names: []const []const u8) Error![]CellId {
         var out = try rt.al.alloc(CellId, names.len);
         errdefer rt.al.free(out);
-        inline for (names, 0..) |n, i| {
+        for (names, 0..) |n, i| {
             const c = rt.findCell(cid, n) orelse return error.NoSuchField;
             if (rt.cells.items[c].kind != .state) return error.NotState;
             out[i] = c;
@@ -653,21 +925,17 @@ pub const React = struct {
         const S = @TypeOf(spec);
         const C = spec.on;
         const cid = rt.r.idOf(C) orelse return error.NoSuchType;
-        const reads = if (comptime @hasField(S, "reads")) try rt.resolveNames(cid, spec.reads) else try rt.al.alloc(CellId, 0);
+        const reads = if (comptime @hasField(S, "reads")) try rt.resolveNames(cid, &comptime nameList(spec.reads)) else try rt.al.alloc(CellId, 0);
         errdefer rt.al.free(reads);
-        const writes = try rt.resolveNames(cid, spec.writes);
+        const writes = try rt.resolveNames(cid, &comptime nameList(spec.writes));
         errdefer rt.al.free(writes);
         const via_n = if (comptime @hasField(S, "via")) spec.via.len else 0;
         var via = try rt.al.alloc(Via, via_n);
         errdefer rt.al.free(via);
         if (comptime @hasField(S, "via")) inline for (spec.via, 0..) |v, i| {
             const tid = rt.r.idOf(v[1]) orelse return error.NoSuchType;
-            via[i] = .{ .target = rt.findCell(tid, v[2]) orelse return error.NoSuchField, .targets = viaOf(C, v[0]) };
+            via[i] = .{ .target = rt.findCell(tid, v[2]) orelse return error.NoSuchField, .targets = .{ .zig = viaOf(C, v[0]) } };
         };
-        for (writes) |w| {
-            if (rt.cells.items[w].writer != null) return error.SecondWriter;
-            for (reads) |x| if (x == w) return error.ReadsOwnWrites;
-        }
         const has_run = comptime @hasField(S, "run");
         const W = struct {
             fn run(c: *Ctx, obj: Obj) anyerror!void {
@@ -677,11 +945,20 @@ pub const React = struct {
         };
         const deferred: ?DeferredOps = if (comptime @hasField(S, "deferred")) deferredOps(C, spec.deferred) else null;
         const rounds: u16 = if (comptime @hasField(S, "iterate")) (if (comptime @TypeOf(spec.iterate) == bool) (if (spec.iterate) 100 else 0) else spec.iterate.rounds) else 0;
-        const id = try rt.addCell(.{ .kind = .step, .class = cid, .name = spec.name, .reads = reads, .via = via, .writes = writes, .run = if (has_run) W.run else null, .deferred = deferred, .iterate_rounds = rounds });
+        return rt.enterStep(.{ .kind = .step, .class = cid, .name = spec.name, .reads = reads, .via = via, .writes = writes, .run = if (has_run) W.run else null, .deferred = deferred, .iterate_rounds = rounds });
+    }
+
+    fn enterStep(rt: *React, c: Cell) Error!CellId {
+        const writes = c.writes;
+        for (writes) |w| {
+            if (rt.cells.items[w].writer != null) return error.SecondWriter;
+            for (c.reads) |x| if (x == w) return error.ReadsOwnWrites;
+        }
+        const id = try rt.addCell(c);
         for (writes) |w| rt.cells.items[w].writer = id;
         rt.orderSteps(id) catch |e| {
             for (writes) |w| rt.cells.items[w].writer = null;
-            _ = rt.names.remove(nameKey(cid, spec.name));
+            _ = rt.names.remove(nameKey(c.class, c.name));
             _ = rt.cells.pop();
             return e;
         };
@@ -827,7 +1104,7 @@ pub const React = struct {
         defer ts.deinit(rt.al);
         for (cell.via) |v| {
             ts.clearRetainingCapacity();
-            try v.targets(rt.r, n.key.obj, rt.al, &ts);
+            try v.find(rt.r, n.key.obj, rt.al, &ts);
             for (ts.items) |t| if (rt.r.isA(t.type, rt.cells.items[v.target].class)) {
                 const k: Key = .{ .obj = t, .cell = v.target };
                 if (!hasKey(out.items, k)) try out.append(rt.al, k);
@@ -1063,6 +1340,7 @@ pub const React = struct {
     /// Runs a derived value; false if a worker must leave it to the serial
     /// pass (it read something not yet up to date in its part).
     fn runDerived(rt: *React, n: *Node, cell: Cell, w: ?*Worker) bool {
+        if (cell.call) |f| if (f.serial and (w != null or rt.settling)) return false;
         const buf = rt.al.alignedAlloc(u8, memo_align, cell.size) catch {
             rt.problemIn(w, n.key, error.OutOfMemory);
             return true;
@@ -1071,7 +1349,7 @@ pub const React = struct {
         defer deps.deinit(rt.al);
         var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &deps, .worker = w };
         const had_err = n.err != null;
-        const res = cell.compute.?(&ctx, n.key.obj, buf);
+        const res = if (cell.call) |f| f.run(f.ctx, &ctx, n.key.obj, buf) else cell.compute.?(&ctx, n.key.obj, buf);
         if (w != null or rt.settling) if (res) |_| {} else |e| if (e == error.Conflict) {
             rt.al.free(buf);
             return false;
@@ -1114,6 +1392,7 @@ pub const React = struct {
             if (rt.settling) return false;
             return rt.startDeferred(n, cell, w);
         }
+        if (cell.call) |f| if (f.serial and (w != null or rt.settling)) return false;
         var staged: std.ArrayList(Staged) = .empty;
         defer {
             for (staged.items) |s| rt.al.free(s.bytes);
@@ -1122,7 +1401,7 @@ pub const React = struct {
         var dyn: std.ArrayList(Key) = .empty;
         defer dyn.deinit(rt.al);
         var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &dyn, .staged = &staged, .allowed = cell.writes, .worker = w };
-        const res = cell.run.?(&ctx, n.key.obj);
+        const res = if (cell.call) |f| f.run(f.ctx, &ctx, n.key.obj, &.{}) else cell.run.?(&ctx, n.key.obj);
         if (w != null or rt.settling) if (res) |_| {} else |e| if (e == error.Conflict) return false;
         if (w) |wk| wk.runs += 1 else rt.runs += 1;
         rt.recordDyn(n, dyn.items, w);
@@ -1151,12 +1430,12 @@ pub const React = struct {
     }
 
     /// Reads beyond a step's declaration become dependencies too.
-    fn recordDyn(rt: *React, n: *Node, read: []const Key, w: ?*Worker) void {
+    fn recordDyn(rt: *React, n: *Node, was_read: []const Key, w: ?*Worker) void {
         var declared: std.ArrayList(Key) = .empty;
         defer declared.deinit(rt.al);
         rt.declaredDeps(n, &declared) catch {};
         var extra: std.ArrayList(Key) = .empty;
-        for (read) |k| if (!hasKey(declared.items, k)) {
+        for (was_read) |k| if (!hasKey(declared.items, k)) {
             extra.append(rt.al, k) catch {};
         };
         n.dyn.deinit(rt.al);
@@ -1185,7 +1464,6 @@ pub const React = struct {
         }
     }
 
-
     // ------------------------------------------------------- public API
 
     /// `C`'s field or derived value `name` of `obj`, up to date (a pull).
@@ -1195,11 +1473,59 @@ pub const React = struct {
         return c.get(obj, C, name);
     }
 
-    /// An action's write of a `$state` field (inside a transaction).
+    /// `get` by name alone, for a class only the type table knows.
+    pub fn read(rt: *React, obj: Obj, name: []const u8) anyerror!Value {
+        rt.quiet();
+        var c: Ctx = .{ .rt = rt };
+        return c.read(obj, name);
+    }
+
+    /// The cell `name` of `obj`, `f` being the field of that name if there
+    /// is one: null when that field is no `$state`, also when it hides one
+    /// of a class above.
+    fn cellNamed(rt: *const React, obj: Obj, name: []const u8, f: ?model.FieldAt) ?CellId {
+        const id = rt.findCell(obj.type, name) orelse return null;
+        const at = f orelse return id;
+        const c = rt.cells.items[id];
+        if (c.kind != .state) return null;
+        return if (@intFromPtr(rt.r.part(obj, c.class).?.ptr) + c.offset == @intFromPtr(at.ptr)) id else null;
+    }
+
+    fn valueAt(rt: *const React, at: model.FieldAt) Value {
+        const p: [*]const u8 = @ptrCast(at.ptr);
+        return .{ .bytes = p[0..rt.r.get(at.type).?.size], .type = at.type };
+    }
+
+    /// `set` by name: `value` is of type `ty`, which must be the field's.
+    pub fn write(rt: *React, obj: Obj, name: []const u8, ty: TypeId, value: []const u8) Error!void {
+        if (!rt.txns.isOpen()) return error.NotInTransaction;
+        const f = rt.r.fieldOf(obj, name) orelse return error.NoSuchField;
+        const c = rt.cells.items[rt.cellNamed(obj, name, f) orelse return error.NotState];
+        if (c.writer != null) return error.WrittenByStep;
+        if (f.type != ty or value.len != c.size) return error.WrongType;
+        if (c.param) |p| if (!p.allows(value)) return error.OutOfRange;
+        @memcpy(rt.r.part(obj, c.class).?[c.offset..][0..c.size], value);
+        try rt.txns.wrote(obj, c.class, c.offset, c.size);
+    }
+
+    /// `subscribe` by name; a step's name keeps the step itself run.
+    pub fn subscribeTo(rt: *React, obj: Obj, name: []const u8) Error!Sub {
+        rt.quiet();
+        return rt.observe(.{ .obj = obj, .cell = rt.findCell(obj.type, name) orelse return error.NoSuchField });
+    }
+
+    fn observe(rt: *React, key: Key) Allocator.Error!Sub {
+        (try rt.nodeOf(key)).subscribers += 1;
+        return .{ .key = key };
+    }
+
+    /// An action's write of a `$state` field (inside a transaction),
+    /// within its limits if it is a parameter.
     pub fn set(rt: *React, obj: Obj, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) Error!void {
         if (!rt.txns.isOpen()) return error.NotInTransaction;
         if (rt.findCell(rt.r.idOf(C) orelse return error.NoSuchType, name)) |c| {
             if (rt.cells.items[c].writer != null) return error.WrittenByStep;
+            if (rt.cells.items[c].param) |p| if (!p.allows(std.mem.asBytes(&value))) return error.OutOfRange;
         }
         try rt.txns.set(obj, C, name, value);
     }
@@ -1208,10 +1534,7 @@ pub const React = struct {
     /// each transaction's end.
     pub fn subscribe(rt: *React, obj: Obj, comptime C: type, comptime name: []const u8) Error!Sub {
         rt.quiet();
-        const key = rt.keyOf(obj, C, name) orelse return error.NoSuchField;
-        const n = try rt.nodeOf(key);
-        n.subscribers += 1;
-        return .{ .key = key };
+        return rt.observe(rt.keyOf(obj, C, name) orelse return error.NoSuchField);
     }
 
     pub fn unsubscribe(rt: *React, s: Sub) void {
@@ -1424,14 +1747,14 @@ pub const React = struct {
         const S = @TypeOf(spec);
         const has_on = comptime @hasField(S, "on");
         const cid: TypeId = if (has_on) (rt.r.idOf(spec.on) orelse return error.NoSuchType) else .none;
-        const reads = if (comptime @hasField(S, "reads")) try rt.resolveAny(cid, spec.reads) else try rt.al.alloc(CellId, 0);
+        const reads = if (comptime @hasField(S, "reads")) try rt.resolveAny(cid, &comptime nameList(spec.reads)) else try rt.al.alloc(CellId, 0);
         errdefer rt.al.free(reads);
         const via_n = if (comptime @hasField(S, "via")) spec.via.len else 0;
         var via = try rt.al.alloc(Via, via_n);
         errdefer rt.al.free(via);
         if (comptime @hasField(S, "via")) inline for (spec.via, 0..) |v, i| {
             const tid = rt.r.idOf(v[1]) orelse return error.NoSuchType;
-            via[i] = .{ .target = rt.findCell(tid, v[2]) orelse return error.NoSuchField, .targets = viaOf(spec.on, v[0]) };
+            via[i] = .{ .target = rt.findCell(tid, v[2]) orelse return error.NoSuchField, .targets = .{ .zig = viaOf(spec.on, v[0]) } };
         };
         const W = struct {
             fn run(c: *Ctx, obj: Obj) anyerror!?Teardown {
@@ -1449,10 +1772,10 @@ pub const React = struct {
         return id;
     }
 
-    fn resolveAny(rt: *React, cid: TypeId, names: anytype) Error![]CellId {
+    fn resolveAny(rt: *React, cid: TypeId, names: []const []const u8) Error![]CellId {
         var out = try rt.al.alloc(CellId, names.len);
         errdefer rt.al.free(out);
-        inline for (names, 0..) |n, i| out[i] = rt.findCell(cid, n) orelse return error.NoSuchField;
+        for (names, 0..) |n, i| out[i] = rt.findCell(cid, n) orelse return error.NoSuchField;
         return out;
     }
 
@@ -1482,7 +1805,15 @@ pub const React = struct {
         const info = rt.objects.getPtr(holder) orelse return;
         for (info.keys.items) |c| if (rt.cells.items[c].kind == .step) {
             const n = rt.nodes.get(.{ .obj = holder, .cell = c }) orelse continue;
+            const before = try rt.al.dupe(Key, n.deps.items);
+            defer rt.al.free(before);
             try rt.wireStep(n);
+            // Reading other objects (or in another order): run again even
+            // if nothing it now reads was written since it last ran.
+            const same = before.len == n.deps.items.len and for (before, n.deps.items) |a, b| {
+                if (!a.obj.eql(b.obj) or a.cell != b.cell) break false;
+            } else true;
+            if (!same) n.ran = false;
             n.dirty = true;
             rt.markFrom(n);
         };
@@ -2794,5 +3125,277 @@ test "react: a dirty step output nobody observes is poisoned until pulled" {
     try testing.expectEqual(@as(i64, 6), try rt.get(a, Sheet, "values"));
     f.t.begin();
     try f.t.destroy(a);
+    f.t.end();
+}
+
+/// The design's link (a bar with a hole at each end) as a compiler of
+/// scripts would define it: nothing of it known at compile time.
+const LinkDef = struct {
+    const units = @import("units.zig");
+    const Length = units.Length;
+    const min: Length = .{ .v = 20, .unit = units.mm };
+    const max: Length = .{ .v = 120, .unit = units.mm };
+    const reach: Length = .{ .v = 60, .unit = units.mm };
+    const rim: Length = .{ .v = 9, .unit = units.mm };
+
+    holds: usize = 0,
+    fail: bool = false,
+    length_t: TypeId = .none,
+    f64_t: TypeId = .none,
+    link: TypeId = .none,
+
+    fn mmOf(c: *Ctx, obj: Obj, name: []const u8) !f64 {
+        const v = try c.read(obj, name);
+        return v.as(c.rt.r, Length).?.in(units.mm);
+    }
+    /// `$derived(reach + 2 * rim)`
+    fn long(_: ?*anyopaque, c: *Ctx, obj: Obj, out: []u8) anyerror!void {
+        const v: Length = .{ .v = try mmOf(c, obj, "reach") + 2 * try mmOf(c, obj, "rim"), .unit = units.mm };
+        @memcpy(out, std.mem.asBytes(&v));
+    }
+    /// `hold()`: starts from where it is, reads what it likes.
+    fn hold(ctx: ?*anyopaque, c: *Ctx, obj: Obj, _: []u8) anyerror!void {
+        const d: *LinkDef = @ptrCast(@alignCast(ctx));
+        d.holds += 1;
+        const x = try mmOf(c, obj, "long") / 2;
+        if (d.fail) return error.Contradiction;
+        try c.write("end", d.f64_t, std.mem.asBytes(&x));
+    }
+
+    fn define(d: *LinkDef, f: *Fixture, serial: bool) !void {
+        const al = testing.allocator;
+        d.length_t = try f.r.valueType(al, Length);
+        d.f64_t = try f.r.valueType(al, f64);
+        d.link = try f.r.defineClass(al, "Link", .none, .none, &.{
+            .{ .name = "reach", .type = d.length_t, .offset = 0, .default = &reach },
+            .{ .name = "rim", .type = d.length_t, .offset = @sizeOf(Length), .default = &rim },
+            .{ .name = "end", .type = d.f64_t, .offset = 2 * @sizeOf(Length) },
+            .{ .name = "note", .type = d.f64_t, .offset = 2 * @sizeOf(Length) + 8 },
+        }, 2 * @sizeOf(Length) + 16, .of(Length));
+        try f.rt.registerClass(d.link, &.{
+            .{ .name = "reach", .param = .{ .min = std.mem.asBytes(&min), .max = std.mem.asBytes(&max), .at_most = atMost(Length) } },
+            .{ .name = "rim" },
+            .{ .name = "end" },
+        }, &.{.{ .name = "long", .type = d.length_t, .call = .{ .run = long, .serial = serial } }});
+        _ = try f.rt.addStep(.{ .name = "hold", .on = d.link, .writes = &.{"end"}, .call = .{ .ctx = d, .run = hold, .serial = serial } });
+    }
+
+    fn setLength(d: *LinkDef, rt: *React, o: Obj, name: []const u8, v: f64, u: units.Unit) !void {
+        const x: Length = .{ .v = v, .unit = u };
+        try rt.write(o, name, d.length_t, std.mem.asBytes(&x));
+    }
+    fn endOf(rt: *React, o: Obj) !f64 {
+        return (try rt.read(o, "end")).as(rt.r, f64).?;
+    }
+};
+
+test "react: a class made at run time: state, limits, derived values, a step" {
+    var f: Fixture = .{};
+    try f.init(.{});
+    defer f.deinit();
+    var d: LinkDef = .{};
+    try d.define(&f, true);
+    const rt = &f.rt;
+
+    f.t.begin();
+    const o = try f.t.create(d.link);
+    f.t.end();
+    // Its fields' defaults; nothing runs until it is read.
+    try testing.expectEqual(@as(usize, 0), d.holds);
+    try testing.expectEqual(@as(f64, 39), try LinkDef.endOf(rt, o));
+    try testing.expectEqual(@as(usize, 1), d.holds);
+
+    // Observed: run at the transaction's end, once, whatever it read.
+    const sub = try rt.subscribeTo(o, "hold");
+    f.t.begin();
+    try d.setLength(rt, o, "reach", 90, LinkDef.units.mm);
+    try d.setLength(rt, o, "rim", 1, LinkDef.units.inch);
+    f.t.end();
+    try testing.expectEqual(@as(usize, 2), d.holds);
+    try testing.expectApproxEqAbs(@as(f64, 70.4), try LinkDef.endOf(rt, o), 1e-9);
+
+    // The same length in other parts: `long` comes out the same, so the
+    // step is not run again.
+    f.t.begin();
+    try d.setLength(rt, o, "rim", 25.4, LinkDef.units.mm);
+    f.t.end();
+    try testing.expectEqual(@as(usize, 2), d.holds);
+
+    // What is refused.
+    try testing.expectError(error.NotInTransaction, d.setLength(rt, o, "reach", 50, LinkDef.units.mm));
+    f.t.begin();
+    try testing.expectError(error.OutOfRange, d.setLength(rt, o, "reach", 5, LinkDef.units.mm));
+    try testing.expectError(error.OutOfRange, d.setLength(rt, o, "reach", 5, LinkDef.units.inch));
+    try testing.expectError(error.OutOfRange, d.setLength(rt, o, "reach", std.math.nan(f64), LinkDef.units.mm));
+    const bare: f64 = 50;
+    try testing.expectError(error.WrongType, rt.write(o, "reach", d.f64_t, std.mem.asBytes(&bare)));
+    try testing.expectError(error.WrittenByStep, rt.write(o, "end", d.f64_t, std.mem.asBytes(&bare)));
+    try testing.expectError(error.NotState, rt.write(o, "note", d.f64_t, std.mem.asBytes(&bare)));
+    try testing.expectError(error.NoSuchField, rt.write(o, "long", d.length_t, std.mem.asBytes(&LinkDef.min)));
+    try testing.expectError(error.NoSuchField, rt.write(o, "nothing", d.f64_t, std.mem.asBytes(&bare)));
+    f.t.end();
+    try testing.expectEqual(@as(usize, 2), d.holds);
+
+    // A step that fails keeps the last result, and says so.
+    d.fail = true;
+    f.t.begin();
+    try d.setLength(rt, o, "reach", 30, LinkDef.units.mm);
+    f.t.end();
+    try testing.expectEqual(@as(?anyerror, error.Contradiction), rt.problemOf(sub.key));
+    try testing.expectApproxEqAbs(@as(f64, 70.4), rt.r.number(rt.r.fieldOf(o, "end").?.ptr, d.f64_t).?, 1e-9);
+    d.fail = false;
+    f.t.begin();
+    try d.setLength(rt, o, "reach", 40, LinkDef.units.mm);
+    f.t.end();
+    try testing.expectApproxEqAbs(@as(f64, 45.4), try LinkDef.endOf(rt, o), 1e-9);
+
+    // Its parameters, for a command line or a property sheet.
+    var ps: std.ArrayList(CellId) = .empty;
+    defer ps.deinit(testing.allocator);
+    try rt.params(d.link, testing.allocator, &ps);
+    try testing.expectEqual(@as(usize, 1), ps.items.len);
+    try testing.expectEqualStrings("reach", rt.cells.items[ps.items[0]].name);
+
+    // Registered whole or not at all.
+    const cells = rt.cells.items.len;
+    const other = try f.r.defineClass(testing.allocator, "Other", .none, .none, &.{.{ .name = "a", .type = d.f64_t, .offset = 0 }}, 8, .of(f64));
+    try testing.expectError(error.NoSuchField, rt.registerClass(other, &.{ .{ .name = "a" }, .{ .name = "b" } }, &.{}));
+    try testing.expectEqual(cells, rt.cells.items.len);
+    try rt.registerClass(other, &.{.{ .name = "a" }}, &.{});
+    try testing.expectError(error.SecondWriter, rt.addStep(.{ .name = "hold 2", .on = d.link, .writes = &.{"end"}, .call = .{ .run = LinkDef.hold } }));
+
+    f.t.begin();
+    try f.t.destroy(o);
+    f.t.end();
+}
+
+test "react: a run-time class over a Zig one, and read through references" {
+    var f: Fixture = .{};
+    try f.init(.{ Cellar, Sheet });
+    defer f.deinit();
+    const al = testing.allocator;
+    const rt = &f.rt;
+    try rt.register(Cellar);
+    try rt.register(Sheet);
+    const i64_t = try f.r.valueType(al, i64);
+    const slot_t = try f.r.valueType(al, model.Ref(Cellar));
+    const Fns = struct {
+        fn triple(ctx: ?*anyopaque, c: *Ctx, obj: Obj, out: []u8) anyerror!void {
+            const n: *usize = @ptrCast(@alignCast(ctx));
+            n.* += 1;
+            // The Zig class's derived value and field, by name.
+            const v = (try c.read(obj, "sum")).as(c.rt.r, i64).? + (try c.read(obj, "a")).as(c.rt.r, i64).?;
+            @memcpy(out, std.mem.asBytes(&v));
+        }
+        fn copy(_: ?*anyopaque, c: *Ctx, obj: Obj, _: []u8) anyerror!void {
+            const at: *const model.Ref(Cellar) = @ptrCast(@alignCast(c.rt.r.fieldOf(obj, "from").?.ptr));
+            const v: i64 = if (at.obj()) |o| (try c.read(o, "a")).as(c.rt.r, i64).? else -1;
+            try c.write("got", c.rt.r.idOf(i64).?, std.mem.asBytes(&v));
+        }
+    };
+    var n: usize = 0;
+    const sub = try f.r.defineClass(al, "SubCellar", .none, f.r.idOf(Cellar).?, &.{}, 0, .@"1");
+    try rt.registerClass(sub, &.{}, &.{.{ .name = "triple", .type = i64_t, .call = .{ .ctx = &n, .run = Fns.triple } }});
+    const taker = try f.r.defineClass(al, "Taker", .none, .none, &.{
+        .{ .name = "from", .type = slot_t, .offset = 0 },
+        .{ .name = "got", .type = i64_t, .offset = @sizeOf(RefSlot) },
+    }, @sizeOf(RefSlot) + 8, .of(RefSlot));
+    try rt.registerClass(taker, &.{.{ .name = "got" }}, &.{});
+    _ = try rt.addStep(.{ .name = "copy", .on = taker, .via = &.{.{ .field = "from", .target = f.r.idOf(Cellar).?, .name = "a" }}, .writes = &.{"got"}, .call = .{ .run = Fns.copy } });
+
+    f.t.begin();
+    const o = try f.t.create(sub);
+    const t = try f.t.create(taker);
+    try rt.set(o, Cellar, "a", 2);
+    try rt.set(o, Cellar, "b", 3);
+    f.t.end();
+    _ = try rt.subscribeTo(t, "got");
+    try testing.expectEqual(@as(i64, 7), (try rt.read(o, "triple")).as(&f.r, i64).?);
+    try testing.expectEqual(@as(i64, 7), (try rt.read(o, "triple")).as(&f.r, i64).?);
+    try testing.expectEqual(@as(usize, 1), n);
+    try testing.expectEqual(@as(i64, -1), (try rt.read(t, "got")).as(&f.r, i64).?);
+
+    // Pointed at it: its declared dependency follows the reference.
+    f.t.begin();
+    try f.t.setRef(t, @ptrCast(@alignCast(f.r.fieldOf(t, "from").?.ptr)), o);
+    f.t.end();
+    try testing.expectEqual(@as(i64, 2), (try rt.read(t, "got")).as(&f.r, i64).?);
+    f.t.begin();
+    try rt.set(o, Cellar, "a", 9);
+    f.t.end();
+    try testing.expectEqual(@as(i64, 9), (try rt.read(t, "got")).as(&f.r, i64).?);
+    try testing.expectEqual(@as(i64, 21), (try rt.read(o, "triple")).as(&f.r, i64).?);
+
+    f.t.begin();
+    try f.t.destroy(t);
+    try f.t.destroy(o);
+    f.t.end();
+}
+
+test "react: a script's functions run only on the calling thread" {
+    const Where = struct {
+        var elsewhere: std.atomic.Value(usize) = .init(0);
+        var home: std.Thread.Id = 0;
+        fn hold(ctx: ?*anyopaque, c: *Ctx, obj: Obj, out: []u8) anyerror!void {
+            if (std.Thread.getCurrentId() != home) _ = elsewhere.fetchAdd(1, .monotonic);
+            return LinkDef.hold(ctx, c, obj, out);
+        }
+    };
+    Where.home = std.Thread.getCurrentId();
+    var f: Fixture = .{};
+    try f.init(.{});
+    defer f.deinit();
+    var d: LinkDef = .{};
+    try d.define(&f, true);
+    const rt = &f.rt;
+    rt.threads = 4;
+    for (rt.cells.items) |*c| if (c.kind == .step) {
+        c.call.?.run = Where.hold;
+    };
+    var os: [32]Obj = undefined;
+    f.t.begin();
+    for (&os) |*o| o.* = try f.t.create(d.link);
+    f.t.end();
+    for (os) |o| _ = try rt.subscribeTo(o, "end");
+    f.t.begin();
+    for (os, 0..) |o, i| try d.setLength(rt, o, "reach", @floatFromInt(30 + i), LinkDef.units.mm);
+    f.t.end();
+    try testing.expect(rt.last_parts > 1);
+    try testing.expectEqual(@as(usize, 32), d.holds);
+    try testing.expectEqual(@as(usize, 0), Where.elsewhere.load(.monotonic));
+    for (os, 0..) |o, i| try testing.expectEqual(@as(f64, @floatFromInt(48 + i)) / 2, rt.r.number(rt.r.fieldOf(o, "end").?.ptr, d.f64_t).?);
+
+    f.t.begin();
+    for (os) |o| try f.t.destroy(o);
+    f.t.end();
+}
+
+const Knob = struct {
+    pub const _class = .{};
+    pub const _react = .{ .state = .{ "level", "free" }, .param = .{ .level = .{ .min = 0, .max = 11 } } };
+    level: f32 = 5,
+    free: f32 = 0,
+};
+
+test "react: a Zig class's parameters and their limits" {
+    var f: Fixture = .{};
+    try f.init(.{Knob});
+    defer f.deinit();
+    const rt = &f.rt;
+    try rt.register(Knob);
+    f.t.begin();
+    const o = try f.t.createAs(Knob);
+    try rt.set(o, Knob, "level", 11);
+    try testing.expectError(error.OutOfRange, rt.set(o, Knob, "level", 12));
+    try rt.set(o, Knob, "free", 12);
+    f.t.end();
+    try testing.expectEqual(@as(f32, 11), try rt.get(o, Knob, "level"));
+    var ps: std.ArrayList(CellId) = .empty;
+    defer ps.deinit(testing.allocator);
+    try rt.params(f.r.idOf(Knob).?, testing.allocator, &ps);
+    try testing.expectEqual(@as(usize, 1), ps.items.len);
+
+    f.t.begin();
+    try f.t.destroy(o);
     f.t.end();
 }

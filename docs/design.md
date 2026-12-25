@@ -277,7 +277,7 @@ Where a question was open, the proposed default was taken:
 - **Only actions change structure:** steps cannot create or destroy objects or change references.
 - **Follow-up chains are capped** at `Txns.max_chain` (1000), as a last resort only. Loops are caught instead (Mnemopyx: dependency loops are a real issue; 55e6240): a follow-up job that sets its fields to values it already gave them in the same chain is going round, and one run more than max\_repeats (100) times in a chain is not settling. Either is stopped (what its origin asked for after is dropped) and recorded in Txns.loops. Loops between steps are refused at registration; loops between objects are flagged at run time (error.Cycle). Iterative calculation is built as an explicit opt-in (Mnemopyx: a nice feature, but only on request): see Cycles.
 
-Not built yet: `.boundary`; `_react` for run-time classes (data instead of a tag); effects on the pool (`.thread = .pool`); steps and derivations from extensions (Wasm); settling deferred steps (the settler never starts them). A derived value’s dependencies are recorded as it runs; a step’s are declared and checked by `check()`. Concurrency: a worker that reads anything not yet up to date in its part leaves that node to a serial pass after the rendezvous, so results are always those of a serial run; the allocator must be thread-safe.
+Not built yet: `.boundary`; effects on the pool (`.thread = .pool`); effects and deferred steps given as data; taking a run-time class’s functions out again (a script compiled anew); settling deferred steps (the settler never starts them). A derived value’s dependencies are recorded as it runs; a step’s are declared and checked by `check()`. Concurrency: a worker that reads anything not yet up to date in its part leaves that node to a serial pass after the rendezvous, so results are always those of a serial run; the allocator must be thread-safe.
 
 ### The layer and its tag
 
@@ -298,8 +298,9 @@ pub const _react = .{
 | `.derived` | Field → pure `fn`, a memoized value computed from the object and what it reaches. Pulled when read; never saved. | `$derived` |
 | `.cutoff` | Field → `within(old, new)`: whether readers need marking. | cutoff predicate |
 | `.boundary` | The class’s changes reach outside only through its derived and written results. | boundary |
+| `.param` | `$state` field → `.{ .min, .max }` (either may be left out): a parameter, meant to be set from outside. `React.set` and `write` refuse a value outside its limits (`error.OutOfRange`); `React.params` lists a class’s. | `$prop` |
 
-A run-time class (an extension’s) gives the same as data when it is defined. Without the layer, `_react` is ignored.
+A run-time class (an extension’s, a script’s) gives the same as data (built 25 Dec): `React.registerClass(class, state, derived)` and `React.addStep(.{ .name, .on, .reads, .via, .writes, .call })`. Their functions are `Call`s, a context and a function pointer, so one Zig function can run any of a compiler’s. A `Call` is `serial` unless it says otherwise: only the thread the host’s calls come in on runs it, never a worker or the settler. A step may declare no reads; what it reads is recorded. Fields and derived values are then reached by name with their types from the type table: `Ctx.read` / `Ctx.write`, `React.read` / `React.write` / `subscribeTo`; a value of another type than the field’s is refused (`error.WrongType`). A run-time class’s objects start with its fields’ defaults. Without the layer, `_react` is ignored.
 
 ### Reactive steps: Zig functions in the chain
 

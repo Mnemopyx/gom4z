@@ -918,6 +918,8 @@ pub const Registry = struct {
     /// A class defined at run time (an extension's), extending `parent`
     /// (`.none`: a root), its own part `fields` (offsets within the part)
     /// of `part_size` bytes aligned to `part_align`, named in `scope`.
+    /// The names and the fields' default values are kept as given, not
+    /// copied.
     pub fn defineClass(r: *Registry, al: Allocator, name: []const u8, scope: TypeId, parent: TypeId, fields: []const FieldDef, part_size: usize, part_align: Alignment) Error!TypeId {
         if (parent != .none and (r.get(parent) orelse return error.NoSuchType).type != .class) return error.NotAClass;
         for (fields) |f| if (r.get(f.type) == null or f.offset + r.get(f.type).?.size > part_size) return error.NoSuchType;
@@ -1158,7 +1160,8 @@ pub const Registry = struct {
     }
 
     /// A new instance of class `t`, each part its class's
-    /// defaults (a Zig class whose fields all have defaults), else zeroed.
+    /// defaults (a Zig class whose fields all have defaults; a run-time
+    /// class's field by field), else zeroed.
     pub fn create(r: *Registry, al: Allocator, t: TypeId) Error!Obj {
         const inf = r.get(t) orelse return error.NoSuchType;
         if (inf.type != .class) return error.NotAClass;
@@ -1174,7 +1177,10 @@ pub const Registry = struct {
                 const n = r.get(c.part).?.size;
                 const src: [*]const u8 = @ptrCast(d);
                 @memcpy(p[c.part_offset..][0..n], src[0..n]);
-            }
+            } else for (r.get(c.part).?.type.@"struct".fields) |f| if (f.default) |d| {
+                const src: [*]const u8 = @ptrCast(d);
+                @memcpy(p[c.part_offset + f.offset ..][0..r.get(f.type).?.size], src);
+            };
             at = c.parent;
         }
         const o: Obj = .{ .ptr = p, .type = t };
