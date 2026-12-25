@@ -945,6 +945,43 @@ pub const Time = Measure(.time);
 pub const Speed = Measure(.speed);
 pub const Mass = Measure(.mass);
 
+/// A number whose unit is part of its type: `Number(f64, "mm")` is an f64
+/// in memory and in a call, and another type than `f64` or
+/// `Number(f64, "in")` wherever types are compared (the type table, the
+/// shape of a function's type). For signatures that name their units,
+/// `fn (Number(f64, "mm"), Number(f64, "mm")) Number(f64, "mm²")`.
+/// Nothing converts one by itself: `from` and `quantity` do.
+pub fn Number(comptime V: type, comptime symbol: []const u8) type {
+    return extern struct {
+        v: V,
+
+        const Self = @This();
+        pub const Plain = V;
+        /// As `parseUnit` reads it.
+        pub const unit_symbol = symbol;
+
+        pub fn of(v: V) Self {
+            return .{ .v = v };
+        }
+        pub fn unit() Error!Unit {
+            return parseUnit(symbol);
+        }
+        pub fn quantity(x: Self) Error!Quantity {
+            return .of(if (@typeInfo(V) == .float) x.v else @floatFromInt(x.v), try unit());
+        }
+        /// `q` in this unit; an error where it is of another kind, or no
+        /// number `V` has.
+        pub fn from(q: Quantity) Error!Self {
+            const v = try q.in(try unit());
+            if (@typeInfo(V) == .float) return .{ .v = @floatCast(v) };
+            // The largest itself may not be a float: what is above it is.
+            const over = std.math.ldexp(@as(f64, 1), @typeInfo(V).int.bits - @intFromBool(@typeInfo(V).int.signedness == .signed));
+            if (@trunc(v) != v or v < @as(f64, @floatFromInt(std.math.minInt(V))) or v >= over) return error.BadNumber;
+            return .{ .v = @trunc(v) };
+        }
+    };
+}
+
 // ---------------------------------------------------------------- the tables
 
 /// A table that grows without moving what it holds (readers take no
@@ -1248,4 +1285,26 @@ test "π radians: typed and shown as multiples of π, held exactly" {
     try testing.expectEqual(pirad, a.unit);
     // Not π: other units are untouched.
     try testing.expectEqual(pt, (try Quantity.parse("2 pt", mm)).unit);
+}
+
+test "numbers whose type says their unit" {
+    const Mm = Number(f64, "mm");
+    const In = Number(f64, "in");
+    try std.testing.expectEqual(@sizeOf(f64), @sizeOf(Mm));
+    const x: Mm = try .from(.of(2, inch));
+    try std.testing.expectApproxEqAbs(50.8, x.v, 1e-12);
+    try std.testing.expectEqual(mm, (try x.quantity()).unit);
+    try std.testing.expectError(error.DimensionMismatch, Mm.from(.of(2, .one)));
+    try std.testing.expectEqual(3, (try Number(u8, "mm").from(.of(3, mm))).v);
+    for ([_]f64{ 2.5, 256, -1, std.math.nan(f64) }) |bad| try std.testing.expectError(error.BadNumber, Number(u8, "mm").from(.of(bad, mm)));
+
+    // Types of functions that differ only by units are not the same.
+    const a = std.testing.allocator;
+    var r: @import("model.zig").Registry = .{};
+    defer r.deinit(a);
+    const hash = @import("serial.zig").shapeHash;
+    const plain = hash(&r, try r.zigType(a, fn (f64) f64));
+    const in_mm = hash(&r, try r.zigType(a, fn (Mm) f64));
+    const in_inches = hash(&r, try r.zigType(a, fn (In) f64));
+    try std.testing.expect(plain != in_mm and in_mm != in_inches and plain != in_inches);
 }
