@@ -241,6 +241,8 @@ pub const Node = struct {
     /// Round limit of the loop through it, from the steps on it that can
     /// end the calculation (`.iterate`).
     loop_rounds: u16 = 0,
+    /// Writes of it in this transaction that are marked downstream already.
+    marked: u32 = 0,
     /// Its last run changed something it writes.
     changed_last: bool = false,
     /// Debug checks (`React.check_writes`): a `$state` field's bytes as the
@@ -1504,8 +1506,36 @@ pub const React = struct {
         if (c.writer != null) return error.WrittenByStep;
         if (f.type != ty or value.len != c.size) return error.WrongType;
         if (c.param) |p| if (!p.allows(value)) return error.OutOfRange;
-        @memcpy(rt.r.part(obj, c.class).?[c.offset..][0..c.size], value);
+        const to = rt.r.part(obj, c.class).?[c.offset..][0..c.size];
+        // The value it has: nothing to follow.
+        if (std.mem.eql(u8, to, value)) return;
+        @memcpy(to, value);
+        try rt.wroteNow(obj, c);
+    }
+
+    /// `write` of a `$state` field that is a reference.
+    pub fn writeRef(rt: *React, obj: Obj, name: []const u8, to: ?Obj) Error!void {
+        if (!rt.txns.isOpen()) return error.NotInTransaction;
+        const f = rt.r.fieldOf(obj, name) orelse return error.NoSuchField;
+        const target = switch (rt.r.get(f.type).?.type) {
+            .ref => |t| t,
+            else => return error.WrongType,
+        };
+        if (to) |o| if (target != .none and !rt.r.isA(o.type, target)) return error.WrongType;
+        const c = rt.cells.items[rt.cellNamed(obj, name, f) orelse return error.NotState];
+        if (c.writer != null) return error.WrittenByStep;
+        try rt.txns.setRef(obj, @ptrCast(@alignCast(f.ptr)), to);
+        try rt.wroteNow(obj, c);
+    }
+
+    /// Logs a write, and marks what is downstream at once, so that a read
+    /// later in the same transaction sees it.
+    fn wroteNow(rt: *React, obj: Obj, c: Cell) Error!void {
         try rt.txns.wrote(obj, c.class, c.offset, c.size);
+        const key: Key = .{ .obj = obj, .cell = rt.offsets.get(.{ c.class, c.offset }) orelse return };
+        const n = rt.nodes.get(key) orelse return;
+        n.marked += 1;
+        rt.changed(key, null);
     }
 
     /// `subscribe` by name; a step's name keeps the step itself run.
@@ -1528,6 +1558,9 @@ pub const React = struct {
             if (rt.cells.items[c].param) |p| if (!p.allows(std.mem.asBytes(&value))) return error.OutOfRange;
         }
         try rt.txns.set(obj, C, name, value);
+        const n = rt.nodes.get(rt.keyOf(obj, C, name) orelse return) orelse return;
+        n.marked += 1;
+        rt.changed(n.key, null);
     }
 
     /// Keeps `C`'s `name` of `obj` observed: it is brought up to date at
@@ -1566,7 +1599,8 @@ pub const React = struct {
             const key: Key = .{ .obj = w.obj, .cell = c };
             if (rt.nodes.get(key) == null) continue;
             rt.note(.wrote, key);
-            rt.changed(key, null);
+            const n = rt.nodes.get(key).?;
+            if (n.marked > 0) n.marked -= 1 else rt.changed(key, null);
         }
         try rt.runEffects(.pre);
         try rt.pullObserved();
@@ -3204,6 +3238,15 @@ test "react: a class made at run time: state, limits, derived values, a step" {
     try testing.expectEqual(@as(usize, 0), d.holds);
     try testing.expectEqual(@as(f64, 39), try LinkDef.endOf(rt, o));
     try testing.expectEqual(@as(usize, 1), d.holds);
+
+    // Read in the transaction that wrote what it depends on.
+    f.t.begin();
+    try d.setLength(rt, o, "reach", 62, LinkDef.units.mm);
+    try testing.expectEqual(@as(f64, 40), try LinkDef.endOf(rt, o));
+    f.t.end();
+    try testing.expectEqual(@as(f64, 40), try LinkDef.endOf(rt, o));
+    try testing.expectEqual(@as(usize, 2), d.holds);
+    d.holds = 1;
 
     // Observed: run at the transaction's end, once, whatever it read.
     const sub = try rt.subscribeTo(o, "hold");
