@@ -318,6 +318,7 @@ const recalc = react.step(.{
 ```
 
 - **Inputs.** `reads` names the object’s own `$state` fields; `via` names a reference field (its slots come from the pointer maps) and the fields read at the other end. Together they are the step’s static dependencies. A read the types cannot show (a lookup by name, a formula reaching another sheet) is declared as it happens with `ctx.read(obj, "values")`, which records a dynamic edge for the next run.
+- **What it last was.** A derived value that cannot be worked out is an error to `read`. `rt.last(obj, name)` is the value it had when it last could be, for a program that goes on showing it, flagged; null if it never could.
 - **Writes.** The step writes only through `ctx.write(obj, "values", v)` (or `ctx.mark(obj, "values")` after writing in place). Writes outside `writes` are refused (a panic in debug builds). A write equal to the field’s value is dropped (early cutoff), so nothing downstream runs.
 - **What changed.** `ctx.changed()` lists the (object, field) writes that triggered this run, so a step can work incrementally (zliveval is given only the changed cells).
 - **Ordering.** At registration the layer builds a graph of steps: step A comes before B when A writes a field B reads (directly or `via`). At a safepoint the dirty steps run in that order, each object’s run once; a run’s writes mark further steps, which run later in the same order. Derived fields stay lazy and are pulled whenever a step or a reader asks for them.

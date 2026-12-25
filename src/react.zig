@@ -1482,6 +1482,17 @@ pub const React = struct {
         return c.read(obj, name);
     }
 
+    /// The value a derived value had when it could last be worked out, as it
+    /// is, not brought up to date: what to show while `read` gives an error.
+    /// Null: it never could be.
+    pub fn last(rt: *const React, obj: Obj, name: []const u8) ?Value {
+        const id = rt.findCell(obj.type, name) orelse return null;
+        const cell = rt.cells.items[id];
+        const n = rt.nodes.get(.{ .obj = obj, .cell = id }) orelse return null;
+        if (cell.kind != .derived or !n.ran or (n.memo.len == 0 and cell.size > 0)) return null;
+        return .{ .bytes = n.memo, .type = cell.type };
+    }
+
     /// The cell `name` of `obj`, `f` being the field of that name if there
     /// is one: null when that field is no `$state`, also when it hides one
     /// of a class above.
@@ -3183,7 +3194,11 @@ const LinkDef = struct {
         return v.as(c.rt.r, Length).?.in(units.mm);
     }
     /// `$derived(reach + 2 * rim)`
-    fn long(_: ?*anyopaque, c: *Ctx, obj: Obj, out: []u8) anyerror!void {
+    fn long(ctx: ?*anyopaque, c: *Ctx, obj: Obj, out: []u8) anyerror!void {
+        if (@as(*LinkDef, @ptrCast(@alignCast(ctx))).fail) {
+            _ = try mmOf(c, obj, "reach");
+            return error.Contradiction;
+        }
         const v: Length = .{ .v = try mmOf(c, obj, "reach") + 2 * try mmOf(c, obj, "rim"), .unit = units.mm };
         @memcpy(out, std.mem.asBytes(&v));
     }
@@ -3210,7 +3225,7 @@ const LinkDef = struct {
             .{ .name = "reach", .param = .{ .min = std.mem.asBytes(&min), .max = std.mem.asBytes(&max), .at_most = atMost(Length) } },
             .{ .name = "rim" },
             .{ .name = "end" },
-        }, &.{.{ .name = "long", .type = d.length_t, .call = .{ .run = long, .serial = serial } }});
+        }, &.{.{ .name = "long", .type = d.length_t, .call = .{ .ctx = d, .run = long, .serial = serial } }});
         _ = try f.rt.addStep(.{ .name = "hold", .on = d.link, .writes = &.{"end"}, .call = .{ .ctx = d, .run = hold, .serial = serial } });
     }
 
@@ -3286,6 +3301,9 @@ test "react: a class made at run time: state, limits, derived values, a step" {
     f.t.end();
     try testing.expectEqual(@as(?anyerror, error.Contradiction), rt.problemOf(sub.key));
     try testing.expectApproxEqAbs(@as(f64, 70.4), rt.r.number(rt.r.fieldOf(o, "end").?.ptr, d.f64_t).?, 1e-9);
+    // So does a derived value, which is an error to read.
+    try testing.expectError(error.Contradiction, rt.read(o, "long"));
+    try testing.expectApproxEqAbs(@as(f64, 140.8), rt.last(o, "long").?.as(rt.r, LinkDef.Length).?.v, 1e-9);
     d.fail = false;
     f.t.begin();
     try d.setLength(rt, o, "reach", 40, LinkDef.units.mm);
