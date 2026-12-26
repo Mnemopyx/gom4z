@@ -53,6 +53,7 @@ test {
     _ = layout;
     _ = serial;
     _ = serial.binary;
+    _ = serial.kept;
     _ = copy;
     _ = identity;
     _ = uses;

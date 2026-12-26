@@ -16,6 +16,19 @@
 //!     values   each object's parts in order, root class first, each its
 //!              part's value
 //!
+//! With more flags (which make it version 2): each object's number in the
+//! set of files (bit 5; a u32 plus one after its class and ID, 0: none:
+//! `serial.Outside`), so a reader finds them without knowing how they were
+//! counted; and, before the values, what an older program kept of a newer
+//! one's file (bit 4; `kept.zig`): a type table of its own, then a u32
+//! count of entries, each its object's index, where in that object's
+//! values the value it was in starts, that value's type (an index into
+//! `types`), what it is (`kept.Kind`, u8), its name, its type (an index
+//! into the section's own table), its bytes (a u32 length first) and a
+//! u32 count of entries kept inside it, the same but for the object and
+//! with `types` the section's own. An entry's value belongs where it says:
+//! a field of the struct there, or in place of the value there.
+//!
 //! Every number is little-endian, whatever the host. A value is written
 //! by its type: a bool a byte; an integer its width in bytes (`u24`: 3);
 //! a float its IEEE bits (`f80`: 10 bytes), so it reads back exactly; an
@@ -41,7 +54,8 @@
 //! (or the old name a field notes, `.was`), union fields by name, enum
 //! values by name, integers and floats converted between widths, a
 //! value turned optional or no longer optional, a list read from a slice
-//! and back. What the reader's type lacks is skipped; what the file
+//! and back. What the reader's type lacks is skipped, or, with
+//! `serial.ReadOptions.kept`, kept to be written back; what the file
 //! lacks keeps its default. A struct whose shape hash differs from the
 //! reader's own is brought up to date by its `_upgrade`, given the value
 //! as the file held it (`serial.Old`: its fields as JSON values).
@@ -51,13 +65,26 @@ const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
 const serial = @import("serial.zig");
 const identity = @import("identity.zig");
+const kept_ = @import("kept.zig");
+const Kept = kept_.Kept;
 const Registry = model.Registry;
 const Obj = model.Obj;
 const RefSlot = model.RefSlot;
 const TypeId = model.TypeId;
 
 pub const magic = "GOM\x00bin\x01";
-pub const version: u16 = 1;
+pub const version: u16 = 2;
+
+/// The head's flags.
+const Flags = packed struct(u16) {
+    ids: bool = false,
+    shared_types: bool = false,
+    outside: bool = false,
+    value: bool = false,
+    kept: bool = false,
+    numbers: bool = false,
+    _: u10 = 0,
+};
 
 const native = @import("builtin").cpu.arch.endian();
 
@@ -109,7 +136,7 @@ fn intBytes(bits: u16) usize {
 
 // ------------------------------------------------------------- writing
 
-const Out = struct {
+pub const Out = struct {
     al: Allocator,
     buf: std.ArrayList(u8) = .empty,
 
@@ -174,24 +201,30 @@ fn writeTree(r: *const Registry, al: Allocator, roots: []const Obj, value: ?Valu
     defer order.deinit(al);
     var index: std.AutoHashMapUnmanaged(Obj, u32) = .empty;
     defer index.deinit(al);
-    try serial.gatherWith(r, al, roots, &order, &index, opts.outside);
+    try serial.gatherKept(r, al, roots, &order, &index, opts.outside, opts.kept);
 
     // The values first: writing may reach objects only a form of its own
     // refers to, which join the end.
-    const seen: serial.Seen = .{ .al = al, .order = &order, .index = &index, .outside = opts.outside, .refs = opts.refs };
+    var put: Put = .{ .al = al, .kept = opts.kept orelse &no_kept, .out = .{ .al = al } };
+    defer put.deinit();
+    const seen: serial.Seen = .{ .al = al, .order = &order, .index = &index, .outside = opts.outside, .refs = opts.refs, .put = if (put.kept.isEmpty()) null else &put };
     var tail: Out = .{ .al = al };
     defer tail.buf.deinit(al);
-    if (value) |v| try writeValue(r, &tail, seen, v.t, v.ptr);
+    if (value) |v| try writeValue(r, &tail, seen, v.t, v.ptr, null);
     var body: Out = .{ .al = al };
     defer body.buf.deinit(al);
     var k: usize = 0;
     while (k < order.items.len) : (k += 1) {
         const o = order.items[k];
+        const node: ?*const kept_.Node = if (seen.put != null) put.kept.nodeOf(o) else null;
+        put.obj = @intCast(k);
+        put.base = body.buf.items.len;
+        if (node) |n| for (n.extra.items) |*x| try put.entry(seen, 0, o.type, x.kind, x.name, &x.blob);
         var cb: [32]TypeId = undefined;
         for (r.chain(o.type, &cb)) |lv| {
             const c = r.get(lv).?.type.class;
             const p = o.bytes();
-            try writeValue(r, &body, seen, c.part, @ptrCast(p + c.part_offset));
+            try writeValue(r, &body, seen, c.part, @ptrCast(p + c.part_offset), if (node) |n| n.kid(.{ .index = @intFromEnum(lv) }) else null);
         }
     }
 
@@ -205,8 +238,9 @@ fn writeTree(r: *const Registry, al: Allocator, roots: []const Obj, value: ?Valu
     var head: Out = .{ .al = al };
     defer head.buf.deinit(al);
     try head.raw(magic);
-    try head.int(u16, version);
-    try head.int(u16, @as(u16, if (opts.identity != null) 1 else 0) | @as(u16, if (opts.types != null) 2 else 0) | @as(u16, if (opts.outside != null) 4 else 0) | @as(u16, if (value != null) 8 else 0));
+    const flags: Flags = .{ .ids = opts.identity != null, .shared_types = opts.types != null, .outside = opts.outside != null, .value = value != null, .kept = put.n > 0, .numbers = opts.outside != null };
+    try head.int(u16, if (flags.kept or flags.numbers) version else 1);
+    try head.int(u16, @bitCast(flags));
     if (opts.types == null) try own.writeInto(r, &head);
     try head.int(u32, @intCast(order.items.len));
     for (order.items) |o| {
@@ -217,13 +251,188 @@ fn writeTree(r: *const Registry, al: Allocator, roots: []const Obj, value: ?Valu
                 try head.int(u128, @intFromEnum(id));
             } else try head.int(u8, 0);
         }
+        if (opts.outside) |os| try head.int(u32, if (os.at.get(o)) |n| n + 1 else 0);
     }
     try head.int(u32, @intCast(roots.len));
     for (roots) |o| try head.int(u32, index.get(o).?);
     if (value) |v| try head.int(u32, at.get(v.t).?);
+    if (flags.kept) try put.finish(&head, at);
     try w.writeAll(head.buf.items);
     try w.writeAll(body.buf.items);
     try w.writeAll(tail.buf.items);
+}
+
+const no_kept: Kept = .{};
+
+/// The section of what is kept, made as the values are written.
+pub const Put = struct {
+    al: Allocator,
+    kept: *const Kept,
+    /// Its entries, their enclosing values' types to be filled in once
+    /// the type table is whole (`where`).
+    out: Out,
+    n: u32 = 0,
+    where: std.ArrayList(struct { at: usize, type: TypeId }) = .empty,
+    types: std.ArrayList(FType) = .empty,
+    arena: ?std.heap.ArenaAllocator = null,
+    done: ?kept_.Take = null,
+    /// The object being written, and where its values start.
+    obj: u32 = 0,
+    base: usize = 0,
+
+    fn deinit(p: *Put) void {
+        p.out.buf.deinit(p.al);
+        p.where.deinit(p.al);
+        if (p.arena) |*a| a.deinit();
+    }
+
+    /// `b` belongs in the value of type `in` starting at `at` of what is
+    /// written.
+    fn entry(p: *Put, seen: serial.Seen, at: usize, in: TypeId, kind: kept_.Kind, name: []const u8, b: *const kept_.Blob) Allocator.Error!void {
+        try p.out.int(u32, p.obj);
+        try p.out.int(u32, @intCast(at));
+        try p.where.append(p.al, .{ .at = p.out.buf.items.len, .type = in });
+        try p.out.int(u32, 0);
+        try p.rest(seen, kind, name, b);
+        p.n += 1;
+    }
+
+    fn rest(p: *Put, seen: serial.Seen, kind: kept_.Kind, name: []const u8, b: *const kept_.Blob) Allocator.Error!void {
+        try p.out.int(u8, @intFromEnum(kind));
+        try p.out.str(name);
+        try p.out.int(u32, try p.typeOf(b.type));
+        const from = p.out.buf.items.len + 4;
+        try p.out.str(b.bytes);
+        for (b.refs) |x| {
+            const n = try refNumber(seen, x.slot.get(), x.listed);
+            std.mem.writeInt(u32, p.out.buf.items[from + x.at ..][0..4], n, .little);
+        }
+        try p.out.int(u32, @intCast(b.inner.len));
+        for (b.inner) |*i| {
+            try p.out.int(u32, i.at);
+            try p.out.int(u32, try p.typeOf(i.in));
+            try p.rest(seen, i.kind, i.name, &i.blob);
+        }
+    }
+
+    fn typeOf(p: *Put, t: u32) Allocator.Error!u32 {
+        if (p.arena == null) p.arena = .init(p.al);
+        const a = p.arena.?.allocator();
+        if (p.done == null) p.done = .{ .to = &p.types, .al = a, .scratch = a };
+        p.done.?.al = a;
+        p.done.?.scratch = a;
+        return p.done.?.take(p.kept.types.items, t);
+    }
+
+    fn finish(p: *Put, head: *Out, at: *const std.AutoHashMapUnmanaged(TypeId, u32)) Allocator.Error!void {
+        for (p.where.items) |x| std.mem.writeInt(u32, p.out.buf.items[x.at..][0..4], at.get(x.type).?, .little);
+        try head.int(u32, @intCast(p.types.items.len));
+        for (p.types.items) |*t| try writeFileType(head, t);
+        try head.int(u32, p.n);
+        try head.raw(p.out.buf.items);
+    }
+};
+
+/// A reference as files have it: 0 none, then this file's objects (plus
+/// one); with the top bit, an object saved in another file of the set, by
+/// number. `listed`: none if its object has no number in the set.
+fn refNumber(seen: serial.Seen, to_: ?Obj, listed: bool) Allocator.Error!u32 {
+    const to = to_ orelse return 0;
+    if (listed) if (seen.outside) |os| if (!os.at.contains(to)) return 0;
+    return if (seen.elsewhere(to)) |n| outside_bit | n else try seen.get(to) + 1;
+}
+
+/// What `n`'s value of type `t` at `ptr` holds, but for its references.
+fn hashValue(r: *const Registry, al: Allocator, t: TypeId, ptr: *anyopaque) Allocator.Error!u64 {
+    var o: Out = .{ .al = al };
+    defer o.buf.deinit(al);
+    var order: std.ArrayList(Obj) = .empty;
+    var index: std.AutoHashMapUnmanaged(Obj, u32) = .empty;
+    writeValue(r, &o, .{ .al = al, .order = &order, .index = &index, .blank = true }, t, ptr, null) catch return error.OutOfMemory;
+    return std.hash.Wyhash.hash(0, o.buf.items);
+}
+
+/// What list item `ptr` of type `t` is known by: its `id` field, if it
+/// has one and it is set, else all it holds.
+fn keyOf(r: *const Registry, al: Allocator, t: TypeId, ptr: *anyopaque) Allocator.Error!kept_.Key {
+    const inf = r.get(t).?;
+    if (inf.type == .@"struct" and !inf.type.@"struct".list) for (inf.type.@"struct".fields) |f| {
+        if (!std.mem.eql(u8, f.name, "id")) continue;
+        const fi = r.get(f.type).?;
+        if (fi.type != .int and fi.type != .@"enum") break;
+        const b = @as([*]const u8, @ptrCast(ptr))[f.offset..][0..fi.size];
+        if (std.mem.allEqual(u8, b, 0)) break;
+        return .{ .hash = std.hash.Wyhash.hash(0, b), .id = true };
+    };
+    return .{ .hash = try hashValue(r, al, t, ptr) };
+}
+
+fn keysOf(r: *const Registry, al: Allocator, t: TypeId, sl: []u8, size: usize) Allocator.Error![]kept_.Key {
+    const out = try al.alloc(kept_.Key, sl.len);
+    errdefer al.free(out);
+    for (out, 0..) |*k, i| k.* = try keyOf(r, al, t, @ptrCast(sl.ptr + i * size));
+    return out;
+}
+
+/// A descriptor as read, written again (`writeDescriptor`'s form).
+fn writeFileType(o: *Out, t: *const FType) Allocator.Error!void {
+    const plus = struct {
+        fn f(x: ?u32) u32 {
+            return if (x) |v| v + 1 else 0;
+        }
+    }.f;
+    try o.int(u8, @intFromEnum(t.kind));
+    try o.str(t.name);
+    try o.int(u8, @intFromBool(t.writable));
+    try o.int(u64, t.hash);
+    try o.int(u32, plus(t.codec));
+    switch (t.kind) {
+        .int => {
+            try o.int(u8, @intFromBool(t.signed));
+            try o.int(u16, t.bits);
+        },
+        .float => try o.int(u16, t.bits),
+        .@"enum" => {
+            try o.int(u32, t.tag.?);
+            try o.int(u32, @intCast(t.names.len));
+            for (t.names, t.values) |n, v| {
+                try o.str(n);
+                try o.int(i64, v);
+            }
+        },
+        .@"struct" => {
+            try o.int(u8, @intFromBool(t.list));
+            try o.int(u32, @intCast(t.fields.len));
+            for (t.fields) |f| {
+                try o.str(f.name);
+                try o.int(u32, f.type);
+                try o.str(f.was);
+            }
+        },
+        .@"union" => {
+            try o.int(u32, plus(t.tag));
+            try o.int(u32, @intCast(t.fields.len));
+            for (t.fields) |f| {
+                try o.str(f.name);
+                try o.int(u32, f.type);
+            }
+        },
+        .optional, .ref => try o.int(u32, t.child.?),
+        .array => {
+            try o.int(u32, t.child.?);
+            try o.int(u32, t.len);
+        },
+        .pointer => {
+            try o.int(u8, @intFromEnum(t.size));
+            try o.int(u32, plus(t.child));
+        },
+        .class => {
+            try o.int(u32, 0);
+            try o.int(u32, no_part);
+        },
+        // The rest are never written, so void here (`kept.Take`).
+        else => {},
+    }
 }
 
 /// Type descriptors several files share (an archive's entries: each
@@ -279,6 +488,13 @@ pub fn readTypes(al: Allocator, bytes: []const u8) ReadError!Types {
     if ((try in.int(u16)) > version) return error.BadFile;
     t.types = try readDescriptors(t.arena.allocator(), &in);
     return t;
+}
+
+/// Whether `types` has a class the registry lacks: reading a file written
+/// with it adds to the registry.
+pub fn hasNewClass(r: *const Registry, types: *const Types) bool {
+    for (types.types) |t| if (t.kind == .class and serial.byQualifiedName(r, t.name) == null) return true;
+    return false;
 }
 
 fn plusOne(at: *const std.AutoHashMapUnmanaged(TypeId, u32), t: TypeId) u32 {
@@ -358,16 +574,22 @@ fn writeDescriptor(r: *const Registry, o: *Out, at: *const std.AutoHashMapUnmana
     }
 }
 
-fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *anyopaque) WriteError!void {
+/// `node`: what is kept of it, if anything is.
+fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *anyopaque, node: ?*const kept_.Node) WriteError!void {
     const inf = r.get(t).?;
     const bytes: [*]u8 = @ptrCast(ptr);
+    if (node) |n| if (n.whole) |*w| if (w.type == t and try hashValue(r, seen.al, t, ptr) == w.hash) {
+        // As it was put here for what could not be read: that, with it.
+        try seen.put.?.entry(seen, o.buf.items.len - seen.put.?.base, t, .whole, "", &w.blob);
+        return writeValue(r, o, seen, t, ptr, null);
+    };
     if (inf.codec) |cd| {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const fi = r.get(cd.file).?;
         const tmp = (arena.allocator().rawAlloc(@max(1, fi.size), fi.alignment, @returnAddress()) orelse return error.OutOfMemory);
         try cd.to(arena.allocator(), ptr, @ptrCast(tmp));
-        return writeValue(r, o, seen, cd.file, @ptrCast(tmp));
+        return writeValue(r, o, seen, cd.file, @ptrCast(tmp), node);
     }
     switch (inf.type) {
         .bool => try o.int(u8, @intFromBool(bytes[0] != 0)),
@@ -385,7 +607,7 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
                 // Items that are no values (pointers into objects): none
                 // written, as the type table describes the list.
                 if (!serial.writable(r, items.type)) return;
-                return writeValue(r, o, seen, items.type, @ptrCast(bytes + items.offset));
+                return writeValue(r, o, seen, items.type, @ptrCast(bytes + items.offset), node);
             }
             var arena: ?std.heap.ArenaAllocator = null;
             defer if (arena) |*x| x.deinit();
@@ -395,47 +617,55 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
                 sv(ptr, @ptrCast(tmp));
                 break :blk tmp;
             } else bytes;
+            if (node) |n| for (n.extra.items) |*x| try seen.put.?.entry(seen, o.buf.items.len - seen.put.?.base, t, x.kind, x.name, &x.blob);
             for (st.fields) |f| {
                 if (f.notes.unsaved or !serial.writable(r, f.type)) continue;
-                try writeValue(r, o, seen, f.type, @ptrCast(from + f.offset));
+                try writeValue(r, o, seen, f.type, @ptrCast(from + f.offset), if (node) |n| n.kid(.{ .name = f.name }) else null);
             }
         },
         .array => |a| {
             const sz = r.get(a.child).?.size;
-            for (0..a.len) |k| try writeValue(r, o, seen, a.child, @ptrCast(bytes + k * sz));
+            for (0..a.len) |k| try writeValue(r, o, seen, a.child, @ptrCast(bytes + k * sz), if (node) |n| n.kid(.{ .index = @intCast(k) }) else null);
         },
         .pointer => |p| {
             // One value (a transform held out of line): written as itself.
             if (p.size == .one) {
                 const one: *const *anyopaque = @ptrCast(@alignCast(ptr));
-                return writeValue(r, o, seen, p.child, one.*);
+                return writeValue(r, o, seen, p.child, one.*, node);
             }
             const sl: *const []u8 = @ptrCast(@alignCast(ptr));
             const ci = r.get(p.child).?;
             try o.int(u32, @intCast(sl.len));
             if (ci.type == .int and ci.size == 1) return o.raw(sl.ptr[0..sl.len]);
-            for (0..sl.len) |k| try writeValue(r, o, seen, p.child, @ptrCast(sl.ptr + k * ci.size));
+            var nodes: []?*const kept_.Node = &.{};
+            defer seen.al.free(nodes);
+            if (node) |n| if (n.kids.items.len > 0) {
+                nodes = try seen.al.alloc(?*const kept_.Node, sl.len);
+                const now = try keysOf(r, seen.al, p.child, sl.*, ci.size);
+                defer seen.al.free(now);
+                kept_.matchItems(n.keys, now, n.kids.items, nodes);
+            };
+            for (0..sl.len) |k| try writeValue(r, o, seen, p.child, @ptrCast(sl.ptr + k * ci.size), if (nodes.len > 0) nodes[k] else null);
         },
         .optional => |op| if (op.get(ptr)) |pl| {
             try o.int(u8, 1);
-            try writeValue(r, o, seen, op.child, pl);
+            try writeValue(r, o, seen, op.child, pl, node);
         } else try o.int(u8, 0),
         .@"union" => |u| {
             const i = u.active(ptr);
             try o.int(u32, i);
             const fd = u.fields[i];
-            if (serial.writable(r, fd.type)) try writeValue(r, o, seen, fd.type, u.payload(ptr));
+            if (serial.writable(r, fd.type)) try writeValue(r, o, seen, fd.type, u.payload(ptr), if (node) |n| n.kid(.{ .name = fd.name }) else null);
         },
         .ref => {
             const p: *const RefSlot = @ptrCast(@alignCast(ptr));
+            if (seen.blank) return o.int(u32, 0);
             // By ID (`by_id`, then the ID): an object that outlives the file.
             if (seen.refs) |h| if (p.get()) |to| if (h.idOf(h.ctx, to)) |id| {
                 try o.int(u32, by_id);
                 return o.int(u128, id);
             };
-            // 0 none, then this file's objects (plus one); with the top
-            // bit, an object saved in another file of the set, by number.
-            try o.int(u32, if (p.get()) |to| if (seen.elsewhere(to)) |n| outside_bit | n else try seen.get(to) + 1 else 0);
+            try o.int(u32, try refNumber(seen, p.get(), false));
         },
         else => {},
     }
@@ -447,17 +677,17 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
 /// (`serial.Outside`), the rest its number there.
 const outside_bit: u32 = 1 << 31;
 /// A class's part in a file that describes it by name alone.
-const no_part: u32 = std.math.maxInt(u32);
+pub const no_part: u32 = std.math.maxInt(u32);
 /// A reference written by ID (`serial.RefIds`): the ID follows, as u128.
 const by_id: u32 = 0xFFFF_FFFF;
 
 pub const ReadError = serial.ReadError || error{Truncated};
 
 /// A field of a file's struct or union.
-const FField = struct { name: []const u8, type: u32, was: []const u8 = "" };
+pub const FField = struct { name: []const u8, type: u32, was: []const u8 = "" };
 
 /// A type as the file describes it.
-const FType = struct {
+pub const FType = struct {
     kind: Kind,
     name: []const u8,
     writable: bool,
@@ -521,6 +751,9 @@ const Head = struct {
     classes: []u32,
     ids: []?u128,
     roots: []u32,
+    /// Its objects' numbers in the set, if it says them.
+    numbers: []const ?u32 = &.{},
+    kept: Section = .{},
     /// A value file's value's type (`writeValueFile`).
     value: ?u32 = null,
     in: In,
@@ -531,20 +764,22 @@ fn readHead(a: Allocator, bytes: []const u8, shared: ?*const Types) ReadError!He
     var in: In = .{ .b = bytes, .i = magic.len };
     const ver = try in.int(u16);
     if (ver > version) return error.BadFile;
-    const flags = try in.int(u16);
-    const types = if (flags & 2 != 0) (shared orelse return error.BadFile).types else try readDescriptors(a, &in);
+    const flags: Flags = @bitCast(try in.int(u16));
+    const types = if (flags.shared_types) (shared orelse return error.BadFile).types else try readDescriptors(a, &in);
     const nt = types.len;
     const no = try in.int(u32);
     if (no > bytes.len) return error.BadFile;
     const classes = try a.alloc(u32, no);
     const ids = try a.alloc(?u128, no);
-    for (classes, ids) |*c, *id| {
+    const numbers = try a.alloc(?u32, if (flags.numbers) no else 0);
+    for (classes, ids, 0..) |*c, *id, k| {
         c.* = try in.int(u32);
         if (c.* >= nt or types[c.*].kind != .class or types[c.*].part == no_part) return error.BadFile;
         id.* = null;
-        if (flags & 1 != 0) {
+        if (flags.ids) {
             if ((try in.int(u8)) != 0) id.* = try in.int(u128);
         }
+        if (flags.numbers) numbers[k] = optIndex(try in.int(u32));
     }
     const nr = try in.int(u32);
     if (nr > bytes.len) return error.BadFile;
@@ -554,11 +789,69 @@ fn readHead(a: Allocator, bytes: []const u8, shared: ?*const Types) ReadError!He
         if (x.* >= no) return error.BadFile;
     }
     var value: ?u32 = null;
-    if (flags & 8 != 0) {
+    if (flags.value) {
         value = try in.int(u32);
         if (value.? >= nt) return error.BadFile;
     }
-    return .{ .types = types, .classes = classes, .ids = ids, .roots = roots, .value = value, .in = in };
+    const kept: Section = if (flags.kept) try readSection(a, &in, nt) else .{};
+    return .{ .types = types, .classes = classes, .ids = ids, .roots = roots, .numbers = numbers, .kept = kept, .value = value, .in = in };
+}
+
+/// What was kept, in a file.
+const Section = struct {
+    types: []const FType = &.{},
+    entries: []const FEntry = &.{},
+
+    /// Object `obj`'s entries (they are in the objects' order).
+    fn of(s: Section, obj: u32) []const FEntry {
+        const E = struct {
+            fn before(o: u32, e: FEntry) std.math.Order {
+                return std.math.order(o, e.obj);
+            }
+        };
+        const lo, const hi = std.sort.equalRange(FEntry, s.entries, obj, E.before);
+        return s.entries[lo..hi];
+    }
+};
+
+const FEntry = struct {
+    obj: u32 = 0,
+    at: u32,
+    in: u32,
+    kind: kept_.Kind,
+    name: []const u8,
+    /// In the section's own types, as those of `inner` are.
+    type: u32,
+    bytes: []const u8,
+    inner: []const FEntry,
+};
+
+fn readSection(a: Allocator, in: *In, types: usize) ReadError!Section {
+    const own = try readDescriptors(a, in);
+    const n = try in.int(u32);
+    if (n > in.b.len) return error.BadFile;
+    const out = try a.alloc(FEntry, n);
+    var last: u32 = 0;
+    for (out) |*e| {
+        const obj = try in.int(u32);
+        if (obj < last) return error.BadFile;
+        last = obj;
+        e.* = try readEntry(a, in, types, own.len, 0);
+        e.obj = obj;
+    }
+    return .{ .types = own, .entries = out };
+}
+
+fn readEntry(a: Allocator, in: *In, types: usize, own: usize, depth: u32) ReadError!FEntry {
+    if (depth > 64) return error.BadFile;
+    var e: FEntry = .{ .at = try in.int(u32), .in = try in.int(u32), .kind = @enumFromInt(try in.int(u8)), .name = try in.str(), .type = try in.int(u32), .bytes = try in.str(), .inner = &.{} };
+    if (e.in >= types or e.type >= own) return error.BadFile;
+    const n = try in.int(u32);
+    if (n > in.b.len) return error.BadFile;
+    const inner = try a.alloc(FEntry, n);
+    for (inner) |*x| x.* = try readEntry(a, in, own, own, depth + 1);
+    e.inner = inner;
+    return e;
 }
 
 /// A type table's descriptors.
@@ -708,16 +1001,30 @@ fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opt
     @memset(memo, null);
     const defining = try sa.alloc(bool, h.types.len);
     @memset(defining, false);
-    var def: Define = .{ .r = r, .al = opts.types_al orelse al, .types = h.types, .memo = memo, .defining = defining };
-    for (h.classes, h.ids) |c, id| {
+    var def: Define = .{ .r = r, .al = opts.types_al orelse al, .types = h.types, .memo = memo, .defining = defining, .partly = opts.kept != null };
+    for (h.classes, h.ids, 0..) |c, id, k| {
         const t = serial.byQualifiedName(r, h.types[c].name) orelse (try def.typeOf(c)) orelse return error.UnknownClass;
         out[made] = try r.create(al, t);
         made += 1;
         if (opts.identity) |ids| if (id) |v| try ids.assign(al, out[made - 1], @enumFromInt(v));
+        if (h.numbers.len > 0) if (opts.later) |l| {
+            l.numbered = true;
+            if (h.numbers[k]) |n| try l.objects.put(opts.later_al orelse al, n, out[made - 1]);
+        };
     }
-    var ctx: Ctx = .{ .r = r, .data = data, .scratch = sa, .types = h.types, .objects = out, .in = &h.in, .later = opts.later, .later_al = opts.later_al orelse al, .refs = opts.refs };
+    var ctx: Ctx = .{ .r = r, .data = data, .scratch = sa, .types = h.types, .objects = out, .in = &h.in, .later = opts.later, .later_al = opts.later_al orelse al, .refs = opts.refs, .kept_types = h.kept.types };
+    var keep: Keep = undefined;
+    if (opts.kept) |k| {
+        const ka = opts.kept_al orelse data;
+        keep = .{ .store = k, .al = ka, .take = .{ .to = &k.types, .al = ka, .scratch = sa } };
+        ctx.keep = &keep;
+    }
     var nb: [256]u8 = undefined;
-    for (h.classes, out) |c, obj| {
+    for (h.classes, out, 0..) |c, obj, oi| {
+        ctx.base = h.in.i;
+        ctx.entries = h.kept.of(@intCast(oi));
+        var top: kept_.Path = .{ .obj = obj };
+        ctx.at = &top;
         var fb: [32]u32 = undefined;
         var cb: [32]TypeId = undefined;
         const own = r.chain(obj.type, &cb);
@@ -732,10 +1039,28 @@ fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opt
                 // From real values: a part's fields may default to
                 // `undefined` (data set after `create`).
                 initPart(r, cl, p + cl.part_offset);
-                try ctx.readValue(fpart, cl.part, @ptrCast(p + cl.part_offset));
-            } else try ctx.skip(fpart);
+                try ctx.readAt(.{ .index = @intFromEnum(x) }, fpart, cl.part, @ptrCast(p + cl.part_offset));
+            } else if (ctx.keep == null) {
+                try ctx.skip(fpart);
+            } else try ctx.keepExtra(.level, h.types[fc].name, try ctx.blob(fpart));
+        }
+        // Levels another reader had no class for.
+        for (ctx.entries) |*e| {
+            if (e.kind != .level) continue;
+            const lv = for (own) |x| {
+                if (std.mem.eql(u8, r.qualifiedName(x, &nb), e.name)) break x;
+            } else null;
+            if (lv) |x| {
+                const cl = r.get(x).?.type.class;
+                const p = obj.bytes() + cl.part_offset;
+                initPart(r, cl, p);
+                try ctx.readEntryAt(e, .{ .index = @intFromEnum(x) }, cl.part, @ptrCast(p));
+            } else if (ctx.keep != null) try ctx.keepExtra(.level, e.name, try ctx.blobOf(e));
         }
     }
+    ctx.keep = null;
+    ctx.at = null;
+    ctx.entries = &.{};
     if (value) |v| {
         const vf = h.value orelse return error.BadFile;
         initValue(r, v.t, v.ptr);
@@ -762,6 +1087,9 @@ const Define = struct {
     memo: []?TypeId,
     /// Classes being defined (a reference back to one is refused).
     defining: []bool,
+    /// A field whose type cannot be defined is left out of its struct,
+    /// not refused: what is read of it is kept (`serial.ReadOptions.kept`).
+    partly: bool = false,
 
     const Error = serial.ReadError;
 
@@ -786,7 +1114,8 @@ const Define = struct {
             .class, .@"struct", .@"enum" => if (serial.byQualifiedName(d.r, ft.name)) |t| return t,
             else => {},
         }
-        if (ft.codec != null) return null;
+        // One with a form of its own in files: that form.
+        if (ft.codec) |cd| return d.typeOf(cd);
         return switch (ft.kind) {
             .void => try d.add(ft, rules.zero, .void),
             .bool => try d.add(ft, rules.bool, .bool),
@@ -800,8 +1129,8 @@ const Define = struct {
                 break :blk t;
             },
             .@"struct" => blk: {
-                const fields = try d.al.alloc(model.Field, ft.fields.len);
-                const st = d.fieldsOf(ft.fields, fields) catch |e| {
+                var fields = try d.al.alloc(model.Field, ft.fields.len);
+                const st = d.fieldsOf(ft.fields, &fields, d.partly and !ft.list) catch |e| {
                     d.al.free(fields);
                     return if (e == error.Unsaid) null else @as(Error, @errorCast(e));
                 };
@@ -880,11 +1209,11 @@ const Define = struct {
                 const parent: TypeId = if (ft.parent) |p| try d.typeOf(p) orelse return null else .none;
                 const part = &d.types[ft.part];
                 if (part.kind != .@"struct" or part.codec != null) return null;
-                const fields = try d.al.alloc(model.Field, part.fields.len);
+                var fields = try d.al.alloc(model.Field, part.fields.len);
                 defer d.al.free(fields);
                 d.defining[f] = true;
                 defer d.defining[f] = false;
-                const lay = d.fieldsOf(part.fields, fields) catch |e| return if (e == error.Unsaid) null else @as(Error, @errorCast(e));
+                const lay = d.fieldsOf(part.fields, &fields, d.partly) catch |e| return if (e == error.Unsaid) null else @as(Error, @errorCast(e));
                 // Its name in its scope: namespaces made for the scopes
                 // the reader lacks.
                 var scope: TypeId = .none;
@@ -916,19 +1245,34 @@ const Define = struct {
     }
 
     /// Fields laid out in the file's order, each at its alignment.
-    fn fieldsOf(d: *Define, from: []const FField, out: []model.Field) (Error || error{Unsaid})!model.Layout {
+    /// `partly`: those that can be, `out` made as many.
+    fn fieldsOf(d: *Define, from: []const FField, out: *[]model.Field, partly: bool) (Error || error{Unsaid})!model.Layout {
         var end: u64 = 0;
         var al: u64 = 1;
-        for (from, out) |ff, *o| {
-            const t = try d.typeOf(ff.type) orelse return error.Unsaid;
+        var n: usize = 0;
+        for (from) |ff| {
+            const t = try d.typeOf(ff.type) orelse {
+                if (partly) continue;
+                return error.Unsaid;
+            };
+            const o = &out.*[n];
+            n += 1;
             const l = d.layoutOf(t);
             end = std.mem.alignForward(u64, end, l.alignment);
             o.* = .{ .name = try d.al.dupe(u8, ff.name), .type = t, .offset = @intCast(end) };
             end += l.size;
             al = @max(al, l.alignment);
         }
+        if (n < from.len) out.* = try d.al.realloc(out.*, n);
         return .{ .size = std.mem.alignForward(u64, end, al), .alignment = al };
     }
+};
+
+/// Where what the reader does not know goes.
+const Keep = struct {
+    store: *Kept,
+    al: Allocator,
+    take: kept_.Take,
 };
 
 const Ctx = struct {
@@ -941,6 +1285,123 @@ const Ctx = struct {
     later: ?*serial.Later = null,
     later_al: ?Allocator = null,
     refs: ?*const serial.RefIds = null,
+    /// Null: what the reader does not know is passed over.
+    keep: ?*Keep = null,
+    /// The value being read, from its object.
+    at: ?*kept_.Path = null,
+    /// What an older program kept, for the object being read (its values
+    /// start at `base`), and its types.
+    entries: []const FEntry = &.{},
+    base: usize = 0,
+    kept_types: []const FType = &.{},
+    /// What is passed over is being kept (`blob`).
+    passed: ?*Passed = null,
+
+    /// The references in it, and what an older program kept inside it.
+    const Passed = struct { refs: std.ArrayList(kept_.Blob.Ref) = .empty, entries: std.ArrayList(*const FEntry) = .empty };
+
+    /// `readValue` one step on.
+    fn readAt(c: *Ctx, step: kept_.Step, f: u32, t: TypeId, ptr: *anyopaque) ReadError!void {
+        var p: kept_.Path = .{ .up = c.at, .step = step };
+        c.at = &p;
+        defer c.at = p.up;
+        return c.readValue(f, t, ptr);
+    }
+
+    /// A value an older program kept, read as if it were there: into
+    /// `ptr`, `step` on from here (null: here).
+    fn readEntryAt(c: *Ctx, e: *const FEntry, step: ?kept_.Step, t: TypeId, ptr: *anyopaque) ReadError!void {
+        var in: In = .{ .b = e.bytes };
+        var sub = c.*;
+        sub.within(e, &in);
+        if (step) |s| return sub.readAt(s, e.type, t, ptr);
+        return sub.readValue(e.type, t, ptr);
+    }
+
+    fn within(c: *Ctx, e: *const FEntry, in: *In) void {
+        c.types = c.kept_types;
+        c.in = in;
+        c.entries = e.inner;
+        c.base = 0;
+        c.passed = null;
+    }
+
+    /// Those of the entries for the value of file type `f` starting at
+    /// `at`, from `i` on: the next.
+    fn next(c: *const Ctx, i: *usize, start: usize, f: u32, kind: kept_.Kind) ?*const FEntry {
+        const at = start - c.base;
+        if (i.* == 0) i.* = std.sort.lowerBound(FEntry, c.entries, at, struct {
+            fn before(x: usize, e: FEntry) std.math.Order {
+                return std.math.order(x, e.at);
+            }
+        }.before);
+        while (i.* < c.entries.len and c.entries[i.*].at == at) {
+            const e = &c.entries[i.*];
+            i.* += 1;
+            if (e.in == f and e.kind == kind) return e;
+        }
+        return null;
+    }
+
+    /// The value of file type `f` here, passed over and kept: its bytes,
+    /// what they are, and its references.
+    fn blob(c: *Ctx, f: u32) ReadError!kept_.Blob {
+        const k = c.keep.?;
+        const start = c.in.i;
+        var passed: Passed = .{};
+        const was = c.passed;
+        c.passed = &passed;
+        defer c.passed = was;
+        try c.skip(f);
+        const b = try k.al.dupe(u8, c.in.b[start..c.in.i]);
+        const own = try k.al.alloc(kept_.Blob.Ref, passed.refs.items.len);
+        for (passed.refs.items, own) |x, *o| {
+            const at = x.at - start;
+            const v = std.mem.readInt(u32, b[at..][0..4], .little);
+            @memset(b[at..][0..4], 0);
+            o.* = .{ .at = @intCast(at) };
+            try c.setRef(&o.slot, v);
+        }
+        const inner = try k.al.alloc(kept_.Inner, passed.entries.items.len);
+        for (passed.entries.items, inner) |e, *o| o.* = .{ .at = @intCast(e.at - (start - c.base)), .in = try k.take.take(c.types, e.in), .kind = e.kind, .name = try k.al.dupe(u8, e.name), .blob = try c.blobOf(e) };
+        return .{ .type = try k.take.take(c.types, f), .bytes = b, .refs = own, .inner = inner };
+    }
+
+    /// The same for one an older program kept.
+    fn blobOf(c: *Ctx, e: *const FEntry) ReadError!kept_.Blob {
+        var in: In = .{ .b = e.bytes };
+        var sub = c.*;
+        sub.within(e, &in);
+        return sub.blob(e.type);
+    }
+
+    fn keepExtra(c: *Ctx, kind: kept_.Kind, name: []const u8, b: kept_.Blob) Allocator.Error!void {
+        const k = c.keep.?;
+        const n = try k.store.at(k.al, c.at.?);
+        try n.extra.append(k.al, .{ .kind = kind, .name = try k.al.dupe(u8, name), .blob = b });
+    }
+
+    /// A value the reader's `t` at `ptr` cannot take: kept, to be written
+    /// back while what is there stays as it is.
+    fn unknown(c: *Ctx, f: u32, t: TypeId, ptr: *anyopaque) ReadError!void {
+        const k = c.keep orelse return c.skip(f);
+        const b = try c.blob(f);
+        const n = try k.store.at(k.al, c.at.?);
+        n.whole = .{ .blob = b, .type = t, .hash = try hashValue(c.r, c.scratch, t, ptr) };
+    }
+
+    /// A reference as a file has it, set (or put with those to set later).
+    fn setRef(c: *Ctx, p: *RefSlot, x: u32) ReadError!void {
+        p.set(null);
+        if (x == 0 or x == by_id) return;
+        if (x & outside_bit != 0) {
+            // In another file of the set: set once all are read.
+            const l = c.later orelse return error.BadFile;
+            return l.list.append(c.later_al.?, .{ .slot = p, .n = x & ~outside_bit });
+        }
+        if (x - 1 >= c.objects.len) return error.BadFile;
+        p.set(c.objects[x - 1]);
+    }
 
     fn ft(c: *const Ctx, i: u32) *const FType {
         return &c.types[i];
@@ -949,6 +1410,9 @@ const Ctx = struct {
     /// Passes over a value of file type `f`.
     fn skip(c: *Ctx, f: u32) ReadError!void {
         const t = c.ft(f);
+        if (c.passed) |p| for (c.entries) |*e| {
+            if (e.at == c.in.i - c.base and e.in == f and e.kind != .level) try p.entries.append(c.scratch, e);
+        };
         if (t.codec) |cd| return c.skip(cd);
         switch (t.kind) {
             .bool => _ = try c.in.take(1),
@@ -975,8 +1439,11 @@ const Ctx = struct {
                 if (i >= t.fields.len) return error.BadFile;
                 if (c.ft(t.fields[i].type).writable) try c.skip(t.fields[i].type);
             },
-            .ref => if (try c.in.int(u32) == by_id) {
-                _ = try c.in.int(u128);
+            .ref => {
+                const at = c.in.i;
+                if (try c.in.int(u32) == by_id) {
+                    _ = try c.in.int(u128);
+                } else if (c.passed) |p| try p.refs.append(c.scratch, .{ .at = @intCast(at) });
             },
             else => {},
         }
@@ -988,6 +1455,17 @@ const Ctx = struct {
         const r = c.r;
         const inf = r.get(t).?;
         const ftype = c.ft(f);
+        if (c.entries.len > 0) {
+            // What an older program could not read is in its place.
+            var i: usize = 0;
+            if (c.next(&i, c.in.i, f, .whole)) |e| {
+                const was = c.passed;
+                c.passed = null;
+                try c.skip(f);
+                c.passed = was;
+                return c.readEntryAt(e, null, t, ptr);
+            }
+        }
         // Forms of their own: read the file's form into the reader's.
         if (inf.codec) |cd| {
             // A bare number where the type was a plain float before.
@@ -1018,7 +1496,7 @@ const Ctx = struct {
         switch (inf.type) {
             .bool => switch (ftype.kind) {
                 .bool => bytes[0] = @intFromBool((try c.in.int(u8)) != 0),
-                else => try c.skip(f),
+                else => try c.unknown(f, t, ptr),
             },
             .int => switch (ftype.kind) {
                 .int => {
@@ -1030,7 +1508,7 @@ const Ctx = struct {
                     const v = try c.in.num(intBytes(tg.bits), tg.signed);
                     if (inf.size <= 16) serial.storeInt(bytes[0..inf.size], v);
                 },
-                else => try c.skip(f),
+                else => try c.unknown(f, t, ptr),
             },
             .float => |bits| switch (ftype.kind) {
                 .float => {
@@ -1056,11 +1534,12 @@ const Ctx = struct {
                     }
                 },
                 .int => serial.storeFloat(bytes, bits, @floatFromInt(@as(i128, @truncate(try c.in.num(intBytes(ftype.bits), ftype.signed))))),
-                else => try c.skip(f),
+                else => try c.unknown(f, t, ptr),
             },
             .@"enum" => |e| {
-                if (ftype.kind != .@"enum") return c.skip(f);
+                if (ftype.kind != .@"enum") return c.unknown(f, t, ptr);
                 const tg = c.ft(ftype.tag.?);
+                const start = c.in.i;
                 const v = try c.in.num(intBytes(tg.bits), tg.signed);
                 const own_tag = r.get(e.tag).?;
                 // By name; a value with no name (an ID) as it is.
@@ -1072,8 +1551,9 @@ const Ctx = struct {
                         serial.storeInt(bytes[0..own_tag.size], ov);
                         return;
                     };
-                    // A value this reader does not know: the default kept.
-                    return;
+                    // A value this reader does not know: its default there.
+                    c.in.i = start;
+                    return c.unknown(f, t, ptr);
                 }
                 serial.storeInt(bytes[0..own_tag.size], v);
             },
@@ -1094,41 +1574,64 @@ const Ctx = struct {
                     @memcpy(bytes[cap.offset..][0..@sizeOf(usize)], std.mem.asBytes(&n));
                     return;
                 }
-                if (ftype.kind != .@"struct" or ftype.list) return c.skip(f);
+                if (ftype.kind != .@"struct" or ftype.list) return c.unknown(f, t, ptr);
                 const start = c.in.i;
+                var extra: std.ArrayList(kept_.Extra) = .empty;
                 for (ftype.fields) |fd| {
-                    const own = for (st.fields) |of| {
-                        if (of.notes.unsaved) continue;
-                        if (std.mem.eql(u8, of.name, fd.name) or (of.notes.was.len > 0 and std.mem.eql(u8, of.notes.was, fd.name))) break of;
-                    } else null;
-                    if (own) |of| {
+                    if (fieldFor(st, fd.name)) |of| {
                         initField(r, of, bytes);
-                        try c.readValue(fd.type, of.type, @ptrCast(bytes + of.offset));
+                        try c.readAt(.{ .name = of.name }, fd.type, of.type, @ptrCast(bytes + of.offset));
+                    } else if (c.keep != null and !isGone(st, fd.name)) {
+                        try extra.append(c.scratch, .{ .kind = .field, .name = fd.name, .blob = try c.blob(fd.type) });
                     } else try c.skip(fd.type);
                 }
+                // Those an older program kept.
+                if (c.entries.len > 0) {
+                    var i: usize = 0;
+                    while (c.next(&i, start, f, .field)) |e| {
+                        if (fieldFor(st, e.name)) |of| {
+                            initField(r, of, bytes);
+                            try c.readEntryAt(e, .{ .name = of.name }, of.type, @ptrCast(bytes + of.offset));
+                        } else if (c.keep != null and !isGone(st, e.name)) {
+                            try extra.append(c.scratch, .{ .kind = .field, .name = e.name, .blob = try c.blobOf(e) });
+                        }
+                    }
+                }
+                var taken: std.StringHashMapUnmanaged(void) = .empty;
                 if (st.upgrade) |up| if (ftype.hash != serial.shapeHash(r, t)) {
                     // The value as the file held it, for the upgrade.
                     var again: In = .{ .b = c.in.b, .i = start };
-                    var jc: JsonCtx = .{ .a = c.scratch, .types = c.types, .in = &again };
+                    var jc: JsonCtx = .{ .a = c.scratch, .types = c.types, .in = &again, .entries = c.entries, .base = c.base, .kept_types = c.kept_types };
                     const jv = try jc.value(f);
-                    const old: serial.Old = .{ .fields = &jv.object, .data = c.data };
+                    const old: serial.Old = .{ .fields = &jv.object, .data = c.data, .taken = &taken, .scratch = c.scratch };
                     up(ptr, &old) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadFile;
+                };
+                // What the upgrade took is in the value now.
+                for (extra.items) |x| if (!taken.contains(x.name)) try c.keepExtra(x.kind, x.name, x.blob);
+                if (taken.count() > 0) if (c.at) |p| if (p.node) |n| for (n.kids.items) |*k| {
+                    if (taken.contains(k.step.name)) k.node.whole = null;
                 };
             },
             .array => |a| {
-                if (ftype.kind != .array) return c.skip(f);
+                if (ftype.kind != .array) return c.unknown(f, t, ptr);
                 const sz = r.get(a.child).?.size;
+                const start = c.in.i;
                 for (0..ftype.len) |k| {
                     if (k < a.len) {
                         initValue(r, a.child, @ptrCast(bytes + k * sz));
-                        try c.readValue(ftype.child.?, a.child, @ptrCast(bytes + k * sz));
+                        try c.readAt(.{ .index = @intCast(k) }, ftype.child.?, a.child, @ptrCast(bytes + k * sz));
                     } else try c.skip(ftype.child.?);
+                }
+                if (ftype.len > a.len and c.keep != null) {
+                    // More than fit: all of them, while these stay.
+                    c.in.i = start;
+                    try c.unknown(f, t, ptr);
                 }
             },
             .pointer => |p| {
-                if (p.child == .none) return c.skip(f);
+                if (p.child == .none) return c.unknown(f, t, ptr);
                 if (p.size == .one) {
-                    if (ftype.kind != .pointer or ftype.size != .one or !ftype.writable) return c.skip(f);
+                    if (ftype.kind != .pointer or ftype.size != .one or !ftype.writable) return c.unknown(f, t, ptr);
                     const ci = r.get(p.child).?;
                     const mem = c.data.rawAlloc(@max(1, ci.size), ci.alignment, @returnAddress()) orelse return error.OutOfMemory;
                     initValue(r, p.child, mem);
@@ -1137,11 +1640,11 @@ const Ctx = struct {
                     one.* = mem;
                     return;
                 }
-                if (p.size != .slice) return c.skip(f);
+                if (p.size != .slice) return c.unknown(f, t, ptr);
                 // An enum value that is text now: its name.
                 if (ftype.kind == .@"enum") {
                     const ci = r.get(p.child).?;
-                    if (ci.type != .int or ci.size != 1) return c.skip(f);
+                    if (ci.type != .int or ci.size != 1) return c.unknown(f, t, ptr);
                     const tg = c.ft(ftype.tag.?);
                     const v = try c.in.num(intBytes(tg.bits), tg.signed);
                     const sl: *[]u8 = @ptrCast(@alignCast(ptr));
@@ -1166,12 +1669,16 @@ const Ctx = struct {
                 const mem = (c.data.rawAlloc(@max(1, n * ci.size), ci.alignment, @returnAddress()) orelse return error.OutOfMemory)[0 .. n * ci.size];
                 for (0..n) |k| {
                     initValue(r, p.child, @ptrCast(mem.ptr + k * ci.size));
-                    try c.readValue(fp.child.?, p.child, @ptrCast(mem.ptr + k * ci.size));
+                    try c.readAt(.{ .index = @intCast(k) }, fp.child.?, p.child, @ptrCast(mem.ptr + k * ci.size));
                 }
                 sl.* = mem.ptr[0..n];
+                // Something kept in its items: what each is known by.
+                if (c.at) |x| if (x.node) |nd| if (nd.kids.items.len > 0) {
+                    nd.keys = try keysOf(r, c.keep.?.al, p.child, sl.*, ci.size);
+                };
             },
             .optional => |o| {
-                if (o.set == null and o.payload_size == 0) return c.skip(f);
+                if (o.set == null and o.payload_size == 0) return c.unknown(f, t, ptr);
                 if (ftype.kind == .optional) {
                     if ((try c.in.int(u8)) == 0) {
                         _ = o.put(ptr, false);
@@ -1187,8 +1694,9 @@ const Ctx = struct {
                 try c.readValue(f, o.child, pl);
             },
             .@"union" => |u| {
-                if (!u.reachable()) return c.skip(f);
-                if (ftype.kind != .@"union") return c.skip(f);
+                if (!u.reachable()) return c.unknown(f, t, ptr);
+                if (ftype.kind != .@"union") return c.unknown(f, t, ptr);
+                const start = c.in.i;
                 const i = try c.in.int(u32);
                 if (i >= ftype.fields.len) return error.BadFile;
                 const fd = ftype.fields[i];
@@ -1196,12 +1704,12 @@ const Ctx = struct {
                 for (u.fields, 0..) |of, k| if (std.mem.eql(u8, of.name, fd.name)) {
                     const pl = u.activate(ptr, @intCast(k));
                     initValue(r, of.type, pl);
-                    if (fw) try c.readValue(fd.type, of.type, pl);
+                    if (fw) try c.readAt(.{ .name = of.name }, fd.type, of.type, pl);
                     return;
                 };
-                // A field this reader does not know: passed over, the
-                // default kept.
-                if (fw) try c.skip(fd.type);
+                // A field this reader does not know: its default there.
+                c.in.i = start;
+                return c.unknown(f, t, ptr);
             },
             .ref => {
                 // An ID where a reference now is (a file from before the
@@ -1227,6 +1735,12 @@ const Ctx = struct {
                     const obj = c.r.create(c.data, inf.type.ref) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadFile;
                     const cl = r.get(inf.type.ref).?.type.class;
                     const ob = obj.bytes();
+                    // From here on, that object's.
+                    var top: kept_.Path = .{ .obj = obj };
+                    var level: kept_.Path = .{ .up = &top, .step = .{ .index = @intFromEnum(inf.type.ref) } };
+                    const above = c.at;
+                    c.at = &level;
+                    defer c.at = above;
                     const part = ob + cl.part_offset;
                     initPart(r, cl, part);
                     const pst = r.get(cl.part).?.type.@"struct";
@@ -1236,33 +1750,40 @@ const Ctx = struct {
                         if (std.mem.eql(u8, ff.name, pst.fields[0].name)) break true;
                     } else false;
                     if (!whole) {
-                        try c.readValue(f, pst.fields[0].type, @ptrCast(part + pst.fields[0].offset));
+                        try c.readAt(.{ .name = pst.fields[0].name }, f, pst.fields[0].type, @ptrCast(part + pst.fields[0].offset));
                     } else try c.readValue(f, cl.part, @ptrCast(part));
                     p.set(obj);
                     return;
                 }
-                if (ftype.kind != .ref) return c.skip(f);
+                if (ftype.kind != .ref) return c.unknown(f, t, ptr);
                 const x = try c.in.int(u32);
                 const p: *RefSlot = @ptrCast(@alignCast(ptr));
                 if (x == by_id) {
                     const id = try c.in.int(u128);
                     p.set(if (c.refs) |h| h.find(h.ctx, inf.type.ref, id) else null);
-                } else if (x & outside_bit != 0) {
-                    // In another file of the set: set once all are read.
-                    const l = c.later orelse return error.BadFile;
-                    p.set(null);
-                    try l.list.append(c.later_al.?, .{ .slot = p, .n = x & ~outside_bit });
-                } else if (x == 0) {
-                    p.set(null);
-                } else {
-                    if (x - 1 >= c.objects.len) return error.BadFile;
-                    p.set(c.objects[x - 1]);
-                }
+                } else try c.setRef(p, x);
             },
-            else => try c.skip(f),
+            else => try c.unknown(f, t, ptr),
         }
     }
 };
+
+/// The reader's field for a file's `name`: its own, or the one it had.
+fn fieldFor(st: model.Struct, name: []const u8) ?model.Field {
+    for (st.fields) |of| {
+        if (of.notes.unsaved) continue;
+        if (std.mem.eql(u8, of.name, name) or (of.notes.was.len > 0 and std.mem.eql(u8, of.notes.was, name))) return of;
+    }
+    return null;
+}
+
+/// Whether the reader once had field `name` and has it no longer (or does
+/// not save it now): a file's is dropped, not kept.
+fn isGone(st: model.Struct, name: []const u8) bool {
+    for (st.gone) |g| if (std.mem.eql(u8, g, name)) return true;
+    for (st.fields) |f| if (f.notes.unsaved and std.mem.eql(u8, f.name, name)) return true;
+    return false;
+}
 
 /// A value before reading: each field its own default, a struct-typed
 /// field its type's (a field whose default is `undefined`, a class part's
@@ -1346,9 +1867,27 @@ const JsonCtx = struct {
     a: Allocator,
     types: []const FType,
     in: *In,
+    /// What was kept, as `Ctx`'s.
+    entries: []const FEntry = &.{},
+    base: usize = 0,
+    kept_types: []const FType = &.{},
+
+    fn entry(c: *const JsonCtx, e: *const FEntry) ReadError!std.json.Value {
+        var in: In = .{ .b = e.bytes };
+        var sub: JsonCtx = .{ .a = c.a, .types = c.kept_types, .in = &in, .entries = e.inner, .kept_types = c.kept_types };
+        return sub.value(e.type);
+    }
 
     fn value(c: *JsonCtx, f: u32) ReadError!std.json.Value {
         const t = &c.types[f];
+        const start = c.in.i;
+        for (c.entries) |*e| if (e.kind == .whole and e.at == start - c.base and e.in == f) {
+            const all = c.entries;
+            c.entries = &.{};
+            defer c.entries = all;
+            _ = try c.value(f);
+            return c.entry(e);
+        };
         if (t.codec) |cd| return c.value(cd);
         return switch (t.kind) {
             .bool => .{ .bool = (try c.in.int(u8)) != 0 },
@@ -1374,6 +1913,7 @@ const JsonCtx = struct {
                 if (t.list) break :blk if (listItems(c.types, t)) |it| try c.value(it) else .null;
                 var m: std.json.ObjectMap = .empty;
                 for (t.fields) |fd| try m.put(c.a, fd.name, try c.value(fd.type));
+                for (c.entries) |*e| if (e.kind == .field and e.at == start - c.base and e.in == f) try m.put(c.a, e.name, try c.entry(e));
                 break :blk .{ .object = m };
             },
             .array => blk: {
@@ -1440,8 +1980,10 @@ pub fn dump(al: Allocator, bytes: []const u8, shared: ?*const Types, w: *std.Io.
     try s.write(h.roots);
     try s.objectField("objects");
     try s.beginArray();
-    var jc: JsonCtx = .{ .a = a, .types = h.types, .in = &h.in };
-    for (h.classes, h.ids) |c, id| {
+    var jc: JsonCtx = .{ .a = a, .types = h.types, .in = &h.in, .kept_types = h.kept.types };
+    for (h.classes, h.ids, 0..) |c, id, k| {
+        jc.base = h.in.i;
+        jc.entries = h.kept.of(@intCast(k));
         try s.beginObject();
         try s.objectField("class");
         try s.write(h.types[c].name);
@@ -1456,10 +1998,15 @@ pub fn dump(al: Allocator, bytes: []const u8, shared: ?*const Types, w: *std.Io.
             try s.objectField(h.types[fc].name);
             try s.write(try jc.value(h.types[fc].part));
         }
+        for (jc.entries) |*e| if (e.kind == .level) {
+            try s.objectField(e.name);
+            try s.write(try jc.entry(e));
+        };
         try s.endObject();
         try s.endObject();
     }
     try s.endArray();
+    jc.entries = &.{};
     if (h.value) |vt| {
         try s.objectField("value");
         try s.beginObject();
@@ -1781,7 +2328,11 @@ test "files of one set: an object saved once, referred to from another file by n
     try later.resolve(&.{ ta.roots[0], tb.roots[0] });
     try std.testing.expectEqual(ta.roots[0], S.partAs(&r, Sketch, tb.roots[0]).?.back.obj().?);
     try std.testing.expectEqual(tb.roots[0], S.partAs(&r, Frame, ta.roots[0]).?.shown_in.obj().?);
-    try std.testing.expectError(error.BadFile, later.resolve(&.{ta.roots[0]}));
+    // A set with a file missing: refused.
+    var part: serial.Later = .{};
+    defer part.deinit(al);
+    _ = try serial.readWith(&r, aa, aa, fb.written(), .{ .types = &types, .later = &part, .later_al = al });
+    try std.testing.expectError(error.BadFile, part.resolve(&.{tb.roots[0]}));
     // The dump names the number.
     var d: std.Io.Writer.Allocating = .init(al);
     defer d.deinit();

@@ -363,7 +363,19 @@ pub const Struct = struct {
     /// with what is made again on reading (a cache, derived geometry)
     /// left out; written in its place.
     saved: ?*const fn (value: *const anyopaque, out: *anyopaque) void = null,
+    /// Fields it once had and has no longer (`pub const _gone =
+    /// .{ "size" };`): a file's are dropped, not kept as a newer
+    /// program's would be (`serial.ReadOptions.kept`).
+    gone: []const []const u8 = &.{},
 };
+
+/// `T._gone`, as names.
+fn goneOf(comptime T: type) []const []const u8 {
+    if (comptime !@hasDecl(T, "_gone")) return &.{};
+    return &struct {
+        const names: [T._gone.len][]const u8 = T._gone;
+    }.names;
+}
 
 /// `T._saved` behind pointers that do not name `T`.
 fn SavedOf(comptime T: type) type {
@@ -787,6 +799,7 @@ pub const Registry = struct {
                     .list = list,
                     .upgrade = upgradeOf(T),
                     .saved = savedOf(T),
+                    .gone = comptime goneOf(T),
                 } };
             },
             .@"union" => |u| blk: {
@@ -902,7 +915,7 @@ pub const Registry = struct {
         inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
             fields[i] = .{ .name = fname, .type = try r.fieldType(al, ftype, name, fname), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname, ftype) };
         }
-        const pk: Type = .{ .@"struct" = .{ .fields = fields, .upgrade = upgradeOf(T), .saved = savedOf(T) } };
+        const pk: Type = .{ .@"struct" = .{ .fields = fields, .upgrade = upgradeOf(T), .saved = savedOf(T), .gone = comptime goneOf(T) } };
         r.infos.items[part_t.index()].type = pk;
         r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
         r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);

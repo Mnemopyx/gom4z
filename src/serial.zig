@@ -106,6 +106,11 @@ pub const Later = struct {
     /// file from before the change): each slot and that ID.
     ids: std.ArrayList(IdSlot) = .empty,
 
+    /// The set's objects by number, where its files say their numbers
+    /// (`numbered`; those before 26 Dec 2026 do not).
+    objects: std.AutoHashMapUnmanaged(u32, Obj) = .empty,
+    numbered: bool = false,
+
     pub const Slot = struct { slot: *RefSlot, n: u32 };
     /// `target`: the class the reference is to.
     pub const IdSlot = struct { slot: *RefSlot, id: u128, target: TypeId };
@@ -113,6 +118,7 @@ pub const Later = struct {
     pub fn deinit(l: *Later, al: Allocator) void {
         l.list.deinit(al);
         l.ids.deinit(al);
+        l.objects.deinit(al);
     }
 
     /// Points every slot that held an ID at the object `find` gives for
@@ -123,9 +129,14 @@ pub const Later = struct {
     }
 
     /// Points every slot at its object: `objects[n]`, the set's object
-    /// `n`. A number past them, or one with no object, is a bad file.
+    /// `n`, unless its files say (`numbered`). A number past them, or one
+    /// with no object, is a bad file.
     pub fn resolve(l: *const Later, objects: []const ?Obj) error{BadFile}!void {
         for (l.list.items) |x| {
+            if (l.numbered) {
+                x.slot.set(l.objects.get(x.n) orelse return error.BadFile);
+                continue;
+            }
             if (x.n >= objects.len) return error.BadFile;
             x.slot.set(objects[x.n] orelse return error.BadFile);
         }
@@ -145,6 +156,9 @@ pub const WriteOptions = struct {
     /// not followed (objects that outlive the file, such as the items an
     /// action names: `binary.writeValueFile`).
     refs: ?*const RefIds = null,
+    /// Binary: what reading these objects kept (`ReadOptions.kept`),
+    /// written back with them.
+    kept: ?*const Kept = null,
 };
 
 /// References by ID, outside a tree: `idOf` gives an object's ID (null:
@@ -179,6 +193,11 @@ pub const ReadOptions = struct {
     /// Binary: where references written by ID are looked up; none: they
     /// are read as none.
     refs: ?*const RefIds = null,
+    /// Binary: where what this program does not know goes, to be written
+    /// back (`WriteOptions.kept`); none: it is passed over.
+    kept: ?*Kept = null,
+    /// The allocator `kept` grows by (an arena suits); null: the data's.
+    kept_al: ?Allocator = null,
 };
 
 /// Writes the objects reachable from `roots` (through `Ref`s) to `w`.
@@ -187,6 +206,8 @@ pub const ReadOptions = struct {
 pub const write = binary.write;
 pub const writeWith = binary.writeWith;
 pub const binary = @import("binary.zig");
+pub const kept = @import("kept.zig");
+pub const Kept = kept.Kept;
 
 /// The readable form: JSON.
 pub fn writeJson(r: *const Registry, al: Allocator, roots: []const Obj, w: *std.Io.Writer) WriteError!void {
@@ -202,6 +223,11 @@ pub fn gather(r: *const Registry, al: Allocator, roots: []const Obj, order: *std
 /// `gather`, stopping at objects saved in other files of the set
 /// (`outside`; the roots are always gathered).
 pub fn gatherWith(r: *const Registry, al: Allocator, roots: []const Obj, order: *std.ArrayList(Obj), index: *std.AutoHashMapUnmanaged(Obj, u32), outside: ?*const Outside) Allocator.Error!void {
+    return gatherKept(r, al, roots, order, index, outside, null);
+}
+
+/// `gatherWith`, through what was kept of the objects too.
+pub fn gatherKept(r: *const Registry, al: Allocator, roots: []const Obj, order: *std.ArrayList(Obj), index: *std.AutoHashMapUnmanaged(Obj, u32), outside: ?*const Outside, more: ?*const Kept) Allocator.Error!void {
     for (roots) |o| try reach(r, al, o, order, index);
     var i: usize = 0;
     while (i < order.items.len) : (i += 1) {
@@ -212,6 +238,11 @@ pub fn gatherWith(r: *const Registry, al: Allocator, roots: []const Obj, order: 
             index: *std.AutoHashMapUnmanaged(Obj, u32),
             outside: ?*const Outside,
             err: ?Allocator.Error = null,
+            fn ofKept(c: *@This(), x: *kept.Blob.Ref) void {
+                const to = x.slot.get() orelse return;
+                if (x.listed) if (c.outside) |os| if (!os.at.contains(to)) return;
+                c.f(to);
+            }
             fn f(c: *@This(), to: Obj) void {
                 if (c.err != null) return;
                 if (c.outside) |os| if (os.away(to, c.index)) return;
@@ -222,6 +253,7 @@ pub fn gatherWith(r: *const Registry, al: Allocator, roots: []const Obj, order: 
         };
         var c: C = .{ .al = al, .r = r, .order = order, .index = index, .outside = outside };
         r.eachSavedRef(order.items[i], &c, C.f);
+        if (more) |k| k.eachRef(order.items[i], &c, C.ofKept);
         if (c.err) |e| return e;
     }
 }
@@ -582,6 +614,10 @@ pub const Seen = struct {
     index: *std.AutoHashMapUnmanaged(Obj, u32),
     outside: ?*const Outside = null,
     refs: ?*const RefIds = null,
+    /// Binary: where what was kept goes (none: nothing was).
+    put: ?*binary.Put = null,
+    /// Binary: every reference as none (values compared, not written).
+    blank: bool = false,
 
     /// Object `o`'s number in the set, if it is saved in another file.
     pub fn elsewhere(x: Seen, o: Obj) ?u32 {
@@ -903,14 +939,19 @@ pub const Old = struct {
     fields: *const std.json.ObjectMap,
     /// Where what the upgrade keeps is made (the data allocator).
     data: Allocator,
+    /// The fields asked for: what the upgrade takes into the value is not
+    /// also kept as unknown (`ReadOptions.kept`).
+    taken: ?*std.StringHashMapUnmanaged(void) = null,
+    scratch: ?Allocator = null,
 
     pub fn get(o: *const Old, name: []const u8) ?std.json.Value {
+        if (o.taken) |t| t.put(o.scratch.?, name, {}) catch {};
         return o.fields.get(name);
     }
 
     /// Field `name` if the file held it as a string, copied into `data`.
     pub fn string(o: *const Old, name: []const u8) Allocator.Error!?[]const u8 {
-        const v = o.fields.get(name) orelse return null;
+        const v = o.get(name) orelse return null;
         return if (v == .string) try o.data.dupe(u8, v.string) else null;
     }
 };
