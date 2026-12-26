@@ -46,8 +46,9 @@
 //! a step makes, are recorded as it runs (`Ctx.get`). Object IDs are not
 //! dependency edges (references only).
 //!
-//! The `React` must not move after `attach` (the transaction layer holds a
-//! pointer to it).
+//! Two parts (Mnemopyx, 2026-12-26: "Engine is code that operates on
+//! context"): the definitions (`React`), one set for the program, and what
+//! is kept of the objects (`Context`), one for each document or copy.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -284,7 +285,7 @@ const DeferredOps = struct {
 /// One thread's share of a concurrent propagation, and what it leaves to
 /// apply after the rendezvous.
 pub const Worker = struct {
-    rt: *React,
+    cx: *Context,
     /// The place in order of the node being run.
     at: u32 = 0,
     runs: u64 = 0,
@@ -327,7 +328,7 @@ pub const SettlePolicy = struct {
 /// Given to derived functions and steps: reads (recorded as
 /// dependencies), and a step's writes.
 pub const Ctx = struct {
-    rt: *React,
+    cx: *Context,
     key: ?Key = null,
     track: bool = true,
     deps: ?*std.ArrayList(Key) = null,
@@ -348,7 +349,7 @@ pub const Ctx = struct {
         if (!c.is_effect) return error.NotWritable;
         var j = job;
         if (j.origin == 0) j.origin = @truncate(std.hash.Wyhash.hash(0, std.mem.asBytes(&c.key.?)));
-        try c.rt.txns.dispatch(j);
+        try c.cx.txns.dispatch(j);
     }
 
     /// The object being computed for.
@@ -371,14 +372,14 @@ pub const Ctx = struct {
     /// `C`'s field or derived value `name` of `obj`, up to date.
     pub fn get(c: *Ctx, obj: Obj, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
         const T = ValueOf(C, name);
-        const cid = c.rt.r.idOf(C) orelse return error.NoSuchType;
+        const cid = c.cx.rt.r.idOf(C) orelse return error.NoSuchType;
         if (comptime @hasField(C, name)) {
-            const p = c.rt.r.partAs(C, obj) orelse return error.NoSuchType;
+            const p = c.cx.rt.r.partAs(C, obj) orelse return error.NoSuchType;
             // A plain field (not reactive) is read as it is.
-            if (c.rt.findCell(cid, name)) |cell| try c.pull(.{ .obj = obj, .cell = cell });
+            if (c.cx.rt.findCell(cid, name)) |cell| try c.pull(.{ .obj = obj, .cell = cell });
             return @field(p, name);
         } else {
-            const key: Key = .{ .obj = obj, .cell = c.rt.findCell(cid, name) orelse return error.NoSuchField };
+            const key: Key = .{ .obj = obj, .cell = c.cx.rt.findCell(cid, name) orelse return error.NoSuchField };
             const p: *const T = @ptrCast(@alignCast((try c.pullDerived(key)).ptr));
             return p.*;
         }
@@ -387,46 +388,46 @@ pub const Ctx = struct {
     /// Field or derived value `name` of `obj`'s class or one above it, up
     /// to date: `get` for a class only the type table knows.
     pub fn read(c: *Ctx, obj: Obj, name: []const u8) anyerror!Value {
-        const rt = c.rt;
-        const f = rt.r.fieldOf(obj, name);
-        const cell = rt.cellNamed(obj, name, f) orelse {
+        const cx = c.cx;
+        const f = cx.rt.r.fieldOf(obj, name);
+        const cell = cx.cellNamed(obj, name, f) orelse {
             const at = f orelse return error.NoSuchField;
-            return rt.valueAt(at);
+            return cx.valueAt(at);
         };
         const key: Key = .{ .obj = obj, .cell = cell };
-        switch (rt.cells.items[cell].kind) {
+        switch (cx.rt.cells.items[cell].kind) {
             .state => {
                 try c.pull(key);
-                return rt.valueAt(f.?);
+                return cx.valueAt(f.?);
             },
-            .derived => return .{ .bytes = try c.pullDerived(key), .type = rt.cells.items[cell].type },
+            .derived => return .{ .bytes = try c.pullDerived(key), .type = cx.rt.cells.items[cell].type },
             .step, .effect => return error.NoSuchField,
         }
     }
 
     /// A `$state` field brought up to date, a dependency when tracking.
     fn pull(c: *Ctx, key: Key) anyerror!void {
-        const rt = c.rt;
+        const cx = c.cx;
         if (c.tracking()) try c.depend(key);
-        const n = rt.nodes.get(key) orelse return;
+        const n = cx.nodes.get(key) orelse return;
         if (n.dirty) {
             if (c.worker != null) return error.Conflict;
-            rt.ensure(key);
+            cx.ensure(key);
         }
         // Settling: a field whose step has run but not published yet (or
         // could not run) is not up to date.
-        if (rt.settling) if (n.dirty or rt.writerStaged(key)) return error.Conflict;
-        rt.unpoison(n);
+        if (cx.settling) if (n.dirty or cx.writerStaged(key)) return error.Conflict;
+        cx.unpoison(n);
     }
 
     /// The same for a derived value: its bytes.
     fn pullDerived(c: *Ctx, key: Key) anyerror![]align(16) const u8 {
-        const rt = c.rt;
+        const cx = c.cx;
         if (c.tracking()) try c.depend(key);
-        const n = if (c.worker != null) (rt.nodes.get(key) orelse return error.Conflict) else try rt.nodeOf(key);
+        const n = if (c.worker != null) (cx.nodes.get(key) orelse return error.Conflict) else try cx.nodeOf(key);
         if (c.worker != null and n.dirty) return error.Conflict;
-        if (!c.no_pull) rt.ensure(key);
-        if (rt.settling and n.dirty) return error.Conflict;
+        if (!c.no_pull) cx.ensure(key);
+        if (cx.settling and n.dirty) return error.Conflict;
         if (n.err) |e| return e;
         if (!n.ran) return if (c.no_pull) error.NotComputed else error.Cycle;
         return n.memo;
@@ -442,29 +443,29 @@ pub const Ctx = struct {
         const d = c.deps.?;
         for (d.items) |k| if (k.obj.eql(key.obj) and k.cell == key.cell) return;
         if (c.worker != null) {
-            if (c.rt.nodes.get(key) == null) return error.Conflict;
-        } else _ = try c.rt.nodeOf(key);
-        try d.append(c.rt.al, key);
+            if (c.cx.nodes.get(key) == null) return error.Conflict;
+        } else _ = try c.cx.nodeOf(key);
+        try d.append(c.cx.txns.al, key);
     }
 
     /// A step's write of a `$state` field of its own object, applied when
     /// the step returns (dropped if it fails).
     pub fn set(c: *Ctx, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) anyerror!void {
-        const cell = c.rt.findCell(c.rt.r.idOf(C) orelse return error.NoSuchType, name) orelse return error.NoSuchField;
+        const cell = c.cx.rt.findCell(c.cx.rt.r.idOf(C) orelse return error.NoSuchType, name) orelse return error.NoSuchField;
         try c.stage(cell, name, std.mem.asBytes(&value));
     }
 
     /// `set` for a class only the type table knows: `value` is of type
     /// `ty`, which must be the field's.
     pub fn write(c: *Ctx, name: []const u8, ty: TypeId, value: []const u8) anyerror!void {
-        const f = c.rt.r.fieldOf(c.self(), name) orelse return error.NoSuchField;
-        const cell = c.rt.cellNamed(c.self(), name, f) orelse return error.NotState;
-        if (f.type != ty or c.rt.cells.items[cell].size != value.len) return error.WrongType;
+        const f = c.cx.rt.r.fieldOf(c.self(), name) orelse return error.NoSuchField;
+        const cell = c.cx.cellNamed(c.self(), name, f) orelse return error.NotState;
+        if (f.type != ty or c.cx.rt.cells.items[cell].size != value.len) return error.WrongType;
         try c.stage(cell, name, value);
     }
 
     fn stage(c: *Ctx, cell: CellId, name: []const u8, value: []const u8) anyerror!void {
-        const rt = c.rt;
+        const cx = c.cx;
         const st = c.staged orelse return error.NotWritable;
         for (c.allowed) |a| {
             if (a == cell) break;
@@ -472,9 +473,9 @@ pub const Ctx = struct {
             if (model.checks) std.debug.panic("gom4z: step writes {s}, which it does not declare", .{name});
             return error.NotWritable;
         }
-        const b = try rt.al.dupe(u8, value);
-        errdefer rt.al.free(b);
-        try st.append(rt.al, .{ .cell = cell, .bytes = b });
+        const b = try cx.txns.al.dupe(u8, value);
+        errdefer cx.txns.al.free(b);
+        try st.append(cx.txns.al, .{ .cell = cell, .bytes = b });
     }
 };
 
@@ -562,10 +563,19 @@ const ObjInfo = struct {
     keys: std.ArrayList(CellId) = .empty,
 };
 
+/// The definitions: which fields are `$state`, which values are derived,
+/// the steps and effects, the settings and the background worker. One set
+/// for a program (Mnemopyx, 2026-12-26: "Engine is code that operates on
+/// context"): it knows nothing of any object. What the layer keeps of a
+/// host's objects is a `Context`, and any number of them share this.
+///
+/// Definitions are made before contexts on other threads use them, or
+/// while none does. A context takes in what was defined since at its next
+/// use (`Context.refresh`). It must not move once a context is made.
 pub const React = struct {
     r: *Registry,
+    /// What the definitions are kept in.
     al: Allocator,
-    txns: *Txns,
 
     cells: std.ArrayList(Cell) = .empty,
     names: std.AutoHashMapUnmanaged(struct { TypeId, u64 }, CellId) = .empty,
@@ -573,54 +583,16 @@ pub const React = struct {
     /// Step cells in class-level order (a step before those reading what
     /// it writes).
     step_order: std.ArrayList(CellId) = .empty,
-    nodes: std.AutoHashMapUnmanaged(Key, *Node) = .empty,
-    objects: std.AutoArrayHashMapUnmanaged(Obj, ObjInfo) = .empty,
-    clock: u64 = 0,
-    next_seq: u64 = 0,
-    problems: std.ArrayList(Problem) = .empty,
-    trace: std.ArrayList(TraceEntry) = .empty,
-    /// Count of computations (derived, steps, effects) run, for tests and
-    /// profiling.
-    runs: u64 = 0,
-    /// The nodes being computed, outermost first (to see what a loop runs
-    /// through).
-    stack: std.ArrayList(Key) = .empty,
+    /// How many effects were removed (`Context.refresh` looks for theirs).
+    removals: u32 = 0,
+
     /// Threads for propagation at a transaction's end (1: on the calling
     /// thread only). Independent parts of what is observed run on separate
     /// threads; the transaction's end waits for all of them (the
-    /// rendezvous). The allocator must then be thread-safe.
+    /// rendezvous). A context's allocator must then be thread-safe.
     threads: u16 = 1,
-    /// Parts run on separate threads at the last safepoint (introspection).
-    last_parts: usize = 0,
-
-    // Idle settling: dirty branches no subscriber observes, brought up to
-    // date on a low-priority thread while the host is idle.
-    settler: ?std.Thread = null,
-    io: ?std.Io = null,
-    lock: std.Io.Mutex = .init,
-    /// Set by any call on the host's side: the settler stops at the end
-    /// of the node it is on and starts no other until `idle`.
-    cancel: std.atomic.Value(bool) = .init(true),
-    stop: std.atomic.Value(bool) = .init(false),
-    wake: std.atomic.Value(u32) = .init(0),
-    /// The last `wake` the settler finished with.
-    done: std.atomic.Value(u32) = .init(0),
-    /// True while the settler computes (the host is paused): steps' writes
-    /// are staged, not applied.
-    settling: bool = false,
-    staged_results: std.ArrayList(StagedResult) = .empty,
-    /// Nodes the settler could not do this idle period.
-    settle_skip: std.AutoHashMapUnmanaged(*Node, void) = .empty,
-    /// Objects to settle first (`hint`), higher first.
-    hints: std.AutoHashMapUnmanaged(Obj, u32) = .empty,
-    /// Asked before each node: whether settling may go on (power, heat).
-    settle_policy: ?SettlePolicy = null,
-    /// Nodes per idle period (0: no limit).
-    settle_budget: u32 = 0,
-    /// Nodes settled in the background, all told.
-    settled_count: std.atomic.Value(u64) = .init(0),
-    /// Stands for "no object" in the keys of effects on the whole model.
-    root_byte: u8 = 0,
+    /// Idle settling's worker.
+    settler: Settler = .{},
 
     // Debugging aids (Mnemopyx, 2026-12-21: "any Zig runtime support we
     // can get for debugging").
@@ -641,37 +613,10 @@ pub const React = struct {
     /// directly (a snapshot, a writer not going through `get`) sees the
     /// pattern too, which is the point in a test and a surprise elsewhere.
     poison_dirty: bool = false,
-    /// Fields found written outside a transaction, all told.
-    outside_writes: usize = 0,
 
-    fn rootObj(rt: *React) Obj {
-        return .{ .ptr = &rt.root_byte, .type = .none };
-    }
-
-    /// Hooks into the transaction layer; `rt` must not move afterwards.
-    pub fn attach(rt: *React) Allocator.Error!void {
-        try rt.txns.addHook(.{ .ctx = rt, .begin = beginHook, .end = endHook });
-    }
-
-    fn beginHook(ctx: *anyopaque, _: *Txns) void {
-        const rt: *React = @ptrCast(@alignCast(ctx));
-        rt.quiet();
-    }
-
+    /// Every context over it is gone by now.
     pub fn deinit(rt: *React) void {
         rt.stopSettler();
-        for (rt.staged_results.items) |*x| freeStaged(rt.al, &x.writes);
-        rt.staged_results.deinit(rt.al);
-        rt.settle_skip.deinit(rt.al);
-        rt.hints.deinit(rt.al);
-        rt.txns.removeHook(rt);
-        var jd = rt.nodes.valueIterator();
-        while (jd.next()) |n| rt.dropJob(n.*);
-        var td = rt.nodes.valueIterator();
-        while (td.next()) |n| if (n.*.teardown) |t| {
-            n.*.teardown = null;
-            t.run(t.ctx);
-        };
         for (rt.cells.items) |c| {
             rt.al.free(c.reads);
             rt.al.free(c.via);
@@ -681,33 +626,9 @@ pub const React = struct {
         rt.names.deinit(rt.al);
         rt.offsets.deinit(rt.al);
         rt.step_order.deinit(rt.al);
-        var it = rt.nodes.valueIterator();
-        while (it.next()) |n| rt.freeNode(n.*);
-        rt.nodes.deinit(rt.al);
-        for (rt.objects.values()) |*o| o.keys.deinit(rt.al);
-        rt.objects.deinit(rt.al);
-        rt.problems.deinit(rt.al);
-        rt.trace.deinit(rt.al);
-        rt.stack.deinit(rt.al);
     }
 
-    fn freeNode(rt: *React, n: *Node) void {
-        n.deps.deinit(rt.al);
-        n.dyn.deinit(rt.al);
-        n.subs.deinit(rt.al);
-        if (n.memo.len > 0) rt.al.free(n.memo);
-        if (n.shadow.len > 0) rt.al.free(n.shadow);
-        if (n.stash.len > 0) rt.al.free(n.stash);
-        rt.al.destroy(n);
-    }
-
-    fn tick(rt: *React) u64 {
-        return @atomicRmw(u64, &rt.clock, .Add, 1, .monotonic) + 1;
-    }
-
-    fn now(rt: *const React) u64 {
-        return @atomicLoad(u64, &rt.clock, .monotonic);
-    }
+    // ------------------------------------------------------ registration
 
     // ------------------------------------------------------ registration
 
@@ -762,7 +683,7 @@ pub const React = struct {
             comptime std.debug.assert(@alignOf(T) <= 16);
             const W = struct {
                 fn compute(c: *Ctx, obj: Obj, out: []u8) anyerror!void {
-                    const p = c.rt.r.partAs(C, obj).?;
+                    const p = c.cx.rt.r.partAs(C, obj).?;
                     const v: T = if (comptime @typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?) == .error_union) try f(c, p) else f(c, p);
                     @memcpy(out, std.mem.asBytes(&v));
                 }
@@ -800,7 +721,6 @@ pub const React = struct {
     /// copied, as the type table keeps names. Nothing is taken in if
     /// something is refused.
     pub fn registerClass(rt: *React, class: TypeId, state: []const StateDef, derived: []const DerivedDef) Error!void {
-        rt.quiet();
         const inf = rt.r.get(class) orelse return error.NoSuchType;
         if (inf.type != .class) return error.NoSuchType;
         const own = rt.r.get(inf.type.class.part).?.type.@"struct".fields;
@@ -849,7 +769,6 @@ pub const React = struct {
     /// may be left empty. It runs when something it writes, or the step
     /// itself (`subscribeTo` its name), is observed.
     pub fn addStep(rt: *React, def: StepDef) Error!CellId {
-        rt.quiet();
         const inf = rt.r.get(def.on) orelse return error.NoSuchType;
         if (inf.type != .class) return error.NoSuchType;
         const reads = try rt.resolveNames(def.on, def.reads);
@@ -900,16 +819,16 @@ pub const React = struct {
         const J = Payload(@typeInfo(@TypeOf(d.prepare)).@"fn".return_type.?);
         const W = struct {
             fn prepare(c: *Ctx, obj: Obj) anyerror!*anyopaque {
-                const j = try c.rt.al.create(J);
-                errdefer c.rt.al.destroy(j);
-                j.* = try d.prepare(c, c.rt.r.partAs(C, obj).?);
+                const j = try c.cx.txns.al.create(J);
+                errdefer c.cx.txns.al.destroy(j);
+                j.* = try d.prepare(c, c.cx.rt.r.partAs(C, obj).?);
                 return j;
             }
             fn compute(data: *anyopaque) void {
                 d.compute(@as(*J, @ptrCast(@alignCast(data))));
             }
             fn commit(c: *Ctx, obj: Obj, data: *anyopaque) anyerror!void {
-                return d.commit(c, c.rt.r.partAs(C, obj).?, @as(*J, @ptrCast(@alignCast(data))));
+                return d.commit(c, c.cx.rt.r.partAs(C, obj).?, @as(*J, @ptrCast(@alignCast(data))));
             }
             fn free(al: Allocator, data: *anyopaque) void {
                 const j: *J = @ptrCast(@alignCast(data));
@@ -941,7 +860,7 @@ pub const React = struct {
         const has_run = comptime @hasField(S, "run");
         const W = struct {
             fn run(c: *Ctx, obj: Obj) anyerror!void {
-                if (comptime has_run) return spec.run(c, c.rt.r.partAs(C, obj).?);
+                if (comptime has_run) return spec.run(c, c.cx.rt.r.partAs(C, obj).?);
                 unreachable;
             }
         };
@@ -964,7 +883,6 @@ pub const React = struct {
             _ = rt.cells.pop();
             return e;
         };
-        for (rt.objects.keys()) |o| try rt.wireCell(o, id);
         return id;
     }
 
@@ -1025,763 +943,6 @@ pub const React = struct {
         rt.step_order = out;
     }
 
-    // ------------------------------------------------------------ nodes
-
-    fn nodeOf(rt: *React, key: Key) Allocator.Error!*Node {
-        if (rt.nodes.get(key)) |n| return n;
-        const n = try rt.al.create(Node);
-        errdefer rt.al.destroy(n);
-        const kind = rt.cells.items[key.cell].kind;
-        n.* = .{ .key = key, .seq = rt.next_seq, .dirty = kind != .state or rt.cells.items[key.cell].writer != null };
-        rt.next_seq += 1;
-        try rt.nodes.put(rt.al, key, n);
-        const g = try rt.objects.getOrPut(rt.al, key.obj);
-        if (!g.found_existing) {
-            g.value_ptr.* = .{ .seq = rt.next_seq };
-            rt.next_seq += 1;
-        }
-        try g.value_ptr.keys.append(rt.al, key.cell);
-        return n;
-    }
-
-    /// The object-level node for `C`'s `name` of `obj`.
-    pub fn keyOf(rt: *const React, obj: Obj, comptime C: type, comptime name: []const u8) ?Key {
-        const c = rt.findCell(rt.r.idOf(C) orelse return null, name) orelse return null;
-        return .{ .obj = obj, .cell = c };
-    }
-
-    /// Upstream of `key`: what it reads.
-    pub fn depsOf(rt: *const React, key: Key) []const Key {
-        const n = rt.nodes.get(key) orelse return &.{};
-        return n.deps.items;
-    }
-
-    /// Downstream of `key`: what reads it.
-    pub fn subsOf(rt: *const React, key: Key) []const Key {
-        const n = rt.nodes.get(key) orelse return &.{};
-        return n.subs.items;
-    }
-
-    pub fn isDirty(rt: *const React, key: Key) bool {
-        const n = rt.nodes.get(key) orelse return false;
-        return n.dirty;
-    }
-
-    fn removeKey(list: *std.ArrayList(Key), key: Key) void {
-        for (list.items, 0..) |k, i| if (k.obj.eql(key.obj) and k.cell == key.cell) {
-            _ = list.orderedRemove(i);
-            return;
-        };
-    }
-
-    fn hasKey(list: []const Key, key: Key) bool {
-        for (list) |k| if (k.obj.eql(key.obj) and k.cell == key.cell) return true;
-        return false;
-    }
-
-    /// `n`'s upstream set to `new` (taken), downstream lists kept in step.
-    fn setDeps(rt: *React, n: *Node, new: *std.ArrayList(Key)) Allocator.Error!void {
-        for (n.deps.items) |d| if (!hasKey(new.items, d)) {
-            if (rt.nodes.get(d)) |dn| removeKey(&dn.subs, n.key);
-        };
-        for (new.items) |d| if (!hasKey(n.deps.items, d)) {
-            const dn = try rt.nodeOf(d);
-            try dn.subs.append(rt.al, n.key);
-        };
-        n.deps.deinit(rt.al);
-        n.deps = new.*;
-        new.* = .empty;
-    }
-
-    /// A step's declared upstream for `obj`, plus what it read beyond.
-    fn staticDeps(rt: *React, n: *Node, out: *std.ArrayList(Key)) Allocator.Error!void {
-        try rt.declaredDeps(n, out);
-        for (n.dyn.items) |k| if (!hasKey(out.items, k)) try out.append(rt.al, k);
-    }
-
-    fn declaredDeps(rt: *React, n: *Node, out: *std.ArrayList(Key)) Allocator.Error!void {
-        const cell = rt.cells.items[n.key.cell];
-        for (cell.reads) |c| try out.append(rt.al, .{ .obj = n.key.obj, .cell = c });
-        var ts: std.ArrayList(Obj) = .empty;
-        defer ts.deinit(rt.al);
-        for (cell.via) |v| {
-            ts.clearRetainingCapacity();
-            try v.find(rt.r, n.key.obj, rt.al, &ts);
-            for (ts.items) |t| if (rt.r.isA(t.type, rt.cells.items[v.target].class)) {
-                const k: Key = .{ .obj = t, .cell = v.target };
-                if (!hasKey(out.items, k)) try out.append(rt.al, k);
-            };
-        }
-    }
-
-    fn wireStep(rt: *React, n: *Node) Allocator.Error!void {
-        var deps: std.ArrayList(Key) = .empty;
-        errdefer deps.deinit(rt.al);
-        try rt.staticDeps(n, &deps);
-        try rt.setDeps(n, &deps);
-    }
-
-    fn wireCell(rt: *React, obj: Obj, c: CellId) Allocator.Error!void {
-        const cell = rt.cells.items[c];
-        if (obj.eql(rt.rootObj()) or cell.class == .none or !rt.r.isA(obj.type, cell.class)) return;
-        switch (cell.kind) {
-            .step => {
-                const n = try rt.nodeOf(.{ .obj = obj, .cell = c });
-                try rt.wireStep(n);
-                for (cell.writes) |w| {
-                    const wn = try rt.nodeOf(.{ .obj = obj, .cell = w });
-                    wn.dirty = true;
-                    var d: std.ArrayList(Key) = .empty;
-                    errdefer d.deinit(rt.al);
-                    try d.append(rt.al, n.key);
-                    try rt.setDeps(wn, &d);
-                }
-            },
-            .effect => {
-                if (cell.class == .none or cell.removed) return;
-                const n = try rt.nodeOf(.{ .obj = obj, .cell = c });
-                try rt.wireStep(n);
-            },
-            else => {},
-        }
-    }
-
-    /// Takes in an object made before this layer saw it (objects made in a
-    /// transaction are taken in at its end).
-    pub fn track(rt: *React, obj: Obj) Allocator.Error!void {
-        rt.quiet();
-        const g = try rt.objects.getOrPut(rt.al, obj);
-        if (!g.found_existing) {
-            g.value_ptr.* = .{ .seq = rt.next_seq };
-            rt.next_seq += 1;
-        }
-        for (rt.cells.items, 0..) |_, i| try rt.wireCell(obj, @intCast(i));
-    }
-
-    fn untrack(rt: *React, obj: Obj) void {
-        const kv = rt.objects.fetchOrderedRemove(obj) orelse return;
-        var info = kv.value;
-        defer info.keys.deinit(rt.al);
-        for (info.keys.items) |c| {
-            const key: Key = .{ .obj = obj, .cell = c };
-            const n = (rt.nodes.fetchRemove(key) orelse continue).value;
-            if (n.teardown) |t| t.run(t.ctx);
-            rt.dropJob(n);
-            rt.dropStaged(n);
-            rt.markFrom(n);
-            for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| removeKey(&dn.subs, key);
-            for (n.subs.items) |s| if (rt.nodes.get(s)) |sn| {
-                removeKey(&sn.deps, key);
-                removeKey(&sn.dyn, key);
-            };
-            rt.freeNode(n);
-        }
-    }
-
-    // ------------------------------------------------------ propagation
-
-    /// Marks everything downstream of `n` dirty (push): nothing is
-    /// recomputed.
-    fn markFrom(rt: *React, n: *const Node) void {
-        var stack: std.ArrayList(Key) = .empty;
-        defer stack.deinit(rt.al);
-        stack.appendSlice(rt.al, n.subs.items) catch return rt.markAllSlow(n);
-        while (stack.pop()) |k| {
-            const sn = rt.nodes.get(k) orelse continue;
-            if (sn.dirty) continue;
-            sn.dirty = true;
-            stack.appendSlice(rt.al, sn.subs.items) catch return;
-        }
-    }
-
-    fn markAllSlow(rt: *React, n: *const Node) void {
-        for (n.subs.items) |k| if (rt.nodes.get(k)) |sn| {
-            if (!sn.dirty) {
-                sn.dirty = true;
-                rt.markAllSlow(sn);
-            }
-        };
-    }
-
-    fn changed(rt: *React, key: Key, w: ?*Worker) void {
-        const n = rt.nodes.get(key) orelse return;
-        n.changed_at = rt.tick();
-        // In a worker, downstream is dirty already (the push at the
-        // transaction's end marked it), and nodes downstream in its part
-        // come later in its order: nothing to mark.
-        if (w == null) rt.markFrom(n);
-    }
-
-    fn problem(rt: *React, key: Key, err: anyerror) void {
-        rt.problemIn(null, key, err);
-    }
-
-    fn problemIn(rt: *React, w: ?*Worker, key: Key, err: anyerror) void {
-        if (w) |wk| {
-            wk.problems.append(rt.al, .{ .order = wk.at, .p = .{ .key = key, .err = err } }) catch {};
-        } else rt.problems.append(rt.al, .{ .key = key, .err = err }) catch {};
-        rt.noteIn(w, if (err == error.Cycle) .cycle else .failed, key);
-    }
-
-    fn note(rt: *React, ev: Event, key: Key) void {
-        rt.noteIn(null, ev, key);
-    }
-
-    fn noteIn(rt: *React, w: ?*Worker, ev: Event, key: Key) void {
-        if (w) |wk| {
-            wk.trace.append(rt.al, .{ .order = wk.at, .e = .{ .event = ev, .key = key } }) catch {};
-        } else rt.trace.append(rt.al, .{ .event = ev, .key = key }) catch {};
-    }
-
-    /// The problem flagged on `key` since the last safepoint began, if any.
-    pub fn problemOf(rt: *const React, key: Key) ?anyerror {
-        for (rt.problems.items) |p| if (p.key.obj.eql(key.obj) and p.key.cell == key.cell) return p.err;
-        return null;
-    }
-
-    /// Brings `key` up to date (pull): what is dirty upstream first, then
-    /// it, only if something it read changed.
-    pub fn ensure(rt: *React, key: Key) void {
-        const n = rt.nodes.get(key) orelse return;
-        // A field whose writing step is running now: reached round a loop
-        // (dirty or not, as on the first run, before anything was marked).
-        const kc = rt.cells.items[key.cell];
-        if (kc.kind == .state) if (kc.writer) |wc| {
-            const wk: Key = .{ .obj = key.obj, .cell = wc };
-            if (rt.nodes.get(wk)) |wn| if (wn.computing) {
-                rt.closeLoop(wk, wn);
-                return;
-            };
-        };
-        if (!n.dirty) return;
-        if (n.computing) {
-            // A loop. Allowed only when every step on it opted in to
-            // iterative calculation: then this read sees the value from the
-            // last round, and the outer run goes round again.
-            rt.closeLoop(key, n);
-            return;
-        }
-        n.computing = true;
-        defer n.computing = false;
-        rt.stack.append(rt.al, key) catch {};
-        defer _ = rt.stack.pop();
-        const cell = rt.cells.items[key.cell];
-        switch (cell.kind) {
-            .state => {
-                if (cell.writer) |w| rt.ensure(.{ .obj = key.obj, .cell = w });
-                n.dirty = false;
-            },
-            .derived, .step => {
-                rt.pullOnce(n, cell);
-                if (!n.loop_hit) return;
-                const rounds = n.loop_rounds;
-                // Iterating: round again while the writes change.
-                var round: u16 = 1;
-                while (n.loop_hit and n.changed_last) : (round += 1) {
-                    if (round >= rounds) {
-                        rt.problem(key, error.NotConverging);
-                        break;
-                    }
-                    n.loop_hit = false;
-                    n.dirty = true;
-                    rt.markFrom(n);
-                    rt.pullOnce(n, cell);
-                }
-                n.loop_hit = false;
-                n.loop_rounds = 0;
-            },
-            .effect => {},
-        }
-    }
-
-    fn pullOnce(rt: *React, n: *Node, cell: Cell) void {
-        var any = !n.ran;
-        var i: usize = 0;
-        while (i < n.deps.items.len) : (i += 1) {
-            const d = n.deps.items[i];
-            rt.ensure(d);
-            if (rt.nodes.get(d)) |dn| if (dn.changed_at > n.verified_at) {
-                any = true;
-            };
-        }
-        if (!any) {
-            n.dirty = false;
-            n.changed_last = false;
-            n.verified_at = rt.now();
-            return;
-        }
-        _ = if (cell.kind == .derived) rt.runDerived(n, cell, null) else rt.runStep(n, cell, null);
-    }
-
-    /// A read reached `key` while it runs: a loop. Allowed when at least
-    /// one step on it can end the calculation (opted in with `.iterate`):
-    /// this read sees the last round's value and `key` goes round again
-    /// (in `ensure`) until nothing it writes changes. Otherwise a cycle.
-    fn closeLoop(rt: *React, key: Key, n: *Node) void {
-        const rounds = rt.loopRounds(key);
-        if (rounds == 0) return rt.problem(key, error.Cycle);
-        n.loop_hit = true;
-        n.loop_rounds = @max(n.loop_rounds, rounds);
-    }
-
-    /// The largest round limit among the steps on the loop from `key` to
-    /// the top of the pull stack; 0 if none of them opted in.
-    fn loopRounds(rt: *const React, key: Key) u16 {
-        var rounds: u16 = 0;
-        var i = rt.stack.items.len;
-        while (i > 0) {
-            i -= 1;
-            const k = rt.stack.items[i];
-            const c = rt.cells.items[k.cell];
-            if (c.kind == .step) rounds = @max(rounds, c.iterate_rounds);
-            if (k.obj.eql(key.obj) and k.cell == key.cell) return rounds;
-        }
-        return 0;
-    }
-
-    /// Runs a derived value; false if a worker must leave it to the serial
-    /// pass (it read something not yet up to date in its part).
-    fn runDerived(rt: *React, n: *Node, cell: Cell, w: ?*Worker) bool {
-        if (cell.call) |f| if (f.serial and (w != null or rt.settling)) return false;
-        const buf = rt.al.alignedAlloc(u8, memo_align, cell.size) catch {
-            rt.problemIn(w, n.key, error.OutOfMemory);
-            return true;
-        };
-        var deps: std.ArrayList(Key) = .empty;
-        defer deps.deinit(rt.al);
-        var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &deps, .worker = w };
-        const had_err = n.err != null;
-        const res = if (cell.call) |f| f.run(f.ctx, &ctx, n.key.obj, buf) else cell.compute.?(&ctx, n.key.obj, buf);
-        if (w != null or rt.settling) if (res) |_| {} else |e| if (e == error.Conflict) {
-            rt.al.free(buf);
-            return false;
-        };
-        if (w) |wk| wk.runs += 1 else rt.runs += 1;
-        if (w) |wk| {
-            wk.deps.append(rt.al, .{ .n = n, .deps = deps }) catch rt.problemIn(w, n.key, error.OutOfMemory);
-            deps = .empty;
-        } else rt.setDeps(n, &deps) catch |e| rt.problem(n.key, e);
-        n.dirty = false;
-        if (res) |_| {
-            n.err = null;
-            if (n.ran and !had_err and cell.eql(n.memo, buf)) {
-                rt.al.free(buf);
-                n.changed_last = false;
-                rt.noteIn(w, .cutoff, n.key);
-            } else {
-                if (n.memo.len > 0) rt.al.free(n.memo);
-                n.memo = buf;
-                n.changed_last = true;
-                n.changed_at = rt.tick();
-                rt.noteIn(w, .ran, n.key);
-            }
-        } else |e| {
-            rt.al.free(buf);
-            if (!had_err or n.err.? != e) n.changed_at = rt.tick();
-            n.err = e;
-            rt.problemIn(w, n.key, e);
-        }
-        n.ran = true;
-        n.verified_at = rt.now();
-        return true;
-    }
-
-    /// Runs a step (or, for a deferred step, starts its job); false as
-    /// `runDerived`.
-    fn runStep(rt: *React, n: *Node, cell: Cell, w: ?*Worker) bool {
-        if (cell.deferred != null) {
-            // Costly steps are never started by the settler.
-            if (rt.settling) return false;
-            return rt.startDeferred(n, cell, w);
-        }
-        if (cell.call) |f| if (f.serial and (w != null or rt.settling)) return false;
-        var staged: std.ArrayList(Staged) = .empty;
-        defer {
-            for (staged.items) |s| rt.al.free(s.bytes);
-            staged.deinit(rt.al);
-        }
-        var dyn: std.ArrayList(Key) = .empty;
-        defer dyn.deinit(rt.al);
-        var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &dyn, .staged = &staged, .allowed = cell.writes, .worker = w };
-        const res = if (cell.call) |f| f.run(f.ctx, &ctx, n.key.obj, &.{}) else cell.run.?(&ctx, n.key.obj);
-        if (w != null or rt.settling) if (res) |_| {} else |e| if (e == error.Conflict) return false;
-        if (w) |wk| wk.runs += 1 else rt.runs += 1;
-        rt.recordDyn(n, dyn.items, w);
-        n.dirty = false;
-        n.ran = true;
-        n.verified_at = rt.now();
-        if (res) |_| {
-            n.err = null;
-            rt.noteIn(w, .ran, n.key);
-            if (rt.settling) {
-                // Not written in place: kept for the next safepoint.
-                if (rt.anyDiffers(n.key.obj, staged.items)) {
-                    rt.staged_results.append(rt.al, .{ .n = n, .at = n.verified_at, .writes = staged }) catch return true;
-                    staged = .empty;
-                    n.staged = true;
-                }
-            } else {
-                n.changed_last = rt.anyDiffers(n.key.obj, staged.items);
-                rt.applyStaged(n.key.obj, staged.items, w);
-            }
-        } else |e| {
-            n.err = e;
-            rt.problemIn(w, n.key, e);
-        }
-        return true;
-    }
-
-    /// Reads beyond a step's declaration become dependencies too.
-    fn recordDyn(rt: *React, n: *Node, was_read: []const Key, w: ?*Worker) void {
-        var declared: std.ArrayList(Key) = .empty;
-        defer declared.deinit(rt.al);
-        rt.declaredDeps(n, &declared) catch {};
-        var extra: std.ArrayList(Key) = .empty;
-        for (was_read) |k| if (!hasKey(declared.items, k)) {
-            extra.append(rt.al, k) catch {};
-        };
-        n.dyn.deinit(rt.al);
-        n.dyn = extra;
-        if (w) |wk| {
-            wk.rewire.append(rt.al, n) catch rt.problemIn(w, n.key, error.OutOfMemory);
-        } else rt.wireStep(n) catch |e| rt.problem(n.key, e);
-    }
-
-    fn applyStaged(rt: *React, obj: Obj, staged: []const Staged, w: ?*Worker) void {
-        for (staged) |s| {
-            const wc = rt.cells.items[s.cell];
-            const part = rt.r.part(obj, wc.class) orelse continue;
-            const field = part[wc.offset..][0..wc.size];
-            const key: Key = .{ .obj = obj, .cell = s.cell };
-            const wn = rt.nodes.get(key);
-            if (wn) |n| rt.unpoison(n);
-            if (wc.eql(field, s.bytes)) {
-                rt.noteIn(w, .cutoff, key);
-                continue;
-            }
-            @memcpy(field, s.bytes);
-            if (wn) |n| if (n.shadow.len == field.len) @memcpy(n.shadow, field);
-            rt.noteIn(w, .wrote, key);
-            rt.changed(key, w);
-        }
-    }
-
-    // ------------------------------------------------------- public API
-
-    /// `C`'s field or derived value `name` of `obj`, up to date (a pull).
-    pub fn get(rt: *React, obj: Obj, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
-        rt.quiet();
-        var c: Ctx = .{ .rt = rt };
-        return c.get(obj, C, name);
-    }
-
-    /// `get` by name alone, for a class only the type table knows.
-    pub fn read(rt: *React, obj: Obj, name: []const u8) anyerror!Value {
-        rt.quiet();
-        var c: Ctx = .{ .rt = rt };
-        return c.read(obj, name);
-    }
-
-    /// The value a derived value had when it could last be worked out, as it
-    /// is, not brought up to date: what to show while `read` gives an error.
-    /// Null: it never could be.
-    pub fn last(rt: *const React, obj: Obj, name: []const u8) ?Value {
-        const id = rt.findCell(obj.type, name) orelse return null;
-        const cell = rt.cells.items[id];
-        const n = rt.nodes.get(.{ .obj = obj, .cell = id }) orelse return null;
-        if (cell.kind != .derived or !n.ran or (n.memo.len == 0 and cell.size > 0)) return null;
-        return .{ .bytes = n.memo, .type = cell.type };
-    }
-
-    /// The cell `name` of `obj`, `f` being the field of that name if there
-    /// is one: null when that field is no `$state`, also when it hides one
-    /// of a class above.
-    fn cellNamed(rt: *const React, obj: Obj, name: []const u8, f: ?model.FieldAt) ?CellId {
-        const id = rt.findCell(obj.type, name) orelse return null;
-        const at = f orelse return id;
-        const c = rt.cells.items[id];
-        if (c.kind != .state) return null;
-        return if (@intFromPtr(rt.r.part(obj, c.class).?.ptr) + c.offset == @intFromPtr(at.ptr)) id else null;
-    }
-
-    fn valueAt(rt: *const React, at: model.FieldAt) Value {
-        const p: [*]const u8 = @ptrCast(at.ptr);
-        return .{ .bytes = p[0..rt.r.get(at.type).?.size], .type = at.type };
-    }
-
-    /// `set` by name: `value` is of type `ty`, which must be the field's.
-    pub fn write(rt: *React, obj: Obj, name: []const u8, ty: TypeId, value: []const u8) Error!void {
-        if (!rt.txns.isOpen()) return error.NotInTransaction;
-        const f = rt.r.fieldOf(obj, name) orelse return error.NoSuchField;
-        const c = rt.cells.items[rt.cellNamed(obj, name, f) orelse return error.NotState];
-        if (c.writer != null) return error.WrittenByStep;
-        if (f.type != ty or value.len != c.size) return error.WrongType;
-        if (c.param) |p| if (!p.allows(value)) return error.OutOfRange;
-        const to = rt.r.part(obj, c.class).?[c.offset..][0..c.size];
-        // The value it has: nothing to follow.
-        if (std.mem.eql(u8, to, value)) return;
-        @memcpy(to, value);
-        try rt.wroteNow(obj, c);
-    }
-
-    /// `write` of a `$state` field that is a reference.
-    pub fn writeRef(rt: *React, obj: Obj, name: []const u8, to: ?Obj) Error!void {
-        if (!rt.txns.isOpen()) return error.NotInTransaction;
-        const f = rt.r.fieldOf(obj, name) orelse return error.NoSuchField;
-        const target = switch (rt.r.get(f.type).?.type) {
-            .ref => |t| t,
-            else => return error.WrongType,
-        };
-        if (to) |o| if (target != .none and !rt.r.isA(o.type, target)) return error.WrongType;
-        const c = rt.cells.items[rt.cellNamed(obj, name, f) orelse return error.NotState];
-        if (c.writer != null) return error.WrittenByStep;
-        try rt.txns.setRef(obj, @ptrCast(@alignCast(f.ptr)), to);
-        try rt.wroteNow(obj, c);
-    }
-
-    /// Logs a write, and marks what is downstream at once, so that a read
-    /// later in the same transaction sees it.
-    fn wroteNow(rt: *React, obj: Obj, c: Cell) Error!void {
-        try rt.txns.wrote(obj, c.class, c.offset, c.size);
-        const key: Key = .{ .obj = obj, .cell = rt.offsets.get(.{ c.class, c.offset }) orelse return };
-        const n = rt.nodes.get(key) orelse return;
-        n.marked += 1;
-        rt.changed(key, null);
-    }
-
-    /// `subscribe` by name; a step's name keeps the step itself run.
-    pub fn subscribeTo(rt: *React, obj: Obj, name: []const u8) Error!Sub {
-        rt.quiet();
-        return rt.observe(.{ .obj = obj, .cell = rt.findCell(obj.type, name) orelse return error.NoSuchField });
-    }
-
-    fn observe(rt: *React, key: Key) Allocator.Error!Sub {
-        (try rt.nodeOf(key)).subscribers += 1;
-        return .{ .key = key };
-    }
-
-    /// An action's write of a `$state` field (inside a transaction),
-    /// within its limits if it is a parameter.
-    pub fn set(rt: *React, obj: Obj, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) Error!void {
-        if (!rt.txns.isOpen()) return error.NotInTransaction;
-        if (rt.findCell(rt.r.idOf(C) orelse return error.NoSuchType, name)) |c| {
-            if (rt.cells.items[c].writer != null) return error.WrittenByStep;
-            if (rt.cells.items[c].param) |p| if (!p.allows(std.mem.asBytes(&value))) return error.OutOfRange;
-        }
-        try rt.txns.set(obj, C, name, value);
-        const n = rt.nodes.get(rt.keyOf(obj, C, name) orelse return) orelse return;
-        n.marked += 1;
-        rt.changed(n.key, null);
-    }
-
-    /// Keeps `C`'s `name` of `obj` observed: it is brought up to date at
-    /// each transaction's end.
-    pub fn subscribe(rt: *React, obj: Obj, comptime C: type, comptime name: []const u8) Error!Sub {
-        rt.quiet();
-        return rt.observe(rt.keyOf(obj, C, name) orelse return error.NoSuchField);
-    }
-
-    pub fn unsubscribe(rt: *React, s: Sub) void {
-        rt.quiet();
-        const n = rt.nodes.get(s.key) orelse return;
-        n.subscribers -|= 1;
-    }
-
-    fn endHook(ctx: *anyopaque, _: *Txns, rec: *const txn.Record) anyerror!void {
-        const rt: *React = @ptrCast(@alignCast(ctx));
-        try rt.safepoint(rec);
-    }
-
-    /// The transaction's end: structure, then push, then observed pulls.
-    fn safepoint(rt: *React, rec: *const txn.Record) !void {
-        rt.trace.clearRetainingCapacity();
-        rt.problems.clearRetainingCapacity();
-        rt.unpoisonAll();
-        if (rt.check_writes) try rt.checkOutsideWrites(rec);
-        rt.publishStaged();
-        for (rec.changes) |c| switch (c) {
-            .created => |o| try rt.track(o),
-            .ref => |x| try rt.rewire(x.holder),
-            .refs => |o| try rt.rewire(o),
-            .destroyed => |o| rt.untrack(o),
-        };
-        for (rec.writes) |w| {
-            const c = rt.offsets.get(.{ w.class, w.offset }) orelse continue;
-            const key: Key = .{ .obj = w.obj, .cell = c };
-            if (rt.nodes.get(key) == null) continue;
-            rt.note(.wrote, key);
-            const n = rt.nodes.get(key).?;
-            if (n.marked > 0) n.marked -= 1 else rt.changed(key, null);
-        }
-        try rt.runEffects(.pre);
-        try rt.pullObserved();
-        try rt.runEffects(.post);
-        if (rt.check_writes) try rt.takeShadows();
-        if (rt.poison_dirty and rt.settler == null) try rt.poisonDirty();
-    }
-
-    // --------------------------------------------------- debugging aids
-
-    /// A `$state` node's field bytes; null if the object no longer has it.
-    fn fieldOf(rt: *const React, n: *const Node) ?[]u8 {
-        const c = rt.cells.items[n.key.cell];
-        if (c.kind != .state or n.key.obj.type == .none) return null;
-        const part = rt.r.part(n.key.obj, c.class) orelse return null;
-        return part[c.offset..][0..c.size];
-    }
-
-    const poison_byte: u8 = 0xaa;
-
-    /// Puts a poisoned field's real bytes back.
-    fn unpoison(rt: *React, n: *Node) void {
-        if (n.stash.len == 0) return;
-        if (rt.fieldOf(n)) |f| {
-            std.valgrind.memcheck.makeMemDefined(f);
-            if (std.mem.allEqual(u8, f, poison_byte)) @memcpy(f, n.stash);
-        }
-        rt.al.free(n.stash);
-        n.stash = &.{};
-    }
-
-    fn unpoisonAll(rt: *React) void {
-        var it = rt.nodes.valueIterator();
-        while (it.next()) |n| rt.unpoison(n.*);
-    }
-
-    /// Fills every dirty step output with the poison pattern (its bytes
-    /// kept aside).
-    fn poisonDirty(rt: *React) Allocator.Error!void {
-        var it = rt.nodes.valueIterator();
-        while (it.next()) |np| {
-            const n = np.*;
-            if (!n.dirty or n.stash.len != 0 or n.job != null or n.staged) continue;
-            if (rt.cells.items[n.key.cell].writer == null) continue;
-            const f = rt.fieldOf(n) orelse continue;
-            n.stash = try rt.al.dupe(u8, f);
-            @memset(f, poison_byte);
-            std.valgrind.memcheck.makeMemUndefined(f);
-        }
-    }
-
-    /// Every `$state` field's bytes, as this safepoint leaves them.
-    fn takeShadows(rt: *React) Allocator.Error!void {
-        var it = rt.nodes.valueIterator();
-        while (it.next()) |np| {
-            const n = np.*;
-            const f = rt.fieldOf(n) orelse continue;
-            if (n.shadow.len != f.len) {
-                if (n.shadow.len > 0) rt.al.free(n.shadow);
-                n.shadow = &.{};
-                n.shadow = try rt.al.dupe(u8, f);
-            } else @memcpy(n.shadow, f);
-        }
-    }
-
-    /// A `$state` field written on purpose without propagating (what reads
-    /// it is not marked): the write outside a transaction `check_writes`
-    /// would otherwise report. For a host recording a value its steps
-    /// already took into account.
-    pub fn setQuiet(rt: *React, obj: Obj, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) void {
-        const p = rt.r.partAs(C, obj) orelse @panic("gom4z: setQuiet on an object that is not a " ++ @typeName(C));
-        @field(p, name) = value;
-        const cid = rt.r.idOf(C) orelse return;
-        const cell = rt.findCell(cid, name) orelse return;
-        const n = rt.nodes.get(.{ .obj = obj, .cell = cell }) orelse return;
-        if (n.shadow.len == @sizeOf(@FieldType(C, name))) @memcpy(n.shadow, std.mem.asBytes(&@field(p, name)));
-    }
-
-    /// `$state` fields changed since the last safepoint with no write
-    /// logged: problems, and logged.
-    fn checkOutsideWrites(rt: *React, rec: *const txn.Record) Allocator.Error!void {
-        var logged: std.AutoHashMapUnmanaged(Key, void) = .empty;
-        defer logged.deinit(rt.al);
-        for (rec.writes) |w| {
-            const c = rt.offsets.get(.{ w.class, w.offset }) orelse continue;
-            try logged.put(rt.al, .{ .obj = w.obj, .cell = c }, {});
-        }
-        var destroyed: std.AutoHashMapUnmanaged(Obj, void) = .empty;
-        defer destroyed.deinit(rt.al);
-        for (rec.changes) |c| switch (c) {
-            .destroyed => |o| try destroyed.put(rt.al, o, {}),
-            else => {},
-        };
-        var it = rt.nodes.valueIterator();
-        while (it.next()) |np| {
-            const n = np.*;
-            if (n.shadow.len == 0 or logged.contains(n.key) or destroyed.contains(n.key.obj)) continue;
-            const f = rt.fieldOf(n) orelse continue;
-            if (std.mem.eql(u8, f, n.shadow)) continue;
-            rt.outside_writes += 1;
-            rt.problem(n.key, error.WrittenOutsideTransaction);
-            var b: [160]u8 = undefined;
-            std.log.scoped(.gom).warn("$state {s} changed outside a transaction (not propagated): write it with Txns.set", .{rt.cellName(n.key, &b)});
-            // Reported only: a debug check never changes what runs (a
-            // release build would not see it either).
-            @memcpy(n.shadow, f);
-        }
-    }
-
-    /// The dirty effects of one kind, in creation order: each runs (its
-    /// last teardown first) if something it read changed.
-    fn runEffects(rt: *React, when: When) Allocator.Error!void {
-        var due: std.ArrayList(*Node) = .empty;
-        defer due.deinit(rt.al);
-        var it = rt.nodes.valueIterator();
-        while (it.next()) |np| {
-            const n = np.*;
-            const cell = rt.cells.items[n.key.cell];
-            if (cell.kind == .effect and cell.when == when and !cell.removed and n.dirty) try due.append(rt.al, n);
-        }
-        std.mem.sort(*Node, due.items, {}, lessSeq);
-        for (due.items) |n| {
-            const cell = rt.cells.items[n.key.cell];
-            var any = !n.ran;
-            for (n.deps.items) |d| {
-                if (when == .post) rt.ensure(d);
-                if (rt.nodes.get(d)) |dn| if (dn.changed_at > n.verified_at) {
-                    any = true;
-                };
-            }
-            if (any) rt.runEffect(n, cell, when == .pre) else {
-                n.dirty = false;
-                n.verified_at = rt.now();
-            }
-        }
-    }
-
-    fn runEffect(rt: *React, n: *Node, cell: Cell, pre: bool) void {
-        if (n.teardown) |t| {
-            n.teardown = null;
-            t.run(t.ctx);
-        }
-        rt.runs += 1;
-        var dyn: std.ArrayList(Key) = .empty;
-        defer dyn.deinit(rt.al);
-        var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &dyn, .no_pull = pre, .is_effect = true };
-        const res = cell.effect.?(&ctx, n.key.obj);
-        var declared: std.ArrayList(Key) = .empty;
-        defer declared.deinit(rt.al);
-        rt.declaredDeps(n, &declared) catch {};
-        var extra: std.ArrayList(Key) = .empty;
-        for (dyn.items) |k| if (!hasKey(declared.items, k)) {
-            extra.append(rt.al, k) catch {};
-        };
-        n.dyn.deinit(rt.al);
-        n.dyn = extra;
-        rt.wireStep(n) catch |e| rt.problem(n.key, e);
-        n.dirty = false;
-        n.ran = true;
-        n.verified_at = rt.now();
-        if (res) |td| {
-            n.err = null;
-            n.teardown = td;
-            rt.note(.effect, n.key);
-        } else |e| {
-            n.err = e;
-            rt.problem(n.key, e);
-        }
-    }
-
     /// Registers an effect: `spec` is `.{ .name, .on = C, .when = .post,
     /// .reads, .via, .run = fn (*Ctx, *C) anyerror!?Teardown }`; without
     /// `.on`, one effect for the whole model, `run = fn (*Ctx)
@@ -1803,18 +964,12 @@ pub const React = struct {
         };
         const W = struct {
             fn run(c: *Ctx, obj: Obj) anyerror!?Teardown {
-                if (comptime has_on) return spec.run(c, c.rt.r.partAs(spec.on, obj).?);
+                if (comptime has_on) return spec.run(c, c.cx.rt.r.partAs(spec.on, obj).?);
                 return spec.run(c);
             }
         };
         const when: When = if (comptime @hasField(S, "when")) spec.when else .post;
-        const id = try rt.addCell(.{ .kind = .effect, .class = cid, .name = spec.name, .reads = reads, .via = via, .writes = try rt.al.alloc(CellId, 0), .when = when, .effect = W.run });
-        if (has_on) {
-            for (rt.objects.keys()) |o| try rt.wireCell(o, id);
-        } else {
-            _ = try rt.nodeOf(.{ .obj = rt.rootObj(), .cell = id });
-        }
-        return id;
+        return rt.addCell(.{ .kind = .effect, .class = cid, .name = spec.name, .reads = reads, .via = via, .writes = try rt.al.alloc(CellId, 0), .when = when, .effect = W.run });
     }
 
     fn resolveAny(rt: *React, cid: TypeId, names: []const []const u8) Error![]CellId {
@@ -1824,35 +979,1023 @@ pub const React = struct {
         return out;
     }
 
-    /// Removes an effect: each object's teardown runs, it never runs again.
+    /// The class-level step order, by name.
+    pub fn stepNames(rt: *const React, out: [][]const u8) [][]const u8 {
+        const n = @min(out.len, rt.step_order.items.len);
+        for (rt.step_order.items[0..n], 0..) |c, i| out[i] = rt.cells.items[c].name;
+        return out[0..n];
+    }
+
+    /// Removes an effect: it never runs again, and each context runs its
+    /// objects' teardowns when it next takes in the definitions.
     pub fn removeEffect(rt: *React, id: CellId) void {
-        rt.quiet();
         rt.cells.items[id].removed = true;
-        var keys: std.ArrayList(Key) = .empty;
-        defer keys.deinit(rt.al);
-        var it = rt.nodes.keyIterator();
-        while (it.next()) |k| if (k.cell == id) keys.append(rt.al, k.*) catch {};
-        for (keys.items) |k| {
-            const n = (rt.nodes.fetchRemove(k) orelse continue).value;
+        rt.removals += 1;
+    }
+
+    // ------------------------------------------------------ idle settling
+
+    /// Starts the settler thread (lowest priority is the host's to set, as
+    /// the platform allows).
+    pub fn startSettler(rt: *React, io: std.Io) std.Thread.SpawnError!void {
+        const s = &rt.settler;
+        if (s.thread != null) return;
+        s.io = io;
+        s.stop.store(false, .release);
+        // The generation the thread starts from is taken here, so an `idle`
+        // right after this is not missed.
+        s.thread = try std.Thread.spawn(.{}, Settler.main, .{ s, s.wake.load(.acquire) });
+    }
+
+    pub fn stopSettler(rt: *React) void {
+        const s = &rt.settler;
+        const t = s.thread orelse return;
+        s.stop.store(true, .release);
+        _ = s.wake.fetchAdd(1, .acq_rel);
+        s.io.?.futexWake(u32, &s.wake.raw, 1);
+        t.join();
+        s.thread = null;
+        s.of.store(null, .release);
+    }
+};
+
+/// The worker of idle settling: dirty branches no subscriber observes,
+/// brought up to date on a low-priority thread while a host is idle. One
+/// for the program, on one context at a time: the last to say it is idle.
+pub const Settler = struct {
+    thread: ?std.Thread = null,
+    io: ?std.Io = null,
+    /// The context it works on; null: none. Changed only with `lock` held.
+    of: std.atomic.Value(?*Context) = .init(null),
+    /// Held while it computes a node.
+    lock: std.Io.Mutex = .init,
+    /// Hosts waiting for `lock`: it starts no other node until they had it.
+    waiting: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    wake: std.atomic.Value(u32) = .init(0),
+    /// The last `wake` it finished with.
+    done: std.atomic.Value(u32) = .init(0),
+    /// Asked before each node: whether settling may go on (power, heat).
+    policy: ?SettlePolicy = null,
+    /// Nodes per idle period (0: no limit).
+    budget: u32 = 0,
+
+    /// Puts it on `to`, off `from` (null: whatever it was on), between two
+    /// nodes.
+    fn put(s: *Settler, from: ?*Context, to: ?*Context) void {
+        const io = s.io.?;
+        _ = s.waiting.fetchAdd(1, .acq_rel);
+        s.lock.lockUncancelable(io);
+        if (from == null or s.of.load(.acquire) == from) s.of.store(to, .release);
+        s.lock.unlock(io);
+        _ = s.waiting.fetchSub(1, .acq_rel);
+    }
+
+    fn main(s: *Settler, start: u32) void {
+        const io = s.io.?;
+        var seen: u32 = start;
+        while (true) {
+            io.futexWaitUncancelable(u32, &s.wake.raw, seen);
+            seen = s.wake.load(.acquire);
+            var budget = s.budget;
+            while (!s.stop.load(.acquire)) {
+                if (s.waiting.load(.acquire) != 0) {
+                    std.Thread.yield() catch {};
+                    continue;
+                }
+                if (s.policy) |p| if (!p.allow(p.ctx)) break;
+                if (s.budget != 0) {
+                    if (budget == 0) break;
+                    budget -= 1;
+                }
+                s.lock.lockUncancelable(io);
+                defer s.lock.unlock(io);
+                const cx = s.of.load(.acquire) orelse break;
+                if (!cx.settleOne()) break;
+            }
+            s.done.store(seen, .release);
+            if (s.stop.load(.acquire)) return;
+        }
+    }
+};
+
+/// How much was done, for tests and profiling.
+pub const Counts = struct {
+    /// Computations (derived values, steps, effects) run.
+    runs: u64 = 0,
+    /// Parts run on separate threads at the last safepoint.
+    parts: usize = 0,
+    /// Nodes settled in the background.
+    settled: u64 = 0,
+    /// Fields found written outside a transaction.
+    outside_writes: usize = 0,
+};
+
+/// What the layer keeps of one set of objects (a document's, a
+/// background job's copy's): its transactions, which cell reads which,
+/// what is dirty and what is observed. The functions here are the engine's,
+/// working on the context they are given; what they do with a class is
+/// in the definitions (`rt`), which contexts share and none changes.
+///
+/// One thread at a time uses a context; different contexts over the same
+/// definitions may be used on different threads.
+pub const Context = struct {
+    /// The definitions.
+    rt: *React,
+    txns: Txns,
+
+    nodes: std.AutoHashMapUnmanaged(Key, *Node) = .empty,
+    objects: std.AutoArrayHashMapUnmanaged(Obj, ObjInfo) = .empty,
+    clock: u64 = 0,
+    next_seq: u64 = 0,
+    /// How many of the definitions' cells, and of the effects removed, it
+    /// has taken in (`refresh`).
+    cells_taken: u32 = 0,
+    removals_taken: u32 = 0,
+    /// What the settler left to publish, the nodes it could not do this
+    /// idle period, and the objects to settle first (`hint`).
+    staged_results: std.ArrayList(StagedResult) = .empty,
+    settle_skip: std.AutoHashMapUnmanaged(*Node, void) = .empty,
+    hints: std.AutoHashMapUnmanaged(Obj, u32) = .empty,
+
+    // One update's: started over at each safepoint.
+    problems: std.ArrayList(Problem) = .empty,
+    trace: std.ArrayList(TraceEntry) = .empty,
+    /// The nodes being computed, outermost first (to see what a loop runs
+    /// through).
+    stack: std.ArrayList(Key) = .empty,
+    /// True while the settler computes (the host is paused): steps' writes
+    /// are staged, not applied.
+    settling: bool = false,
+
+    counts: Counts = .{},
+
+    /// The layer's hook into transactions, and rules with it alone. A host
+    /// with hooks of its own, or other limits, gives rules holding it.
+    pub const hook: txn.Hook = .{ .begin = beginHook, .end = endHook };
+    pub const rules: txn.Rules = .{ .hooks = &.{hook} };
+
+    /// Stands for "no object" in the keys of effects on the whole model.
+    var root_byte: u8 = 0;
+
+    /// A context over `rt`'s definitions, what it holds kept in `al`.
+    pub fn init(rt: *React, al: Allocator) Context {
+        return .{ .rt = rt, .txns = .{ .r = rt.r, .al = al, .rules = &rules } };
+    }
+
+    pub fn deinit(cx: *Context) void {
+        const al = cx.txns.al;
+        cx.quiet();
+        for (cx.staged_results.items) |*x| freeStaged(al, &x.writes);
+        cx.staged_results.deinit(al);
+        cx.settle_skip.deinit(al);
+        cx.hints.deinit(al);
+        var jd = cx.nodes.valueIterator();
+        while (jd.next()) |n| cx.dropJob(n.*);
+        var td = cx.nodes.valueIterator();
+        while (td.next()) |n| if (n.*.teardown) |t| {
+            n.*.teardown = null;
+            t.run(t.ctx);
+        };
+        var it = cx.nodes.valueIterator();
+        while (it.next()) |n| cx.freeNode(n.*);
+        cx.nodes.deinit(al);
+        for (cx.objects.values()) |*o| o.keys.deinit(al);
+        cx.objects.deinit(al);
+        cx.problems.deinit(al);
+        cx.trace.deinit(al);
+        cx.stack.deinit(al);
+        cx.txns.deinit();
+    }
+
+    fn beginHook(t: *Txns) void {
+        const cx: *Context = @alignCast(@fieldParentPtr("txns", t));
+        cx.quiet();
+    }
+
+    fn endHook(t: *Txns, rec: *const txn.Record) anyerror!void {
+        const cx: *Context = @alignCast(@fieldParentPtr("txns", t));
+        try cx.safepoint(rec);
+    }
+
+    /// Takes in what was defined, and lets go the effects removed, since
+    /// it last did. Done by itself at each transaction's end and wherever
+    /// objects are taken in, read or subscribed to.
+    pub fn refresh(cx: *Context) Allocator.Error!void {
+        cx.quiet();
+        const cells = cx.rt.cells.items;
+        while (cx.cells_taken < cells.len) : (cx.cells_taken += 1) {
+            const id = cx.cells_taken;
+            if (cells[id].kind == .effect and cells[id].class == .none) {
+                if (!cells[id].removed) _ = try cx.nodeOf(.{ .obj = rootObj(), .cell = id });
+            } else for (cx.objects.keys()) |o| try cx.wireCell(o, id);
+        }
+        if (cx.removals_taken != cx.rt.removals) try cx.dropRemoved();
+    }
+
+    fn dropRemoved(cx: *Context) Allocator.Error!void {
+        const al = cx.txns.al;
+        var gone: std.ArrayList(Key) = .empty;
+        defer gone.deinit(al);
+        var it = cx.nodes.keyIterator();
+        while (it.next()) |k| if (cx.rt.cells.items[k.cell].removed) try gone.append(al, k.*);
+        for (gone.items) |k| {
+            const n = (cx.nodes.fetchRemove(k) orelse continue).value;
             if (n.teardown) |t| t.run(t.ctx);
-            for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| removeKey(&dn.subs, k);
-            if (rt.objects.getPtr(k.obj)) |info| {
-                for (info.keys.items, 0..) |c, i| if (c == id) {
+            for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| removeKey(&dn.subs, k);
+            if (cx.objects.getPtr(k.obj)) |info| {
+                for (info.keys.items, 0..) |c, i| if (c == k.cell) {
                     _ = info.keys.swapRemove(i);
                     break;
                 };
             }
-            rt.freeNode(n);
+            cx.freeNode(n);
+        }
+        cx.removals_taken = cx.rt.removals;
+    }
+
+    fn rootObj() Obj {
+        return .{ .ptr = &root_byte, .type = .none };
+    }
+
+    fn freeNode(cx: *Context, n: *Node) void {
+        n.deps.deinit(cx.txns.al);
+        n.dyn.deinit(cx.txns.al);
+        n.subs.deinit(cx.txns.al);
+        if (n.memo.len > 0) cx.txns.al.free(n.memo);
+        if (n.shadow.len > 0) cx.txns.al.free(n.shadow);
+        if (n.stash.len > 0) cx.txns.al.free(n.stash);
+        cx.txns.al.destroy(n);
+    }
+
+    fn tick(cx: *Context) u64 {
+        return @atomicRmw(u64, &cx.clock, .Add, 1, .monotonic) + 1;
+    }
+
+    fn now(cx: *const Context) u64 {
+        return @atomicLoad(u64, &cx.clock, .monotonic);
+    }
+
+    // ------------------------------------------------------------ nodes
+
+    fn nodeOf(cx: *Context, key: Key) Allocator.Error!*Node {
+        if (cx.nodes.get(key)) |n| return n;
+        const n = try cx.txns.al.create(Node);
+        errdefer cx.txns.al.destroy(n);
+        const kind = cx.rt.cells.items[key.cell].kind;
+        n.* = .{ .key = key, .seq = cx.next_seq, .dirty = kind != .state or cx.rt.cells.items[key.cell].writer != null };
+        cx.next_seq += 1;
+        try cx.nodes.put(cx.txns.al, key, n);
+        const g = try cx.objects.getOrPut(cx.txns.al, key.obj);
+        if (!g.found_existing) {
+            g.value_ptr.* = .{ .seq = cx.next_seq };
+            cx.next_seq += 1;
+        }
+        try g.value_ptr.keys.append(cx.txns.al, key.cell);
+        return n;
+    }
+
+    /// The object-level node for `C`'s `name` of `obj`.
+    pub fn keyOf(cx: *const Context, obj: Obj, comptime C: type, comptime name: []const u8) ?Key {
+        const c = cx.rt.findCell(cx.rt.r.idOf(C) orelse return null, name) orelse return null;
+        return .{ .obj = obj, .cell = c };
+    }
+
+    /// Upstream of `key`: what it reads.
+    pub fn depsOf(cx: *const Context, key: Key) []const Key {
+        const n = cx.nodes.get(key) orelse return &.{};
+        return n.deps.items;
+    }
+
+    /// Downstream of `key`: what reads it.
+    pub fn subsOf(cx: *const Context, key: Key) []const Key {
+        const n = cx.nodes.get(key) orelse return &.{};
+        return n.subs.items;
+    }
+
+    pub fn isDirty(cx: *const Context, key: Key) bool {
+        const n = cx.nodes.get(key) orelse return false;
+        return n.dirty;
+    }
+
+    fn removeKey(list: *std.ArrayList(Key), key: Key) void {
+        for (list.items, 0..) |k, i| if (k.obj.eql(key.obj) and k.cell == key.cell) {
+            _ = list.orderedRemove(i);
+            return;
+        };
+    }
+
+    fn hasKey(list: []const Key, key: Key) bool {
+        for (list) |k| if (k.obj.eql(key.obj) and k.cell == key.cell) return true;
+        return false;
+    }
+
+    /// `n`'s upstream set to `new` (taken), downstream lists kept in step.
+    fn setDeps(cx: *Context, n: *Node, new: *std.ArrayList(Key)) Allocator.Error!void {
+        for (n.deps.items) |d| if (!hasKey(new.items, d)) {
+            if (cx.nodes.get(d)) |dn| removeKey(&dn.subs, n.key);
+        };
+        for (new.items) |d| if (!hasKey(n.deps.items, d)) {
+            const dn = try cx.nodeOf(d);
+            try dn.subs.append(cx.txns.al, n.key);
+        };
+        n.deps.deinit(cx.txns.al);
+        n.deps = new.*;
+        new.* = .empty;
+    }
+
+    /// A step's declared upstream for `obj`, plus what it read beyond.
+    fn staticDeps(cx: *Context, n: *Node, out: *std.ArrayList(Key)) Allocator.Error!void {
+        try cx.declaredDeps(n, out);
+        for (n.dyn.items) |k| if (!hasKey(out.items, k)) try out.append(cx.txns.al, k);
+    }
+
+    fn declaredDeps(cx: *Context, n: *Node, out: *std.ArrayList(Key)) Allocator.Error!void {
+        const cell = cx.rt.cells.items[n.key.cell];
+        for (cell.reads) |c| try out.append(cx.txns.al, .{ .obj = n.key.obj, .cell = c });
+        var ts: std.ArrayList(Obj) = .empty;
+        defer ts.deinit(cx.txns.al);
+        for (cell.via) |v| {
+            ts.clearRetainingCapacity();
+            try v.find(cx.rt.r, n.key.obj, cx.txns.al, &ts);
+            for (ts.items) |t| if (cx.rt.r.isA(t.type, cx.rt.cells.items[v.target].class)) {
+                const k: Key = .{ .obj = t, .cell = v.target };
+                if (!hasKey(out.items, k)) try out.append(cx.txns.al, k);
+            };
         }
     }
 
-    fn rewire(rt: *React, holder: Obj) Allocator.Error!void {
-        const info = rt.objects.getPtr(holder) orelse return;
-        for (info.keys.items) |c| if (rt.cells.items[c].kind == .step) {
-            const n = rt.nodes.get(.{ .obj = holder, .cell = c }) orelse continue;
-            const before = try rt.al.dupe(Key, n.deps.items);
-            defer rt.al.free(before);
-            try rt.wireStep(n);
+    fn wireStep(cx: *Context, n: *Node) Allocator.Error!void {
+        var deps: std.ArrayList(Key) = .empty;
+        errdefer deps.deinit(cx.txns.al);
+        try cx.staticDeps(n, &deps);
+        try cx.setDeps(n, &deps);
+    }
+
+    fn wireCell(cx: *Context, obj: Obj, c: CellId) Allocator.Error!void {
+        const cell = cx.rt.cells.items[c];
+        if (obj.eql(rootObj()) or cell.class == .none or !cx.rt.r.isA(obj.type, cell.class)) return;
+        switch (cell.kind) {
+            .step => {
+                const n = try cx.nodeOf(.{ .obj = obj, .cell = c });
+                try cx.wireStep(n);
+                for (cell.writes) |w| {
+                    const wn = try cx.nodeOf(.{ .obj = obj, .cell = w });
+                    wn.dirty = true;
+                    var d: std.ArrayList(Key) = .empty;
+                    errdefer d.deinit(cx.txns.al);
+                    try d.append(cx.txns.al, n.key);
+                    try cx.setDeps(wn, &d);
+                }
+            },
+            .effect => {
+                if (cell.class == .none or cell.removed) return;
+                const n = try cx.nodeOf(.{ .obj = obj, .cell = c });
+                try cx.wireStep(n);
+            },
+            else => {},
+        }
+    }
+
+    /// Takes in an object made before this layer saw it (objects made in a
+    /// transaction are taken in at its end).
+    pub fn track(cx: *Context, obj: Obj) Allocator.Error!void {
+        try cx.refresh();
+        const g = try cx.objects.getOrPut(cx.txns.al, obj);
+        if (!g.found_existing) {
+            g.value_ptr.* = .{ .seq = cx.next_seq };
+            cx.next_seq += 1;
+        }
+        for (cx.rt.cells.items, 0..) |_, i| try cx.wireCell(obj, @intCast(i));
+    }
+
+    fn untrack(cx: *Context, obj: Obj) void {
+        const kv = cx.objects.fetchOrderedRemove(obj) orelse return;
+        var info = kv.value;
+        defer info.keys.deinit(cx.txns.al);
+        for (info.keys.items) |c| {
+            const key: Key = .{ .obj = obj, .cell = c };
+            const n = (cx.nodes.fetchRemove(key) orelse continue).value;
+            if (n.teardown) |t| t.run(t.ctx);
+            cx.dropJob(n);
+            cx.dropStaged(n);
+            cx.markFrom(n);
+            for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| removeKey(&dn.subs, key);
+            for (n.subs.items) |s| if (cx.nodes.get(s)) |sn| {
+                removeKey(&sn.deps, key);
+                removeKey(&sn.dyn, key);
+            };
+            cx.freeNode(n);
+        }
+    }
+
+    // ------------------------------------------------------ propagation
+
+    /// Marks everything downstream of `n` dirty (push): nothing is
+    /// recomputed.
+    fn markFrom(cx: *Context, n: *const Node) void {
+        var stack: std.ArrayList(Key) = .empty;
+        defer stack.deinit(cx.txns.al);
+        stack.appendSlice(cx.txns.al, n.subs.items) catch return cx.markAllSlow(n);
+        while (stack.pop()) |k| {
+            const sn = cx.nodes.get(k) orelse continue;
+            if (sn.dirty) continue;
+            sn.dirty = true;
+            stack.appendSlice(cx.txns.al, sn.subs.items) catch return;
+        }
+    }
+
+    fn markAllSlow(cx: *Context, n: *const Node) void {
+        for (n.subs.items) |k| if (cx.nodes.get(k)) |sn| {
+            if (!sn.dirty) {
+                sn.dirty = true;
+                cx.markAllSlow(sn);
+            }
+        };
+    }
+
+    fn changed(cx: *Context, key: Key, w: ?*Worker) void {
+        const n = cx.nodes.get(key) orelse return;
+        n.changed_at = cx.tick();
+        // In a worker, downstream is dirty already (the push at the
+        // transaction's end marked it), and nodes downstream in its part
+        // come later in its order: nothing to mark.
+        if (w == null) cx.markFrom(n);
+    }
+
+    fn problem(cx: *Context, key: Key, err: anyerror) void {
+        cx.problemIn(null, key, err);
+    }
+
+    fn problemIn(cx: *Context, w: ?*Worker, key: Key, err: anyerror) void {
+        if (w) |wk| {
+            wk.problems.append(cx.txns.al, .{ .order = wk.at, .p = .{ .key = key, .err = err } }) catch {};
+        } else cx.problems.append(cx.txns.al, .{ .key = key, .err = err }) catch {};
+        cx.noteIn(w, if (err == error.Cycle) .cycle else .failed, key);
+    }
+
+    fn note(cx: *Context, ev: Event, key: Key) void {
+        cx.noteIn(null, ev, key);
+    }
+
+    fn noteIn(cx: *Context, w: ?*Worker, ev: Event, key: Key) void {
+        if (w) |wk| {
+            wk.trace.append(cx.txns.al, .{ .order = wk.at, .e = .{ .event = ev, .key = key } }) catch {};
+        } else cx.trace.append(cx.txns.al, .{ .event = ev, .key = key }) catch {};
+    }
+
+    /// The problem flagged on `key` since the last safepoint began, if any.
+    pub fn problemOf(cx: *const Context, key: Key) ?anyerror {
+        for (cx.problems.items) |p| if (p.key.obj.eql(key.obj) and p.key.cell == key.cell) return p.err;
+        return null;
+    }
+
+    /// Brings `key` up to date (pull): what is dirty upstream first, then
+    /// it, only if something it read changed.
+    pub fn ensure(cx: *Context, key: Key) void {
+        const n = cx.nodes.get(key) orelse return;
+        // A field whose writing step is running now: reached round a loop
+        // (dirty or not, as on the first run, before anything was marked).
+        const kc = cx.rt.cells.items[key.cell];
+        if (kc.kind == .state) if (kc.writer) |wc| {
+            const wk: Key = .{ .obj = key.obj, .cell = wc };
+            if (cx.nodes.get(wk)) |wn| if (wn.computing) {
+                cx.closeLoop(wk, wn);
+                return;
+            };
+        };
+        if (!n.dirty) return;
+        if (n.computing) {
+            // A loop. Allowed only when every step on it opted in to
+            // iterative calculation: then this read sees the value from the
+            // last round, and the outer run goes round again.
+            cx.closeLoop(key, n);
+            return;
+        }
+        n.computing = true;
+        defer n.computing = false;
+        cx.stack.append(cx.txns.al, key) catch {};
+        defer _ = cx.stack.pop();
+        const cell = cx.rt.cells.items[key.cell];
+        switch (cell.kind) {
+            .state => {
+                if (cell.writer) |w| cx.ensure(.{ .obj = key.obj, .cell = w });
+                n.dirty = false;
+            },
+            .derived, .step => {
+                cx.pullOnce(n, cell);
+                if (!n.loop_hit) return;
+                const rounds = n.loop_rounds;
+                // Iterating: round again while the writes change.
+                var round: u16 = 1;
+                while (n.loop_hit and n.changed_last) : (round += 1) {
+                    if (round >= rounds) {
+                        cx.problem(key, error.NotConverging);
+                        break;
+                    }
+                    n.loop_hit = false;
+                    n.dirty = true;
+                    cx.markFrom(n);
+                    cx.pullOnce(n, cell);
+                }
+                n.loop_hit = false;
+                n.loop_rounds = 0;
+            },
+            .effect => {},
+        }
+    }
+
+    fn pullOnce(cx: *Context, n: *Node, cell: Cell) void {
+        var any = !n.ran;
+        var i: usize = 0;
+        while (i < n.deps.items.len) : (i += 1) {
+            const d = n.deps.items[i];
+            cx.ensure(d);
+            if (cx.nodes.get(d)) |dn| if (dn.changed_at > n.verified_at) {
+                any = true;
+            };
+        }
+        if (!any) {
+            n.dirty = false;
+            n.changed_last = false;
+            n.verified_at = cx.now();
+            return;
+        }
+        _ = if (cell.kind == .derived) cx.runDerived(n, cell, null) else cx.runStep(n, cell, null);
+    }
+
+    /// A read reached `key` while it runs: a loop. Allowed when at least
+    /// one step on it can end the calculation (opted in with `.iterate`):
+    /// this read sees the last round's value and `key` goes round again
+    /// (in `ensure`) until nothing it writes changes. Otherwise a cycle.
+    fn closeLoop(cx: *Context, key: Key, n: *Node) void {
+        const rounds = cx.loopRounds(key);
+        if (rounds == 0) return cx.problem(key, error.Cycle);
+        n.loop_hit = true;
+        n.loop_rounds = @max(n.loop_rounds, rounds);
+    }
+
+    /// The largest round limit among the steps on the loop from `key` to
+    /// the top of the pull stack; 0 if none of them opted in.
+    fn loopRounds(cx: *const Context, key: Key) u16 {
+        var rounds: u16 = 0;
+        var i = cx.stack.items.len;
+        while (i > 0) {
+            i -= 1;
+            const k = cx.stack.items[i];
+            const c = cx.rt.cells.items[k.cell];
+            if (c.kind == .step) rounds = @max(rounds, c.iterate_rounds);
+            if (k.obj.eql(key.obj) and k.cell == key.cell) return rounds;
+        }
+        return 0;
+    }
+
+    /// Runs a derived value; false if a worker must leave it to the serial
+    /// pass (it read something not yet up to date in its part).
+    fn runDerived(cx: *Context, n: *Node, cell: Cell, w: ?*Worker) bool {
+        if (cell.call) |f| if (f.serial and (w != null or cx.settling)) return false;
+        const buf = cx.txns.al.alignedAlloc(u8, memo_align, cell.size) catch {
+            cx.problemIn(w, n.key, error.OutOfMemory);
+            return true;
+        };
+        var deps: std.ArrayList(Key) = .empty;
+        defer deps.deinit(cx.txns.al);
+        var ctx: Ctx = .{ .cx = cx, .key = n.key, .deps = &deps, .worker = w };
+        const had_err = n.err != null;
+        const res = if (cell.call) |f| f.run(f.ctx, &ctx, n.key.obj, buf) else cell.compute.?(&ctx, n.key.obj, buf);
+        if (w != null or cx.settling) if (res) |_| {} else |e| if (e == error.Conflict) {
+            cx.txns.al.free(buf);
+            return false;
+        };
+        if (w) |wk| wk.runs += 1 else cx.counts.runs += 1;
+        if (w) |wk| {
+            wk.deps.append(cx.txns.al, .{ .n = n, .deps = deps }) catch cx.problemIn(w, n.key, error.OutOfMemory);
+            deps = .empty;
+        } else cx.setDeps(n, &deps) catch |e| cx.problem(n.key, e);
+        n.dirty = false;
+        if (res) |_| {
+            n.err = null;
+            if (n.ran and !had_err and cell.eql(n.memo, buf)) {
+                cx.txns.al.free(buf);
+                n.changed_last = false;
+                cx.noteIn(w, .cutoff, n.key);
+            } else {
+                if (n.memo.len > 0) cx.txns.al.free(n.memo);
+                n.memo = buf;
+                n.changed_last = true;
+                n.changed_at = cx.tick();
+                cx.noteIn(w, .ran, n.key);
+            }
+        } else |e| {
+            cx.txns.al.free(buf);
+            if (!had_err or n.err.? != e) n.changed_at = cx.tick();
+            n.err = e;
+            cx.problemIn(w, n.key, e);
+        }
+        n.ran = true;
+        n.verified_at = cx.now();
+        return true;
+    }
+
+    /// Runs a step (or, for a deferred step, starts its job); false as
+    /// `runDerived`.
+    fn runStep(cx: *Context, n: *Node, cell: Cell, w: ?*Worker) bool {
+        if (cell.deferred != null) {
+            // Costly steps are never started by the settler.
+            if (cx.settling) return false;
+            return cx.startDeferred(n, cell, w);
+        }
+        if (cell.call) |f| if (f.serial and (w != null or cx.settling)) return false;
+        var staged: std.ArrayList(Staged) = .empty;
+        defer {
+            for (staged.items) |s| cx.txns.al.free(s.bytes);
+            staged.deinit(cx.txns.al);
+        }
+        var dyn: std.ArrayList(Key) = .empty;
+        defer dyn.deinit(cx.txns.al);
+        var ctx: Ctx = .{ .cx = cx, .key = n.key, .deps = &dyn, .staged = &staged, .allowed = cell.writes, .worker = w };
+        const res = if (cell.call) |f| f.run(f.ctx, &ctx, n.key.obj, &.{}) else cell.run.?(&ctx, n.key.obj);
+        if (w != null or cx.settling) if (res) |_| {} else |e| if (e == error.Conflict) return false;
+        if (w) |wk| wk.runs += 1 else cx.counts.runs += 1;
+        cx.recordDyn(n, dyn.items, w);
+        n.dirty = false;
+        n.ran = true;
+        n.verified_at = cx.now();
+        if (res) |_| {
+            n.err = null;
+            cx.noteIn(w, .ran, n.key);
+            if (cx.settling) {
+                // Not written in place: kept for the next safepoint.
+                if (cx.anyDiffers(n.key.obj, staged.items)) {
+                    cx.staged_results.append(cx.txns.al, .{ .n = n, .at = n.verified_at, .writes = staged }) catch return true;
+                    staged = .empty;
+                    n.staged = true;
+                }
+            } else {
+                n.changed_last = cx.anyDiffers(n.key.obj, staged.items);
+                cx.applyStaged(n.key.obj, staged.items, w);
+            }
+        } else |e| {
+            n.err = e;
+            cx.problemIn(w, n.key, e);
+        }
+        return true;
+    }
+
+    /// Reads beyond a step's declaration become dependencies too.
+    fn recordDyn(cx: *Context, n: *Node, was_read: []const Key, w: ?*Worker) void {
+        var declared: std.ArrayList(Key) = .empty;
+        defer declared.deinit(cx.txns.al);
+        cx.declaredDeps(n, &declared) catch {};
+        var extra: std.ArrayList(Key) = .empty;
+        for (was_read) |k| if (!hasKey(declared.items, k)) {
+            extra.append(cx.txns.al, k) catch {};
+        };
+        n.dyn.deinit(cx.txns.al);
+        n.dyn = extra;
+        if (w) |wk| {
+            wk.rewire.append(cx.txns.al, n) catch cx.problemIn(w, n.key, error.OutOfMemory);
+        } else cx.wireStep(n) catch |e| cx.problem(n.key, e);
+    }
+
+    fn applyStaged(cx: *Context, obj: Obj, staged: []const Staged, w: ?*Worker) void {
+        for (staged) |s| {
+            const wc = cx.rt.cells.items[s.cell];
+            const part = cx.rt.r.part(obj, wc.class) orelse continue;
+            const field = part[wc.offset..][0..wc.size];
+            const key: Key = .{ .obj = obj, .cell = s.cell };
+            const wn = cx.nodes.get(key);
+            if (wn) |n| cx.unpoison(n);
+            if (wc.eql(field, s.bytes)) {
+                cx.noteIn(w, .cutoff, key);
+                continue;
+            }
+            @memcpy(field, s.bytes);
+            if (wn) |n| if (n.shadow.len == field.len) @memcpy(n.shadow, field);
+            cx.noteIn(w, .wrote, key);
+            cx.changed(key, w);
+        }
+    }
+
+    // ------------------------------------------------------- public API
+
+    /// `C`'s field or derived value `name` of `obj`, up to date (a pull).
+    pub fn get(cx: *Context, obj: Obj, comptime C: type, comptime name: []const u8) anyerror!ValueOf(C, name) {
+        try cx.refresh();
+        var c: Ctx = .{ .cx = cx };
+        return c.get(obj, C, name);
+    }
+
+    /// `get` by name alone, for a class only the type table knows.
+    pub fn read(cx: *Context, obj: Obj, name: []const u8) anyerror!Value {
+        try cx.refresh();
+        var c: Ctx = .{ .cx = cx };
+        return c.read(obj, name);
+    }
+
+    /// The value a derived value had when it could last be worked out, as it
+    /// is, not brought up to date: what to show while `read` gives an error.
+    /// Null: it never could be.
+    pub fn last(cx: *const Context, obj: Obj, name: []const u8) ?Value {
+        const id = cx.rt.findCell(obj.type, name) orelse return null;
+        const cell = cx.rt.cells.items[id];
+        const n = cx.nodes.get(.{ .obj = obj, .cell = id }) orelse return null;
+        if (cell.kind != .derived or !n.ran or (n.memo.len == 0 and cell.size > 0)) return null;
+        return .{ .bytes = n.memo, .type = cell.type };
+    }
+
+    /// The cell `name` of `obj`, `f` being the field of that name if there
+    /// is one: null when that field is no `$state`, also when it hides one
+    /// of a class above.
+    fn cellNamed(cx: *const Context, obj: Obj, name: []const u8, f: ?model.FieldAt) ?CellId {
+        const id = cx.rt.findCell(obj.type, name) orelse return null;
+        const at = f orelse return id;
+        const c = cx.rt.cells.items[id];
+        if (c.kind != .state) return null;
+        return if (@intFromPtr(cx.rt.r.part(obj, c.class).?.ptr) + c.offset == @intFromPtr(at.ptr)) id else null;
+    }
+
+    fn valueAt(cx: *const Context, at: model.FieldAt) Value {
+        const p: [*]const u8 = @ptrCast(at.ptr);
+        return .{ .bytes = p[0..cx.rt.r.get(at.type).?.size], .type = at.type };
+    }
+
+    /// `set` by name: `value` is of type `ty`, which must be the field's.
+    pub fn write(cx: *Context, obj: Obj, name: []const u8, ty: TypeId, value: []const u8) Error!void {
+        if (!cx.txns.isOpen()) return error.NotInTransaction;
+        const f = cx.rt.r.fieldOf(obj, name) orelse return error.NoSuchField;
+        const c = cx.rt.cells.items[cx.cellNamed(obj, name, f) orelse return error.NotState];
+        if (c.writer != null) return error.WrittenByStep;
+        if (f.type != ty or value.len != c.size) return error.WrongType;
+        if (c.param) |p| if (!p.allows(value)) return error.OutOfRange;
+        const to = cx.rt.r.part(obj, c.class).?[c.offset..][0..c.size];
+        // The value it has: nothing to follow.
+        if (std.mem.eql(u8, to, value)) return;
+        @memcpy(to, value);
+        try cx.wroteNow(obj, c);
+    }
+
+    /// `write` of a `$state` field that is a reference.
+    pub fn writeRef(cx: *Context, obj: Obj, name: []const u8, to: ?Obj) Error!void {
+        if (!cx.txns.isOpen()) return error.NotInTransaction;
+        const f = cx.rt.r.fieldOf(obj, name) orelse return error.NoSuchField;
+        const target = switch (cx.rt.r.get(f.type).?.type) {
+            .ref => |t| t,
+            else => return error.WrongType,
+        };
+        if (to) |o| if (target != .none and !cx.rt.r.isA(o.type, target)) return error.WrongType;
+        const c = cx.rt.cells.items[cx.cellNamed(obj, name, f) orelse return error.NotState];
+        if (c.writer != null) return error.WrittenByStep;
+        try cx.txns.setRef(obj, @ptrCast(@alignCast(f.ptr)), to);
+        try cx.wroteNow(obj, c);
+    }
+
+    /// Logs a write, and marks what is downstream at once, so that a read
+    /// later in the same transaction sees it.
+    fn wroteNow(cx: *Context, obj: Obj, c: Cell) Error!void {
+        try cx.txns.wrote(obj, c.class, c.offset, c.size);
+        const key: Key = .{ .obj = obj, .cell = cx.rt.offsets.get(.{ c.class, c.offset }) orelse return };
+        const n = cx.nodes.get(key) orelse return;
+        n.marked += 1;
+        cx.changed(key, null);
+    }
+
+    /// `subscribe` by name; a step's name keeps the step itself run.
+    pub fn subscribeTo(cx: *Context, obj: Obj, name: []const u8) Error!Sub {
+        try cx.refresh();
+        return cx.observe(.{ .obj = obj, .cell = cx.rt.findCell(obj.type, name) orelse return error.NoSuchField });
+    }
+
+    fn observe(cx: *Context, key: Key) Allocator.Error!Sub {
+        (try cx.nodeOf(key)).subscribers += 1;
+        return .{ .key = key };
+    }
+
+    /// An action's write of a `$state` field (inside a transaction),
+    /// within its limits if it is a parameter.
+    pub fn set(cx: *Context, obj: Obj, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) Error!void {
+        if (!cx.txns.isOpen()) return error.NotInTransaction;
+        if (cx.rt.findCell(cx.rt.r.idOf(C) orelse return error.NoSuchType, name)) |c| {
+            if (cx.rt.cells.items[c].writer != null) return error.WrittenByStep;
+            if (cx.rt.cells.items[c].param) |p| if (!p.allows(std.mem.asBytes(&value))) return error.OutOfRange;
+        }
+        try cx.txns.set(obj, C, name, value);
+        const n = cx.nodes.get(cx.keyOf(obj, C, name) orelse return) orelse return;
+        n.marked += 1;
+        cx.changed(n.key, null);
+    }
+
+    /// Keeps `C`'s `name` of `obj` observed: it is brought up to date at
+    /// each transaction's end.
+    pub fn subscribe(cx: *Context, obj: Obj, comptime C: type, comptime name: []const u8) Error!Sub {
+        try cx.refresh();
+        return cx.observe(cx.keyOf(obj, C, name) orelse return error.NoSuchField);
+    }
+
+    pub fn unsubscribe(cx: *Context, s: Sub) void {
+        cx.quiet();
+        const n = cx.nodes.get(s.key) orelse return;
+        n.subscribers -|= 1;
+    }
+
+    /// The transaction's end: structure, then push, then observed pulls.
+    fn safepoint(cx: *Context, rec: *const txn.Record) !void {
+        try cx.refresh();
+        cx.trace.clearRetainingCapacity();
+        cx.problems.clearRetainingCapacity();
+        cx.unpoisonAll();
+        if (cx.rt.check_writes) try cx.checkOutsideWrites(rec);
+        cx.publishStaged();
+        for (rec.changes) |c| switch (c) {
+            .created => |o| try cx.track(o),
+            .ref => |x| try cx.rewire(x.holder),
+            .refs => |o| try cx.rewire(o),
+            .destroyed => |o| cx.untrack(o),
+        };
+        for (rec.writes) |w| {
+            const c = cx.rt.offsets.get(.{ w.class, w.offset }) orelse continue;
+            const key: Key = .{ .obj = w.obj, .cell = c };
+            if (cx.nodes.get(key) == null) continue;
+            cx.note(.wrote, key);
+            const n = cx.nodes.get(key).?;
+            if (n.marked > 0) n.marked -= 1 else cx.changed(key, null);
+        }
+        try cx.runEffects(.pre);
+        try cx.pullObserved();
+        try cx.runEffects(.post);
+        if (cx.rt.check_writes) try cx.takeShadows();
+        if (cx.rt.poison_dirty and cx.rt.settler.thread == null) try cx.poisonDirty();
+    }
+
+    // --------------------------------------------------- debugging aids
+
+    /// A `$state` node's field bytes; null if the object no longer has it.
+    fn fieldOf(cx: *const Context, n: *const Node) ?[]u8 {
+        const c = cx.rt.cells.items[n.key.cell];
+        if (c.kind != .state or n.key.obj.type == .none) return null;
+        const part = cx.rt.r.part(n.key.obj, c.class) orelse return null;
+        return part[c.offset..][0..c.size];
+    }
+
+    const poison_byte: u8 = 0xaa;
+
+    /// Puts a poisoned field's real bytes back.
+    fn unpoison(cx: *Context, n: *Node) void {
+        if (n.stash.len == 0) return;
+        if (cx.fieldOf(n)) |f| {
+            std.valgrind.memcheck.makeMemDefined(f);
+            if (std.mem.allEqual(u8, f, poison_byte)) @memcpy(f, n.stash);
+        }
+        cx.txns.al.free(n.stash);
+        n.stash = &.{};
+    }
+
+    fn unpoisonAll(cx: *Context) void {
+        var it = cx.nodes.valueIterator();
+        while (it.next()) |n| cx.unpoison(n.*);
+    }
+
+    /// Fills every dirty step output with the poison pattern (its bytes
+    /// kept aside).
+    fn poisonDirty(cx: *Context) Allocator.Error!void {
+        var it = cx.nodes.valueIterator();
+        while (it.next()) |np| {
+            const n = np.*;
+            if (!n.dirty or n.stash.len != 0 or n.job != null or n.staged) continue;
+            if (cx.rt.cells.items[n.key.cell].writer == null) continue;
+            const f = cx.fieldOf(n) orelse continue;
+            n.stash = try cx.txns.al.dupe(u8, f);
+            @memset(f, poison_byte);
+            std.valgrind.memcheck.makeMemUndefined(f);
+        }
+    }
+
+    /// Every `$state` field's bytes, as this safepoint leaves them.
+    fn takeShadows(cx: *Context) Allocator.Error!void {
+        var it = cx.nodes.valueIterator();
+        while (it.next()) |np| {
+            const n = np.*;
+            const f = cx.fieldOf(n) orelse continue;
+            if (n.shadow.len != f.len) {
+                if (n.shadow.len > 0) cx.txns.al.free(n.shadow);
+                n.shadow = &.{};
+                n.shadow = try cx.txns.al.dupe(u8, f);
+            } else @memcpy(n.shadow, f);
+        }
+    }
+
+    /// A `$state` field written on purpose without propagating (what reads
+    /// it is not marked): the write outside a transaction `check_writes`
+    /// would otherwise report. For a host recording a value its steps
+    /// already took into account.
+    pub fn setQuiet(cx: *Context, obj: Obj, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) void {
+        const p = cx.rt.r.partAs(C, obj) orelse @panic("gom4z: setQuiet on an object that is not a " ++ @typeName(C));
+        @field(p, name) = value;
+        const cid = cx.rt.r.idOf(C) orelse return;
+        const cell = cx.rt.findCell(cid, name) orelse return;
+        const n = cx.nodes.get(.{ .obj = obj, .cell = cell }) orelse return;
+        if (n.shadow.len == @sizeOf(@FieldType(C, name))) @memcpy(n.shadow, std.mem.asBytes(&@field(p, name)));
+    }
+
+    /// `$state` fields changed since the last safepoint with no write
+    /// logged: problems, and logged.
+    fn checkOutsideWrites(cx: *Context, rec: *const txn.Record) Allocator.Error!void {
+        var logged: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        defer logged.deinit(cx.txns.al);
+        for (rec.writes) |w| {
+            const c = cx.rt.offsets.get(.{ w.class, w.offset }) orelse continue;
+            try logged.put(cx.txns.al, .{ .obj = w.obj, .cell = c }, {});
+        }
+        var destroyed: std.AutoHashMapUnmanaged(Obj, void) = .empty;
+        defer destroyed.deinit(cx.txns.al);
+        for (rec.changes) |c| switch (c) {
+            .destroyed => |o| try destroyed.put(cx.txns.al, o, {}),
+            else => {},
+        };
+        var it = cx.nodes.valueIterator();
+        while (it.next()) |np| {
+            const n = np.*;
+            if (n.shadow.len == 0 or logged.contains(n.key) or destroyed.contains(n.key.obj)) continue;
+            const f = cx.fieldOf(n) orelse continue;
+            if (std.mem.eql(u8, f, n.shadow)) continue;
+            cx.counts.outside_writes += 1;
+            cx.problem(n.key, error.WrittenOutsideTransaction);
+            var b: [160]u8 = undefined;
+            std.log.scoped(.gom).warn("$state {s} changed outside a transaction (not propagated): write it with Txns.set", .{cx.cellName(n.key, &b)});
+            // Reported only: a debug check never changes what runs (a
+            // release build would not see it either).
+            @memcpy(n.shadow, f);
+        }
+    }
+
+    /// The dirty effects of one kind, in creation order: each runs (its
+    /// last teardown first) if something it read changed.
+    fn runEffects(cx: *Context, when: When) Allocator.Error!void {
+        var due: std.ArrayList(*Node) = .empty;
+        defer due.deinit(cx.txns.al);
+        var it = cx.nodes.valueIterator();
+        while (it.next()) |np| {
+            const n = np.*;
+            const cell = cx.rt.cells.items[n.key.cell];
+            if (cell.kind == .effect and cell.when == when and !cell.removed and n.dirty) try due.append(cx.txns.al, n);
+        }
+        std.mem.sort(*Node, due.items, {}, lessSeq);
+        for (due.items) |n| {
+            const cell = cx.rt.cells.items[n.key.cell];
+            var any = !n.ran;
+            for (n.deps.items) |d| {
+                if (when == .post) cx.ensure(d);
+                if (cx.nodes.get(d)) |dn| if (dn.changed_at > n.verified_at) {
+                    any = true;
+                };
+            }
+            if (any) cx.runEffect(n, cell, when == .pre) else {
+                n.dirty = false;
+                n.verified_at = cx.now();
+            }
+        }
+    }
+
+    fn runEffect(cx: *Context, n: *Node, cell: Cell, pre: bool) void {
+        if (n.teardown) |t| {
+            n.teardown = null;
+            t.run(t.ctx);
+        }
+        cx.counts.runs += 1;
+        var dyn: std.ArrayList(Key) = .empty;
+        defer dyn.deinit(cx.txns.al);
+        var ctx: Ctx = .{ .cx = cx, .key = n.key, .deps = &dyn, .no_pull = pre, .is_effect = true };
+        const res = cell.effect.?(&ctx, n.key.obj);
+        var declared: std.ArrayList(Key) = .empty;
+        defer declared.deinit(cx.txns.al);
+        cx.declaredDeps(n, &declared) catch {};
+        var extra: std.ArrayList(Key) = .empty;
+        for (dyn.items) |k| if (!hasKey(declared.items, k)) {
+            extra.append(cx.txns.al, k) catch {};
+        };
+        n.dyn.deinit(cx.txns.al);
+        n.dyn = extra;
+        cx.wireStep(n) catch |e| cx.problem(n.key, e);
+        n.dirty = false;
+        n.ran = true;
+        n.verified_at = cx.now();
+        if (res) |td| {
+            n.err = null;
+            n.teardown = td;
+            cx.note(.effect, n.key);
+        } else |e| {
+            n.err = e;
+            cx.problem(n.key, e);
+        }
+    }
+
+    fn rewire(cx: *Context, holder: Obj) Allocator.Error!void {
+        const info = cx.objects.getPtr(holder) orelse return;
+        for (info.keys.items) |c| if (cx.rt.cells.items[c].kind == .step) {
+            const n = cx.nodes.get(.{ .obj = holder, .cell = c }) orelse continue;
+            const before = try cx.txns.al.dupe(Key, n.deps.items);
+            defer cx.txns.al.free(before);
+            try cx.wireStep(n);
             // Reading other objects (or in another order): run again even
             // if nothing it now reads was written since it last ran.
             const same = before.len == n.deps.items.len and for (before, n.deps.items) |a, b| {
@@ -1860,7 +2003,7 @@ pub const React = struct {
             } else true;
             if (!same) n.ran = false;
             n.dirty = true;
-            rt.markFrom(n);
+            cx.markFrom(n);
         };
     }
 
@@ -1872,33 +2015,33 @@ pub const React = struct {
     /// post-update effects read), brought up to date: independent parts on
     /// separate threads when `threads` > 1, then the rest in creation
     /// order.
-    fn pullObserved(rt: *React) Allocator.Error!void {
+    fn pullObserved(cx: *Context) Allocator.Error!void {
         var want: std.ArrayList(*Node) = .empty;
-        defer want.deinit(rt.al);
-        var it = rt.nodes.valueIterator();
+        defer want.deinit(cx.txns.al);
+        var it = cx.nodes.valueIterator();
         while (it.next()) |np| {
             const n = np.*;
             if (!n.dirty) continue;
-            const cell = rt.cells.items[n.key.cell];
+            const cell = cx.rt.cells.items[n.key.cell];
             if (cell.kind == .effect) {
-                if (cell.when == .post and !cell.removed) for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| if (dn.dirty) try want.append(rt.al, dn);
-            } else if (n.subscribers > 0) try want.append(rt.al, n);
+                if (cell.when == .post and !cell.removed) for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| if (dn.dirty) try want.append(cx.txns.al, dn);
+            } else if (n.subscribers > 0) try want.append(cx.txns.al, n);
         }
         std.mem.sort(*Node, want.items, {}, lessSeq);
-        rt.last_parts = 0;
-        if (rt.threads > 1 and want.items.len > 1) try rt.concurrent(want.items);
-        for (want.items) |n| rt.ensure(n.key);
+        cx.counts.parts = 0;
+        if (cx.rt.threads > 1 and want.items.len > 1) try cx.concurrent(want.items);
+        for (want.items) |n| cx.ensure(n.key);
     }
 
-    fn visit(rt: *React, n: *Node, seen: *std.AutoHashMapUnmanaged(*Node, u8), order: *std.ArrayList(*Node)) Allocator.Error!void {
-        if (!n.dirty or rt.cells.items[n.key.cell].kind == .effect) return;
-        const g = try seen.getOrPut(rt.al, n);
+    fn visit(cx: *Context, n: *Node, seen: *std.AutoHashMapUnmanaged(*Node, u8), order: *std.ArrayList(*Node)) Allocator.Error!void {
+        if (!n.dirty or cx.rt.cells.items[n.key.cell].kind == .effect) return;
+        const g = try seen.getOrPut(cx.txns.al, n);
         if (g.found_existing) return; // done, or on the path (a loop: left to the serial pass)
         g.value_ptr.* = 1;
-        for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| try rt.visit(dn, seen, order);
+        for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| try cx.visit(dn, seen, order);
         seen.putAssumeCapacity(n, 2);
         n.order = @intCast(order.items.len);
-        try order.append(rt.al, n);
+        try order.append(cx.txns.al, n);
     }
 
     fn find(parent: []u32, i: u32) u32 {
@@ -1915,18 +2058,18 @@ pub const React = struct {
     /// threads, and waits for all of them (the rendezvous). What a worker
     /// could not run (it read something of another part, or not yet up to
     /// date) is left dirty for the serial pass.
-    fn concurrent(rt: *React, roots: []const *Node) Allocator.Error!void {
+    fn concurrent(cx: *Context, roots: []const *Node) Allocator.Error!void {
         var seen: std.AutoHashMapUnmanaged(*Node, u8) = .empty;
-        defer seen.deinit(rt.al);
+        defer seen.deinit(cx.txns.al);
         var order: std.ArrayList(*Node) = .empty;
-        defer order.deinit(rt.al);
-        for (roots) |n| try rt.visit(n, &seen, &order);
+        defer order.deinit(cx.txns.al);
+        for (roots) |n| try cx.visit(n, &seen, &order);
         const len: u32 = @intCast(order.items.len);
         if (len < 2) return;
-        const parent = try rt.al.alloc(u32, len);
-        defer rt.al.free(parent);
+        const parent = try cx.txns.al.alloc(u32, len);
+        defer cx.txns.al.free(parent);
         for (parent, 0..) |*p, i| p.* = @intCast(i);
-        for (order.items, 0..) |n, i| for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| if ((seen.get(dn) orelse 0) == 2) {
+        for (order.items, 0..) |n, i| for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| if ((seen.get(dn) orelse 0) == 2) {
             const a = find(parent, @intCast(i));
             const b = find(parent, dn.order);
             if (a != b) parent[@max(a, b)] = @min(a, b);
@@ -1934,37 +2077,37 @@ pub const React = struct {
         // Parts, numbered by their first node in order.
         var parts: std.ArrayList(std.ArrayList(*Node)) = .empty;
         defer {
-            for (parts.items) |*p| p.deinit(rt.al);
-            parts.deinit(rt.al);
+            for (parts.items) |*p| p.deinit(cx.txns.al);
+            parts.deinit(cx.txns.al);
         }
-        var index = try rt.al.alloc(u32, len);
-        defer rt.al.free(index);
+        var index = try cx.txns.al.alloc(u32, len);
+        defer cx.txns.al.free(index);
         @memset(index, no_comp);
         for (order.items, 0..) |n, i| {
             const root = find(parent, @intCast(i));
             if (index[root] == no_comp) {
                 index[root] = @intCast(parts.items.len);
-                try parts.append(rt.al, .empty);
+                try parts.append(cx.txns.al, .empty);
             }
             n.comp = index[root];
-            try parts.items[index[root]].append(rt.al, n);
+            try parts.items[index[root]].append(cx.txns.al, n);
         }
         defer for (order.items) |n| {
             n.comp = no_comp;
         };
         if (parts.items.len < 2) return;
-        rt.last_parts = parts.items.len;
+        cx.counts.parts = parts.items.len;
 
-        const nw = @min(rt.threads, parts.items.len);
-        const workers = try rt.al.alloc(Worker, nw);
+        const nw = @min(cx.rt.threads, parts.items.len);
+        const workers = try cx.txns.al.alloc(Worker, nw);
         defer {
-            for (workers) |*w| w.deinit(rt.al);
-            rt.al.free(workers);
+            for (workers) |*w| w.deinit(cx.txns.al);
+            cx.txns.al.free(workers);
         }
-        for (workers) |*w| w.* = .{ .rt = rt };
+        for (workers) |*w| w.* = .{ .cx = cx };
         var next: std.atomic.Value(usize) = .init(0);
-        const threads = try rt.al.alloc(?std.Thread, nw);
-        defer rt.al.free(threads);
+        const threads = try cx.txns.al.alloc(?std.Thread, nw);
+        defer cx.txns.al.free(threads);
         @memset(threads, null);
         for (threads[1..], workers[1..]) |*t, *w| t.* = std.Thread.spawn(.{}, work, .{ w, parts.items, &next }) catch null;
         work(&workers[0], parts.items, &next);
@@ -1973,18 +2116,18 @@ pub const React = struct {
         // Applied in order, on this thread: recorded dependencies, the
         // trace and problems, then what must run serially.
         var retry: std.ArrayList(*Node) = .empty;
-        defer retry.deinit(rt.al);
+        defer retry.deinit(cx.txns.al);
         var trace: std.ArrayList(struct { order: u32, e: TraceEntry }) = .empty;
-        defer trace.deinit(rt.al);
+        defer trace.deinit(cx.txns.al);
         var probs: std.ArrayList(struct { order: u32, p: Problem }) = .empty;
-        defer probs.deinit(rt.al);
+        defer probs.deinit(cx.txns.al);
         for (workers) |*w| {
-            rt.runs += w.runs;
-            for (w.deps.items) |*d| rt.setDeps(d.n, &d.deps) catch {};
-            for (w.rewire.items) |n| rt.wireStep(n) catch {};
-            try retry.appendSlice(rt.al, w.retry.items);
-            for (w.trace.items) |t| try trace.append(rt.al, .{ .order = t.order, .e = t.e });
-            for (w.problems.items) |p| try probs.append(rt.al, .{ .order = p.order, .p = p.p });
+            cx.counts.runs += w.runs;
+            for (w.deps.items) |*d| cx.setDeps(d.n, &d.deps) catch {};
+            for (w.rewire.items) |n| cx.wireStep(n) catch {};
+            try retry.appendSlice(cx.txns.al, w.retry.items);
+            for (w.trace.items) |t| try trace.append(cx.txns.al, .{ .order = t.order, .e = t.e });
+            for (w.problems.items) |p| try probs.append(cx.txns.al, .{ .order = p.order, .p = p.p });
         }
         const T = @TypeOf(trace.items[0]);
         std.mem.sort(T, trace.items, {}, struct {
@@ -1992,24 +2135,24 @@ pub const React = struct {
                 return a.order < b.order;
             }
         }.f);
-        for (trace.items) |t| try rt.trace.append(rt.al, t.e);
+        for (trace.items) |t| try cx.trace.append(cx.txns.al, t.e);
         const P = @TypeOf(probs.items[0]);
         std.mem.sort(P, probs.items, {}, struct {
             fn f(_: void, a: P, b: P) bool {
                 return a.order < b.order;
             }
         }.f);
-        for (probs.items) |p| try rt.problems.append(rt.al, p.p);
+        for (probs.items) |p| try cx.problems.append(cx.txns.al, p.p);
         std.mem.sort(*Node, retry.items, {}, struct {
             fn f(_: void, a: *Node, b: *Node) bool {
                 return a.order < b.order;
             }
         }.f);
-        for (retry.items) |n| rt.ensure(n.key);
+        for (retry.items) |n| cx.ensure(n.key);
     }
 
     fn work(w: *Worker, parts: []const std.ArrayList(*Node), next: *std.atomic.Value(usize)) void {
-        const rt = w.rt;
+        const cx = w.cx;
         while (true) {
             const i = next.fetchAdd(1, .acq_rel);
             if (i >= parts.len) return;
@@ -2017,24 +2160,24 @@ pub const React = struct {
                 w.at = n.order;
                 if (!n.dirty) continue;
                 var any = !n.ran;
-                for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| {
+                for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| {
                     if (dn.dirty) {
-                        w.retry.append(rt.al, n) catch {};
+                        w.retry.append(cx.txns.al, n) catch {};
                         continue :nodes;
                     }
                     if (dn.changed_at > n.verified_at) any = true;
                 };
-                const cell = rt.cells.items[n.key.cell];
+                const cell = cx.rt.cells.items[n.key.cell];
                 switch (cell.kind) {
                     .state => n.dirty = false,
                     .derived, .step => {
                         if (!any) {
                             n.dirty = false;
-                            n.verified_at = rt.now();
+                            n.verified_at = cx.now();
                             continue;
                         }
-                        const ok = if (cell.kind == .derived) rt.runDerived(n, cell, w) else rt.runStep(n, cell, w);
-                        if (!ok) w.retry.append(rt.al, n) catch {};
+                        const ok = if (cell.kind == .derived) cx.runDerived(n, cell, w) else cx.runStep(n, cell, w);
+                        if (!ok) w.retry.append(cx.txns.al, n) catch {};
                     },
                     .effect => {},
                 }
@@ -2044,7 +2187,7 @@ pub const React = struct {
 
     // ---------------------------------------------------- deferred steps
 
-    fn startDeferred(rt: *React, n: *Node, cell: Cell, w: ?*Worker) bool {
+    fn startDeferred(cx: *Context, n: *Node, cell: Cell, w: ?*Worker) bool {
         if (n.job != null) {
             // Still running: its result is checked against its inputs when
             // it arrives.
@@ -2052,26 +2195,26 @@ pub const React = struct {
             return true;
         }
         var dyn: std.ArrayList(Key) = .empty;
-        defer dyn.deinit(rt.al);
-        var ctx: Ctx = .{ .rt = rt, .key = n.key, .deps = &dyn, .worker = w };
-        const at = rt.now();
+        defer dyn.deinit(cx.txns.al);
+        var ctx: Ctx = .{ .cx = cx, .key = n.key, .deps = &dyn, .worker = w };
+        const at = cx.now();
         const data = cell.deferred.?.prepare(&ctx, n.key.obj) catch |e| {
             if (e == error.Conflict and w != null) return false;
-            rt.recordDyn(n, dyn.items, w);
+            cx.recordDyn(n, dyn.items, w);
             n.dirty = false;
             n.ran = true;
             n.err = e;
-            rt.problemIn(w, n.key, e);
+            cx.problemIn(w, n.key, e);
             return true;
         };
-        if (w) |wk| wk.runs += 1 else rt.runs += 1;
-        rt.recordDyn(n, dyn.items, w);
+        if (w) |wk| wk.runs += 1 else cx.counts.runs += 1;
+        cx.recordDyn(n, dyn.items, w);
         n.dirty = false;
         n.ran = true;
         n.verified_at = at;
-        const job = rt.al.create(DeferredJob) catch {
-            cell.deferred.?.free(rt.al, data);
-            rt.problemIn(w, n.key, error.OutOfMemory);
+        const job = cx.txns.al.create(DeferredJob) catch {
+            cell.deferred.?.free(cx.txns.al, data);
+            cx.problemIn(w, n.key, error.OutOfMemory);
             return true;
         };
         job.* = .{ .data = data, .prepared_at = at, .compute = cell.deferred.?.compute };
@@ -2080,25 +2223,25 @@ pub const React = struct {
             break :blk null;
         };
         n.job = job;
-        rt.noteIn(w, .ran, n.key);
+        cx.noteIn(w, .ran, n.key);
         return true;
     }
 
-    fn dropJob(rt: *React, n: *Node) void {
+    fn dropJob(cx: *Context, n: *Node) void {
         const job = n.job orelse return;
         if (job.thread) |t| t.join();
-        rt.cells.items[n.key.cell].deferred.?.free(rt.al, job.data);
-        rt.al.destroy(job);
+        cx.rt.cells.items[n.key.cell].deferred.?.free(cx.txns.al, job.data);
+        cx.txns.al.destroy(job);
         n.job = null;
     }
 
     /// Whether `key` (a deferred step, or a field one writes) is waiting
     /// for a result.
-    pub fn isPending(rt: *const React, key: Key) bool {
-        const n = rt.nodes.get(key) orelse return false;
+    pub fn isPending(cx: *const Context, key: Key) bool {
+        const n = cx.nodes.get(key) orelse return false;
         if (n.job != null) return true;
-        const w = rt.cells.items[key.cell].writer orelse return false;
-        const sn = rt.nodes.get(.{ .obj = key.obj, .cell = w }) orelse return false;
+        const w = cx.rt.cells.items[key.cell].writer orelse return false;
+        const sn = cx.nodes.get(.{ .obj = key.obj, .cell = w }) orelse return false;
         return sn.job != null;
     }
 
@@ -2107,60 +2250,60 @@ pub const React = struct {
     /// own, each result whose inputs have not changed since it was
     /// prepared is written and propagates; a stale one is dropped and its
     /// step runs again if observed. Returns how many arrived.
-    pub fn poll(rt: *React) usize {
-        rt.quiet();
+    pub fn poll(cx: *Context) usize {
+        cx.quiet();
         var ready: std.ArrayList(*Node) = .empty;
-        defer ready.deinit(rt.al);
-        var it = rt.nodes.valueIterator();
-        while (it.next()) |np| if (np.*.job) |j| if (j.done.load(.acquire)) ready.append(rt.al, np.*) catch {};
+        defer ready.deinit(cx.txns.al);
+        var it = cx.nodes.valueIterator();
+        while (it.next()) |np| if (np.*.job) |j| if (j.done.load(.acquire)) ready.append(cx.txns.al, np.*) catch {};
         if (ready.items.len == 0) return 0;
         std.mem.sort(*Node, ready.items, {}, lessSeq);
-        rt.txns.begin();
+        cx.txns.begin();
         for (ready.items) |n| {
             const job = n.job.?;
             if (job.thread) |t| t.join();
             job.thread = null;
             var stale = false;
-            for (n.deps.items) |d| if (rt.nodes.get(d)) |dn| if (dn.changed_at > job.prepared_at) {
+            for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| if (dn.changed_at > job.prepared_at) {
                 stale = true;
             };
-            const cell = rt.cells.items[n.key.cell];
+            const cell = cx.rt.cells.items[n.key.cell];
             if (stale) {
-                rt.dropJob(n);
+                cx.dropJob(n);
                 n.dirty = true;
-                rt.markFrom(n);
+                cx.markFrom(n);
                 continue;
             }
             var staged: std.ArrayList(Staged) = .empty;
             defer {
-                for (staged.items) |x| rt.al.free(x.bytes);
-                staged.deinit(rt.al);
+                for (staged.items) |x| cx.txns.al.free(x.bytes);
+                staged.deinit(cx.txns.al);
             }
-            var ctx: Ctx = .{ .rt = rt, .key = n.key, .staged = &staged, .allowed = cell.writes };
+            var ctx: Ctx = .{ .cx = cx, .key = n.key, .staged = &staged, .allowed = cell.writes };
             if (cell.deferred.?.commit(&ctx, n.key.obj, job.data)) |_| {
-                rt.applyStaged(n.key.obj, staged.items, null);
+                cx.applyStaged(n.key.obj, staged.items, null);
             } else |e| {
                 n.err = e;
-                rt.problem(n.key, e);
+                cx.problem(n.key, e);
             }
-            rt.dropJob(n);
+            cx.dropJob(n);
         }
-        rt.txns.end();
+        cx.txns.end();
         return ready.items.len;
     }
 
     /// Waits for every deferred step in flight and commits them, until none
     /// is left (tests, saving, export).
-    pub fn settled(rt: *React) void {
+    pub fn settled(cx: *Context) void {
         while (true) {
             var any = false;
-            var it = rt.nodes.valueIterator();
+            var it = cx.nodes.valueIterator();
             while (it.next()) |np| if (np.*.job) |j| {
                 any = true;
                 while (!j.done.load(.acquire)) std.Thread.yield() catch {};
             };
             if (!any) return;
-            _ = rt.poll();
+            _ = cx.poll();
         }
     }
 
@@ -2171,28 +2314,28 @@ pub const React = struct {
         l.deinit(al);
     }
 
-    fn anyDiffers(rt: *React, obj: Obj, staged: []const Staged) bool {
-        for (staged) |x| if (rt.nodes.get(.{ .obj = obj, .cell = x.cell })) |n| rt.unpoison(n);
+    fn anyDiffers(cx: *Context, obj: Obj, staged: []const Staged) bool {
+        for (staged) |x| if (cx.nodes.get(.{ .obj = obj, .cell = x.cell })) |n| cx.unpoison(n);
         for (staged) |x| {
-            const wc = rt.cells.items[x.cell];
-            const part = rt.r.part(obj, wc.class) orelse continue;
+            const wc = cx.rt.cells.items[x.cell];
+            const part = cx.rt.r.part(obj, wc.class) orelse continue;
             if (!wc.eql(part[wc.offset..][0..wc.size], x.bytes)) return true;
         }
         return false;
     }
 
-    fn writerStaged(rt: *const React, key: Key) bool {
-        const w = rt.cells.items[key.cell].writer orelse return false;
-        const sn = rt.nodes.get(.{ .obj = key.obj, .cell = w }) orelse return false;
+    fn writerStaged(cx: *const Context, key: Key) bool {
+        const w = cx.rt.cells.items[key.cell].writer orelse return false;
+        const sn = cx.nodes.get(.{ .obj = key.obj, .cell = w }) orelse return false;
         return sn.staged;
     }
 
-    fn dropStaged(rt: *React, n: *Node) void {
+    fn dropStaged(cx: *Context, n: *Node) void {
         var i: usize = 0;
-        while (i < rt.staged_results.items.len) {
-            if (rt.staged_results.items[i].n == n) {
-                var x = rt.staged_results.orderedRemove(i);
-                freeStaged(rt.al, &x.writes);
+        while (i < cx.staged_results.items.len) {
+            if (cx.staged_results.items[i].n == n) {
+                var x = cx.staged_results.orderedRemove(i);
+                freeStaged(cx.txns.al, &x.writes);
             } else i += 1;
         }
         n.staged = false;
@@ -2201,132 +2344,37 @@ pub const React = struct {
     /// The settler's staged writes, at a safepoint: each written if what
     /// its step read has not changed since, else dropped (the step is
     /// dirty again already: the push that changed its input marked it).
-    fn publishStaged(rt: *React) void {
-        const list = rt.staged_results.items;
-        defer rt.staged_results.clearRetainingCapacity();
+    fn publishStaged(cx: *Context) void {
+        const list = cx.staged_results.items;
+        defer cx.staged_results.clearRetainingCapacity();
         for (list) |*x| {
-            defer freeStaged(rt.al, &x.writes);
+            defer freeStaged(cx.txns.al, &x.writes);
             x.n.staged = false;
             var stale = x.n.dirty;
-            for (x.n.deps.items) |d| if (rt.nodes.get(d)) |dn| if (dn.changed_at > x.at) {
+            for (x.n.deps.items) |d| if (cx.nodes.get(d)) |dn| if (dn.changed_at > x.at) {
                 stale = true;
             };
             if (stale) {
                 x.n.dirty = true;
                 continue;
             }
-            rt.applyStaged(x.n.key.obj, x.writes.items, null);
-        }
-    }
-
-    /// Stops the settler at the end of the node it is on (it starts no
-    /// other until `idle`). Every call on the host's side does this first.
-    pub fn quiet(rt: *React) void {
-        if (rt.settler == null) return;
-        if (rt.cancel.load(.acquire)) return;
-        rt.cancel.store(true, .release);
-        rt.lock.lockUncancelable(rt.io.?);
-        rt.lock.unlock(rt.io.?);
-    }
-
-    /// Starts the settler thread (lowest priority is the host's to set, as
-    /// the platform allows).
-    pub fn startSettler(rt: *React, io: std.Io) std.Thread.SpawnError!void {
-        if (rt.settler != null) return;
-        rt.io = io;
-        rt.stop.store(false, .release);
-        rt.cancel.store(true, .release);
-        // The generation the thread starts from is taken here, so an `idle`
-        // right after this is not missed.
-        rt.settler = try std.Thread.spawn(.{}, settleMain, .{ rt, rt.wake.load(.acquire) });
-    }
-
-    pub fn stopSettler(rt: *React) void {
-        const t = rt.settler orelse return;
-        rt.stop.store(true, .release);
-        rt.cancel.store(true, .release);
-        _ = rt.wake.fetchAdd(1, .acq_rel);
-        rt.io.?.futexWake(u32, &rt.wake.raw, 1);
-        t.join();
-        rt.settler = null;
-    }
-
-    /// The host is idle (no transaction pending, no input for a while):
-    /// settling may run until the next call on the host's side.
-    pub fn idle(rt: *React) void {
-        if (rt.settler == null) return;
-        if (rt.staged_results.items.len > 0) {
-            // Publish what was settled last time, as a transaction of the
-            // layer's own (it may make more to settle).
-            rt.txns.begin();
-            rt.txns.end();
-        }
-        rt.settle_skip.clearRetainingCapacity();
-        rt.cancel.store(false, .release);
-        _ = rt.wake.fetchAdd(1, .acq_rel);
-        rt.io.?.futexWake(u32, &rt.wake.raw, 1);
-    }
-
-    /// Waits until the settler has finished with the last `idle` (tests).
-    pub fn waitIdle(rt: *React) void {
-        if (rt.settler == null) return;
-        while (rt.done.load(.acquire) != rt.wake.load(.acquire)) std.Thread.yield() catch {};
-    }
-
-    /// Settles `obj`'s dirty values before others' (higher first): views in
-    /// hidden tabs, recent contexts, what an autosave will need.
-    pub fn hint(rt: *React, obj: Obj, priority: u32) Allocator.Error!void {
-        rt.quiet();
-        if (priority == 0) {
-            _ = rt.hints.remove(obj);
-        } else try rt.hints.put(rt.al, obj, priority);
-    }
-
-    fn settleMain(rt: *React, start: u32) void {
-        const io = rt.io.?;
-        var seen: u32 = start;
-        while (true) {
-            io.futexWaitUncancelable(u32, &rt.wake.raw, seen);
-            seen = rt.wake.load(.acquire);
-            if (rt.stop.load(.acquire)) {
-                rt.done.store(seen, .release);
-                return;
-            }
-            var budget = rt.settle_budget;
-            while (!rt.cancel.load(.acquire)) {
-                if (rt.settle_policy) |p| if (!p.allow(p.ctx)) break;
-                if (rt.settle_budget != 0) {
-                    if (budget == 0) break;
-                    budget -= 1;
-                }
-                rt.lock.lockUncancelable(io);
-                defer rt.lock.unlock(io);
-                if (rt.cancel.load(.acquire)) break;
-                const n = rt.nextToSettle() orelse break;
-                rt.settling = true;
-                rt.ensure(n.key);
-                rt.settling = false;
-                if (n.dirty) {
-                    rt.settle_skip.put(rt.al, n, {}) catch break;
-                } else _ = rt.settled_count.fetchAdd(1, .monotonic);
-            }
-            rt.done.store(seen, .release);
+            cx.applyStaged(x.n.key.obj, x.writes.items, null);
         }
     }
 
     /// The dirty node nobody observes most likely to be read next: by hint,
     /// then creation order.
-    fn nextToSettle(rt: *React) ?*Node {
+    fn nextToSettle(cx: *Context) ?*Node {
         var best: ?*Node = null;
         var best_p: u32 = 0;
-        var it = rt.nodes.valueIterator();
+        var it = cx.nodes.valueIterator();
         while (it.next()) |np| {
             const n = np.*;
             if (!n.dirty or n.subscribers > 0 or n.staged or n.job != null) continue;
-            const cell = rt.cells.items[n.key.cell];
+            const cell = cx.rt.cells.items[n.key.cell];
             if (cell.kind != .derived and cell.kind != .step) continue;
-            if (cell.deferred != null or rt.settle_skip.contains(n)) continue;
-            const p = rt.hints.get(n.key.obj) orelse 0;
+            if (cell.deferred != null or cx.settle_skip.contains(n)) continue;
+            const p = cx.hints.get(n.key.obj) orelse 0;
             if (best == null or p > best_p or (p == best_p and n.seq < best.?.seq)) {
                 best = n;
                 best_p = p;
@@ -2337,80 +2385,73 @@ pub const React = struct {
 
     // ---------------------------------------------------- introspection
 
-    pub fn cellName(rt: *const React, key: Key, buf: []u8) []const u8 {
-        const c = rt.cells.items[key.cell];
+    pub fn cellName(cx: *const Context, key: Key, buf: []u8) []const u8 {
+        const c = cx.rt.cells.items[key.cell];
         var tb: [128]u8 = undefined;
-        const tn = rt.r.qualifiedName(c.class, &tb);
-        return std.fmt.bufPrint(buf, "{s}#{d}.{s}", .{ tn, rt.objSeq(key.obj), c.name }) catch buf[0..0];
+        const tn = cx.rt.r.qualifiedName(c.class, &tb);
+        return std.fmt.bufPrint(buf, "{s}#{d}.{s}", .{ tn, cx.objSeq(key.obj), c.name }) catch buf[0..0];
     }
 
-    fn objSeq(rt: *const React, obj: Obj) u64 {
-        return if (rt.objects.get(obj)) |o| o.seq else 0;
+    fn objSeq(cx: *const Context, obj: Obj) u64 {
+        return if (cx.objects.get(obj)) |o| o.seq else 0;
     }
 
-    fn sortedNodes(rt: *React) Allocator.Error!std.ArrayList(*Node) {
+    fn sortedNodes(cx: *Context) Allocator.Error!std.ArrayList(*Node) {
         var all: std.ArrayList(*Node) = .empty;
-        var it = rt.nodes.valueIterator();
-        while (it.next()) |n| try all.append(rt.al, n.*);
+        var it = cx.nodes.valueIterator();
+        while (it.next()) |n| try all.append(cx.txns.al, n.*);
         std.mem.sort(*Node, all.items, {}, lessSeq);
         return all;
     }
 
     /// The object-level graph as text: each node, its state, and what it
     /// reads (upstream).
-    pub fn dump(rt: *React, w: *std.Io.Writer) !void {
-        rt.quiet();
-        var all = try rt.sortedNodes();
-        defer all.deinit(rt.al);
+    pub fn dump(cx: *Context, w: *std.Io.Writer) !void {
+        cx.quiet();
+        var all = try cx.sortedNodes();
+        defer all.deinit(cx.txns.al);
         var a: [192]u8 = undefined;
         var b: [192]u8 = undefined;
         for (all.items) |n| {
             try w.print("{s} [{s}{s}{s}]", .{
-                rt.cellName(n.key, &a),
-                @tagName(rt.cells.items[n.key.cell].kind),
+                cx.cellName(n.key, &a),
+                @tagName(cx.rt.cells.items[n.key.cell].kind),
                 if (n.dirty) ", dirty" else "",
                 if (n.subscribers > 0) ", observed" else "",
             });
             if (n.deps.items.len > 0) {
                 try w.writeAll(" <-");
-                for (n.deps.items) |d| try w.print(" {s}", .{rt.cellName(d, &b)});
+                for (n.deps.items) |d| try w.print(" {s}", .{cx.cellName(d, &b)});
             }
             try w.writeAll("\n");
         }
     }
 
     /// The object-level graph for Graphviz: edges point downstream.
-    pub fn dumpDot(rt: *React, w: *std.Io.Writer) !void {
-        var all = try rt.sortedNodes();
-        defer all.deinit(rt.al);
+    pub fn dumpDot(cx: *Context, w: *std.Io.Writer) !void {
+        var all = try cx.sortedNodes();
+        defer all.deinit(cx.txns.al);
         var a: [192]u8 = undefined;
         var b: [192]u8 = undefined;
         try w.writeAll("digraph gom {\n");
         for (all.items) |n| {
-            try w.print("  \"{s}\"{s};\n", .{ rt.cellName(n.key, &a), if (n.dirty) " [style=dashed]" else "" });
-            for (n.deps.items) |d| try w.print("  \"{s}\" -> \"{s}\";\n", .{ rt.cellName(d, &b), rt.cellName(n.key, &a) });
+            try w.print("  \"{s}\"{s};\n", .{ cx.cellName(n.key, &a), if (n.dirty) " [style=dashed]" else "" });
+            for (n.deps.items) |d| try w.print("  \"{s}\" -> \"{s}\";\n", .{ cx.cellName(d, &b), cx.cellName(n.key, &a) });
         }
         try w.writeAll("}\n");
     }
 
-    /// The class-level step order, by name.
-    pub fn stepNames(rt: *const React, out: [][]const u8) [][]const u8 {
-        const n = @min(out.len, rt.step_order.items.len);
-        for (rt.step_order.items[0..n], 0..) |c, i| out[i] = rt.cells.items[c].name;
-        return out[0..n];
-    }
-
     /// Debug: the number of steps whose recorded upstream differs from a
     /// fresh walk of their declarations and references.
-    pub fn check(rt: *React) Allocator.Error!usize {
+    pub fn check(cx: *Context) Allocator.Error!usize {
         var bad: usize = 0;
-        var it = rt.nodes.valueIterator();
+        var it = cx.nodes.valueIterator();
         while (it.next()) |np| {
             const n = np.*;
-            if (rt.cells.items[n.key.cell].kind != .step) continue;
+            if (cx.rt.cells.items[n.key.cell].kind != .step) continue;
             var fresh: std.ArrayList(Key) = .empty;
-            defer fresh.deinit(rt.al);
-            try rt.staticDeps(n, &fresh);
+            defer fresh.deinit(cx.txns.al);
+            try cx.staticDeps(n, &fresh);
             if (fresh.items.len != n.deps.items.len) {
                 bad += 1;
                 continue;
@@ -2421,6 +2462,61 @@ pub const React = struct {
             };
         }
         return bad;
+    }
+
+    /// Takes the settler off this context, at the end of the node it is on
+    /// (it comes back at the next `idle`). Every call on the host's side
+    /// does this first.
+    pub fn quiet(cx: *Context) void {
+        const s = &cx.rt.settler;
+        if (s.of.load(.acquire) != cx) return;
+        s.put(cx, null);
+    }
+
+    /// The host is idle (no transaction pending, no input for a while):
+    /// settling may run until the next call on the host's side.
+    pub fn idle(cx: *Context) void {
+        const s = &cx.rt.settler;
+        if (s.thread == null) return;
+        cx.quiet();
+        if (cx.staged_results.items.len > 0) {
+            // Publish what was settled last time, as a transaction of the
+            // layer's own (it may make more to settle).
+            cx.txns.begin();
+            cx.txns.end();
+        }
+        cx.settle_skip.clearRetainingCapacity();
+        s.put(null, cx);
+        _ = s.wake.fetchAdd(1, .acq_rel);
+        s.io.?.futexWake(u32, &s.wake.raw, 1);
+    }
+
+    /// Waits until the settler has finished with the last `idle` (tests).
+    pub fn waitIdle(cx: *Context) void {
+        const s = &cx.rt.settler;
+        if (s.thread == null) return;
+        while (s.done.load(.acquire) != s.wake.load(.acquire)) std.Thread.yield() catch {};
+    }
+
+    /// Settles `obj`'s dirty values before others' (higher first): views in
+    /// hidden tabs, recent contexts, what an autosave will need.
+    pub fn hint(cx: *Context, obj: Obj, priority: u32) Allocator.Error!void {
+        cx.quiet();
+        if (priority == 0) {
+            _ = cx.hints.remove(obj);
+        } else try cx.hints.put(cx.txns.al, obj, priority);
+    }
+
+    /// The settler's: one node brought up to date; false: none is left.
+    fn settleOne(cx: *Context) bool {
+        const n = cx.nextToSettle() orelse return false;
+        cx.settling = true;
+        cx.ensure(n.key);
+        cx.settling = false;
+        if (n.dirty) {
+            cx.settle_skip.put(cx.txns.al, n, {}) catch return false;
+        } else cx.counts.settled += 1;
+        return true;
     }
 };
 
@@ -2468,21 +2564,20 @@ fn calcSheet(c: *Ctx, s: *Sheet) anyerror!void {
 
 const Fixture = struct {
     r: Registry = .{},
-    t: Txns = undefined,
     rt: React = undefined,
+    cx: Context = undefined,
 
     fn init(f: *Fixture, comptime classes: anytype) !void {
         const al = testing.allocator;
         try model.Static(classes).register(&f.r, al);
-        f.t = .{ .r = &f.r, .al = al };
-        f.t.attach();
-        f.rt = .{ .r = &f.r, .al = al, .txns = &f.t };
-        try f.rt.attach();
+        f.r.structure_guard = true;
+        f.rt = .{ .r = &f.r, .al = al };
+        f.cx = .init(&f.rt, al);
     }
 
     fn deinit(f: *Fixture) void {
+        f.cx.deinit();
         f.rt.deinit();
-        f.t.deinit();
         f.r.deinit(testing.allocator);
     }
 };
@@ -2492,49 +2587,49 @@ test "react: derived values are memoized, pulled when read, cut off when unchang
     try f.init(.{Cellar});
     defer f.deinit();
     try f.rt.register(Cellar);
-    const rt = &f.rt;
+    const cx = &f.cx;
 
-    f.t.begin();
-    const o = try f.t.createAs(Cellar);
-    try rt.set(o, Cellar, "a", 2);
-    try rt.set(o, Cellar, "b", 3);
-    f.t.end();
+    f.cx.txns.begin();
+    const o = try f.cx.txns.createAs(Cellar);
+    try cx.set(o, Cellar, "a", 2);
+    try cx.set(o, Cellar, "b", 3);
+    f.cx.txns.end();
 
     Cellar.sums = 0;
-    try testing.expectEqual(@as(i64, 10), try rt.get(o, Cellar, "double"));
-    try testing.expectEqual(@as(i64, 5), try rt.get(o, Cellar, "sum"));
+    try testing.expectEqual(@as(i64, 10), try cx.get(o, Cellar, "double"));
+    try testing.expectEqual(@as(i64, 5), try cx.get(o, Cellar, "sum"));
     try testing.expectEqual(@as(usize, 1), Cellar.sums); // memoized
 
     // Nothing observes it: a write only marks it dirty.
-    f.t.begin();
-    try rt.set(o, Cellar, "a", 4);
-    f.t.end();
+    f.cx.txns.begin();
+    try cx.set(o, Cellar, "a", 4);
+    f.cx.txns.end();
     try testing.expectEqual(@as(usize, 1), Cellar.sums);
-    try testing.expect(rt.isDirty(rt.keyOf(o, Cellar, "double").?));
-    try testing.expectEqual(@as(i64, 14), try rt.get(o, Cellar, "double"));
+    try testing.expect(cx.isDirty(cx.keyOf(o, Cellar, "double").?));
+    try testing.expectEqual(@as(i64, 14), try cx.get(o, Cellar, "double"));
     try testing.expectEqual(@as(usize, 2), Cellar.sums);
 
     // A change that leaves the sum the same stops at it: double is not run.
-    const runs = rt.runs;
-    f.t.begin();
-    try rt.set(o, Cellar, "a", 3);
-    try rt.set(o, Cellar, "b", 4);
-    f.t.end();
-    try testing.expectEqual(@as(i64, 14), try rt.get(o, Cellar, "double"));
-    try testing.expectEqual(runs + 1, rt.runs);
+    const runs = cx.counts.runs;
+    f.cx.txns.begin();
+    try cx.set(o, Cellar, "a", 3);
+    try cx.set(o, Cellar, "b", 4);
+    f.cx.txns.end();
+    try testing.expectEqual(@as(i64, 14), try cx.get(o, Cellar, "double"));
+    try testing.expectEqual(runs + 1, cx.counts.runs);
 
     // Subscribed: recomputed at the transaction's end.
-    const sub = try rt.subscribe(o, Cellar, "double");
-    f.t.begin();
-    try rt.set(o, Cellar, "b", 10);
-    f.t.end();
-    try testing.expect(!rt.isDirty(sub.key));
+    const sub = try cx.subscribe(o, Cellar, "double");
+    f.cx.txns.begin();
+    try cx.set(o, Cellar, "b", 10);
+    f.cx.txns.end();
+    try testing.expect(!cx.isDirty(sub.key));
     try testing.expectEqual(@as(usize, 4), Cellar.sums);
-    rt.unsubscribe(sub);
+    cx.unsubscribe(sub);
 
-    f.t.begin();
-    try f.t.destroy(o);
-    f.t.end();
+    f.cx.txns.begin();
+    try f.cx.txns.destroy(o);
+    f.cx.txns.end();
 }
 
 test "react: steps chain state through references, in order, cut off when unchanged" {
@@ -2543,64 +2638,65 @@ test "react: steps chain state through references, in order, cut off when unchan
     defer f.deinit();
     try f.rt.register(Sheet);
     const rt = &f.rt;
+    const cx = &f.cx;
     _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
 
     // a <- b <- c (c reads b's values, b reads a's).
-    f.t.begin();
-    const a = try f.t.createAs(Sheet);
-    const b = try f.t.createAs(Sheet);
-    const c = try f.t.createAs(Sheet);
+    f.cx.txns.begin();
+    const a = try f.cx.txns.createAs(Sheet);
+    const b = try f.cx.txns.createAs(Sheet);
+    const c = try f.cx.txns.createAs(Sheet);
     var bsrc = [_]model.Ref(Sheet){.of(a)};
     var csrc = [_]model.Ref(Sheet){.of(b)};
     f.r.partAs(Sheet, b).?.sources = &bsrc;
     f.r.partAs(Sheet, c).?.sources = &csrc;
-    try rt.set(a, Sheet, "input", 1);
-    try rt.set(b, Sheet, "input", 10);
-    try rt.set(c, Sheet, "input", 100);
-    f.t.end();
+    try cx.set(a, Sheet, "input", 1);
+    try cx.set(b, Sheet, "input", 10);
+    try cx.set(c, Sheet, "input", 100);
+    f.cx.txns.end();
     // References set by hand before the objects were taken in: wired at
     // the end of the transaction that made them.
-    try testing.expectEqual(@as(usize, 0), try rt.check());
+    try testing.expectEqual(@as(usize, 0), try cx.check());
 
-    const sub = try rt.subscribe(c, Sheet, "values");
-    f.t.begin();
-    try rt.set(a, Sheet, "input", 2);
-    f.t.end();
+    const sub = try cx.subscribe(c, Sheet, "values");
+    f.cx.txns.begin();
+    try cx.set(a, Sheet, "input", 2);
+    f.cx.txns.end();
     try testing.expectEqual(@as(i64, 112), f.r.partAs(Sheet, c).?.values);
     try testing.expectEqual(@as(i64, 12), f.r.partAs(Sheet, b).?.values);
 
     // Writing a step's field directly is refused.
-    f.t.begin();
-    try testing.expectError(error.WrittenByStep, rt.set(a, Sheet, "values", 1));
-    f.t.end();
+    f.cx.txns.begin();
+    try testing.expectError(error.WrittenByStep, cx.set(a, Sheet, "values", 1));
+    f.cx.txns.end();
 
     // A loop between objects: a reads c. Flagged, values written so far stand.
     var asrc = [_]model.Ref(Sheet){.of(c)};
-    f.t.begin();
+    f.cx.txns.begin();
     f.r.partAs(Sheet, a).?.sources = &asrc;
-    try f.t.setRef(a, asrc[0].slot(), c); // logged: a's step is wired again
-    try rt.set(a, Sheet, "input", 3);
-    f.t.end();
+    try f.cx.txns.setRef(a, asrc[0].slot(), c); // logged: a's step is wired again
+    try cx.set(a, Sheet, "input", 3);
+    f.cx.txns.end();
     var cycles: usize = 0;
-    for (rt.problems.items) |p| if (p.err == error.Cycle) {
+    for (cx.problems.items) |p| if (p.err == error.Cycle) {
         cycles += 1;
     };
     try testing.expect(cycles > 0);
-    rt.unsubscribe(sub);
+    cx.unsubscribe(sub);
 
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try rt.dump(&w);
+    try cx.dump(&w);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "sheet.calc") != null);
 
-    f.t.begin();
+    f.cx.txns.begin();
     f.r.partAs(Sheet, a).?.sources = &.{};
     f.r.partAs(Sheet, b).?.sources = &.{};
     f.r.partAs(Sheet, c).?.sources = &.{};
-    try f.t.destroy(a);
-    try f.t.destroy(b);
-    try f.t.destroy(c);
-    f.t.end();
+    try f.cx.txns.destroy(a);
+    try f.cx.txns.destroy(b);
+    try f.cx.txns.destroy(c);
+    f.cx.txns.end();
 }
 
 const Pair = struct {
@@ -2627,6 +2723,7 @@ test "react: steps refused when they would loop, write twice or read their own w
     defer f.deinit();
     try f.rt.register(Pair);
     const rt = &f.rt;
+    const cx = &f.cx;
     const s1 = try rt.step(.{ .name = "x>y", .on = Pair, .reads = .{"x"}, .writes = .{"y"}, .run = xToY });
     _ = s1;
     try testing.expectError(error.Cycle, rt.step(.{ .name = "y>x", .on = Pair, .reads = .{"y"}, .writes = .{"x"}, .run = yToX }));
@@ -2638,14 +2735,14 @@ test "react: steps refused when they would loop, write twice or read their own w
     try testing.expectEqualStrings("x>y", order[0]);
     try testing.expectEqualStrings("y>z", order[1]);
 
-    f.t.begin();
-    const p = try f.t.createAs(Pair);
-    try rt.set(p, Pair, "x", 7);
-    f.t.end();
-    try testing.expectEqual(@as(i64, 7), try rt.get(p, Pair, "z"));
-    f.t.begin();
-    try f.t.destroy(p);
-    f.t.end();
+    f.cx.txns.begin();
+    const p = try f.cx.txns.createAs(Pair);
+    try cx.set(p, Pair, "x", 7);
+    f.cx.txns.end();
+    try testing.expectEqual(@as(i64, 7), try cx.get(p, Pair, "z"));
+    f.cx.txns.begin();
+    try f.cx.txns.destroy(p);
+    f.cx.txns.end();
 }
 
 const Gauge = struct {
@@ -2701,22 +2798,23 @@ test "react: effects run before and after propagation, tear down, queue actions 
     defer f.deinit();
     try f.rt.register(Gauge);
     const rt = &f.rt;
+    const cx = &f.cx;
     const post = try rt.effect(.{ .name = "gauge.redraw", .on = Gauge, .run = Gauge.post });
     _ = try rt.effect(.{ .name = "gauge.before", .on = Gauge, .when = .pre, .run = Gauge.pre });
     _ = try rt.effect(.{ .name = "model.changed", .run = Gauge.whole });
 
-    f.t.begin();
-    const g = try f.t.createAs(Gauge);
-    try rt.set(g, Gauge, "level", 3);
-    f.t.end();
+    f.cx.txns.begin();
+    const g = try f.cx.txns.createAs(Gauge);
+    try cx.set(g, Gauge, "level", 3);
+    f.cx.txns.end();
     // First run of each at the end of the transaction that made it.
     try testing.expectEqual(@as(usize, 1), Gauge.n_post);
     try testing.expectEqual(@as(i64, 30), Gauge.seen_post[0]);
     try testing.expectEqual(@as(usize, 1), Gauge.root_runs);
 
-    f.t.begin();
-    try rt.set(g, Gauge, "level", 4);
-    f.t.end();
+    f.cx.txns.begin();
+    try cx.set(g, Gauge, "level", 4);
+    f.cx.txns.end();
     // Post: the settled value, after its last teardown.
     try testing.expectEqual(@as(i64, 40), Gauge.seen_post[1]);
     try testing.expectEqual(@as(usize, 1), Gauge.teardowns);
@@ -2725,9 +2823,9 @@ test "react: effects run before and after propagation, tear down, queue actions 
 
     // An effect asking for an action: it runs after, in its own
     // transaction, and the effect sees its result.
-    f.t.begin();
-    try rt.set(g, Gauge, "level", 99);
-    f.t.end();
+    f.cx.txns.begin();
+    try cx.set(g, Gauge, "level", 99);
+    f.cx.txns.end();
     try testing.expectEqual(@as(i64, 990), Gauge.seen_post[2]);
     try testing.expectEqual(@as(i64, 500), Gauge.seen_post[3]);
     try testing.expectEqual(@as(i64, 50), f.r.partAs(Gauge, g).?.level);
@@ -2735,11 +2833,12 @@ test "react: effects run before and after propagation, tear down, queue actions 
     // Removing the effect tears it down; destroying the object too.
     const before = Gauge.teardowns;
     rt.removeEffect(post);
+    try cx.refresh();
     try testing.expectEqual(before + 1, Gauge.teardowns);
-    f.t.begin();
-    try rt.set(g, Gauge, "level", 5);
-    try f.t.destroy(g);
-    f.t.end();
+    f.cx.txns.begin();
+    try cx.set(g, Gauge, "level", 5);
+    try f.cx.txns.destroy(g);
+    f.cx.txns.end();
     try testing.expectEqual(@as(usize, 4), Gauge.n_post);
 }
 
@@ -2749,6 +2848,7 @@ test "react: independent parts propagate on separate threads, the end waits for 
     defer f.deinit();
     try f.rt.register(Sheet);
     const rt = &f.rt;
+    const cx = &f.cx;
     rt.threads = 4;
     _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
 
@@ -2756,54 +2856,54 @@ test "react: independent parts propagate on separate threads, the end waits for 
     const chains = 8;
     var objs: [chains][3]Obj = undefined;
     var refs: [chains][2][1]model.Ref(Sheet) = undefined;
-    f.t.begin();
+    f.cx.txns.begin();
     for (0..chains) |i| {
-        for (0..3) |j| objs[i][j] = try f.t.createAs(Sheet);
+        for (0..3) |j| objs[i][j] = try f.cx.txns.createAs(Sheet);
         for (0..2) |j| {
             refs[i][j] = .{.of(objs[i][j])};
             f.r.partAs(Sheet, objs[i][j + 1]).?.sources = &refs[i][j];
         }
     }
-    f.t.end();
+    f.cx.txns.end();
     var subs: [chains]Sub = undefined;
-    for (0..chains) |i| subs[i] = try rt.subscribe(objs[i][2], Sheet, "values");
+    for (0..chains) |i| subs[i] = try cx.subscribe(objs[i][2], Sheet, "values");
 
-    f.t.begin();
-    for (0..chains) |i| for (0..3) |j| try rt.set(objs[i][j], Sheet, "input", @intCast(i * 100 + j));
-    f.t.end();
-    try testing.expectEqual(@as(usize, chains), rt.last_parts);
+    f.cx.txns.begin();
+    for (0..chains) |i| for (0..3) |j| try cx.set(objs[i][j], Sheet, "input", @intCast(i * 100 + j));
+    f.cx.txns.end();
+    try testing.expectEqual(@as(usize, chains), cx.counts.parts);
     for (0..chains) |i| {
         const base: i64 = @intCast(i * 100);
         try testing.expectEqual(3 * base + 3, f.r.partAs(Sheet, objs[i][2]).?.values);
-        try testing.expect(!rt.isDirty(subs[i].key));
+        try testing.expect(!cx.isDirty(subs[i].key));
     }
-    try testing.expectEqual(@as(usize, 0), try rt.check());
+    try testing.expectEqual(@as(usize, 0), try cx.check());
 
     // The same done serially gives the same values and the same trace.
     var traced: std.ArrayList(TraceEntry) = .empty;
     defer traced.deinit(testing.allocator);
-    f.t.begin();
-    for (0..chains) |i| try rt.set(objs[i][0], Sheet, "input", 7);
-    f.t.end();
-    try traced.appendSlice(testing.allocator, rt.trace.items);
+    f.cx.txns.begin();
+    for (0..chains) |i| try cx.set(objs[i][0], Sheet, "input", 7);
+    f.cx.txns.end();
+    try traced.appendSlice(testing.allocator, cx.trace.items);
     var par: [chains]i64 = undefined;
     for (0..chains) |i| par[i] = f.r.partAs(Sheet, objs[i][2]).?.values;
     rt.threads = 1;
-    f.t.begin();
-    for (0..chains) |i| try rt.set(objs[i][0], Sheet, "input", 6);
-    f.t.end();
-    f.t.begin();
-    for (0..chains) |i| try rt.set(objs[i][0], Sheet, "input", 7);
-    f.t.end();
+    f.cx.txns.begin();
+    for (0..chains) |i| try cx.set(objs[i][0], Sheet, "input", 6);
+    f.cx.txns.end();
+    f.cx.txns.begin();
+    for (0..chains) |i| try cx.set(objs[i][0], Sheet, "input", 7);
+    f.cx.txns.end();
     for (0..chains) |i| try testing.expectEqual(par[i], f.r.partAs(Sheet, objs[i][2]).?.values);
-    try testing.expectEqual(traced.items.len, rt.trace.items.len);
+    try testing.expectEqual(traced.items.len, cx.trace.items.len);
 
-    f.t.begin();
+    f.cx.txns.begin();
     for (0..chains) |i| for (0..3) |j| {
         f.r.partAs(Sheet, objs[i][j]).?.sources = &.{};
-        try f.t.destroy(objs[i][j]);
+        try f.cx.txns.destroy(objs[i][j]);
     };
-    f.t.end();
+    f.cx.txns.end();
 }
 
 const Part = struct {
@@ -2838,36 +2938,37 @@ test "react: deferred steps run off the safepoint, commit only if their inputs a
     defer f.deinit();
     try f.rt.register(Part);
     const rt = &f.rt;
+    const cx = &f.cx;
     _ = try rt.step(.{ .name = "part.solve", .on = Part, .reads = .{"size"}, .writes = .{"solid"}, .deferred = .{ .prepare = Solve.prepare, .compute = Solve.compute, .commit = Solve.commit } });
 
-    f.t.begin();
-    const p = try f.t.createAs(Part);
-    try rt.set(p, Part, "size", 5);
-    f.t.end();
-    const sub = try rt.subscribe(p, Part, "solid");
-    f.t.begin();
-    try rt.set(p, Part, "size", 6);
-    f.t.end();
+    f.cx.txns.begin();
+    const p = try f.cx.txns.createAs(Part);
+    try cx.set(p, Part, "size", 5);
+    f.cx.txns.end();
+    const sub = try cx.subscribe(p, Part, "solid");
+    f.cx.txns.begin();
+    try cx.set(p, Part, "size", 6);
+    f.cx.txns.end();
     // The transaction ended without waiting: the old value, marked pending.
-    try testing.expect(rt.isPending(sub.key));
-    rt.settled();
-    try testing.expect(!rt.isPending(sub.key));
+    try testing.expect(cx.isPending(sub.key));
+    cx.settled();
+    try testing.expect(!cx.isPending(sub.key));
     try testing.expectEqual(@as(i64, 12), f.r.partAs(Part, p).?.solid);
 
     // Two quick changes: the first result is stale on arrival, dropped,
     // and the step runs again for the second.
-    f.t.begin();
-    try rt.set(p, Part, "size", 7);
-    f.t.end();
-    f.t.begin();
-    try rt.set(p, Part, "size", 8);
-    f.t.end();
-    rt.settled();
+    f.cx.txns.begin();
+    try cx.set(p, Part, "size", 7);
+    f.cx.txns.end();
+    f.cx.txns.begin();
+    try cx.set(p, Part, "size", 8);
+    f.cx.txns.end();
+    cx.settled();
     try testing.expectEqual(@as(i64, 16), f.r.partAs(Part, p).?.solid);
-    rt.unsubscribe(sub);
-    f.t.begin();
-    try f.t.destroy(p);
-    f.t.end();
+    cx.unsubscribe(sub);
+    f.cx.txns.begin();
+    try f.cx.txns.destroy(p);
+    f.cx.txns.end();
 }
 
 test "react: idle settling brings unobserved branches up to date in the background, staged steps published at the next safepoint" {
@@ -2877,25 +2978,26 @@ test "react: idle settling brings unobserved branches up to date in the backgrou
     try f.rt.register(Cellar);
     try f.rt.register(Sheet);
     const rt = &f.rt;
+    const cx = &f.cx;
     _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
 
-    f.t.begin();
-    const c1 = try f.t.createAs(Cellar);
-    const c2 = try f.t.createAs(Cellar);
-    const a = try f.t.createAs(Sheet);
-    const b = try f.t.createAs(Sheet);
+    f.cx.txns.begin();
+    const c1 = try f.cx.txns.createAs(Cellar);
+    const c2 = try f.cx.txns.createAs(Cellar);
+    const a = try f.cx.txns.createAs(Sheet);
+    const b = try f.cx.txns.createAs(Sheet);
     var bsrc = [_]model.Ref(Sheet){.of(a)};
     f.r.partAs(Sheet, b).?.sources = &bsrc;
-    try rt.set(c1, Cellar, "a", 1);
-    try rt.set(c2, Cellar, "a", 2);
-    try rt.set(a, Sheet, "input", 5);
-    try rt.set(b, Sheet, "input", 1);
-    f.t.end();
+    try cx.set(c1, Cellar, "a", 1);
+    try cx.set(c2, Cellar, "a", 2);
+    try cx.set(a, Sheet, "input", 5);
+    try cx.set(b, Sheet, "input", 1);
+    f.cx.txns.end();
     // Nobody observes anything: all of it is dirty.
-    const d1 = rt.keyOf(c1, Cellar, "double").?;
-    _ = try rt.nodeOf(d1);
-    _ = try rt.nodeOf(rt.keyOf(c2, Cellar, "double").?);
-    try testing.expect(rt.isDirty(d1));
+    const d1 = cx.keyOf(c1, Cellar, "double").?;
+    _ = try cx.nodeOf(d1);
+    _ = try cx.nodeOf(cx.keyOf(c2, Cellar, "double").?);
+    try testing.expect(cx.isDirty(d1));
 
     // A policy saying no (on battery, say): nothing is settled.
     const No = struct {
@@ -2904,49 +3006,49 @@ test "react: idle settling brings unobserved branches up to date in the backgrou
         }
     };
     try rt.startSettler(testing.io);
-    rt.settle_policy = .{ .allow = No.allow };
-    rt.idle();
-    rt.waitIdle();
-    try testing.expect(rt.isDirty(d1));
-    rt.settle_policy = null;
+    rt.settler.policy = .{ .allow = No.allow };
+    cx.idle();
+    cx.waitIdle();
+    try testing.expect(cx.isDirty(d1));
+    rt.settler.policy = null;
 
-    try rt.hint(c2, 5);
-    rt.idle();
-    rt.waitIdle();
-    try testing.expect(!rt.isDirty(d1));
-    try testing.expect(!rt.isDirty(rt.keyOf(c2, Cellar, "double").?));
+    try cx.hint(c2, 5);
+    cx.idle();
+    cx.waitIdle();
+    try testing.expect(!cx.isDirty(d1));
+    try testing.expect(!cx.isDirty(cx.keyOf(c2, Cellar, "double").?));
     // Already computed: reading it runs nothing.
-    const runs = rt.runs;
-    try testing.expectEqual(@as(i64, 4), try rt.get(c2, Cellar, "double"));
-    try testing.expectEqual(runs, rt.runs);
+    const runs = cx.counts.runs;
+    try testing.expectEqual(@as(i64, 4), try cx.get(c2, Cellar, "double"));
+    try testing.expectEqual(runs, cx.counts.runs);
 
     // The first sheet's step ran in the background, its write staged (the
     // field as it was); the second could not run yet.
     try testing.expectEqual(@as(i64, 0), f.r.partAs(Sheet, a).?.values);
-    try testing.expect(rt.isDirty(rt.keyOf(b, Sheet, "values").?));
+    try testing.expect(cx.isDirty(cx.keyOf(b, Sheet, "values").?));
     // The next idle publishes it (a safepoint), then settles what follows.
-    rt.idle();
-    rt.waitIdle();
+    cx.idle();
+    cx.waitIdle();
     try testing.expectEqual(@as(i64, 5), f.r.partAs(Sheet, a).?.values);
-    rt.idle();
-    rt.waitIdle();
+    cx.idle();
+    cx.waitIdle();
     try testing.expectEqual(@as(i64, 6), f.r.partAs(Sheet, b).?.values);
-    try testing.expect(rt.settled_count.load(.acquire) >= 4);
+    try testing.expect(cx.counts.settled >= 4);
 
     // A transaction stops it; a stale staged result is dropped.
-    f.t.begin();
-    try rt.set(a, Sheet, "input", 9);
-    f.t.end();
+    f.cx.txns.begin();
+    try cx.set(a, Sheet, "input", 9);
+    f.cx.txns.end();
     rt.stopSettler();
-    try testing.expectEqual(@as(i64, 10), try rt.get(b, Sheet, "values"));
+    try testing.expectEqual(@as(i64, 10), try cx.get(b, Sheet, "values"));
 
-    f.t.begin();
+    f.cx.txns.begin();
     f.r.partAs(Sheet, b).?.sources = &.{};
-    try f.t.destroy(a);
-    try f.t.destroy(b);
-    try f.t.destroy(c1);
-    try f.t.destroy(c2);
-    f.t.end();
+    try f.cx.txns.destroy(a);
+    try f.cx.txns.destroy(b);
+    try f.cx.txns.destroy(c1);
+    try f.cx.txns.destroy(c2);
+    f.cx.txns.end();
 }
 
 const Loopy = struct {
@@ -2973,39 +3075,40 @@ test "react: loops through steps that opt in iterate to convergence, else are fl
     defer f.deinit();
     try f.rt.register(Loopy);
     const rt = &f.rt;
+    const cx = &f.cx;
     _ = try rt.step(.{ .name = "loopy", .on = Loopy, .reads = .{"input"}, .via = .{.{ "other", Loopy, "value" }}, .writes = .{"value"}, .run = loopyStep, .iterate = .{ .rounds = 200 } });
 
     // a = 1 + b/2, b = 1 + a/2: both 2 at the fixed point.
-    f.t.begin();
-    const a = try f.t.createAs(Loopy);
-    const b = try f.t.createAs(Loopy);
+    f.cx.txns.begin();
+    const a = try f.cx.txns.createAs(Loopy);
+    const b = try f.cx.txns.createAs(Loopy);
     f.r.partAs(Loopy, a).?.other = .of(b);
     f.r.partAs(Loopy, b).?.other = .of(a);
-    try rt.set(a, Loopy, "input", 1);
-    try rt.set(b, Loopy, "input", 1);
-    f.t.end();
-    try testing.expectApproxEqAbs(@as(f64, 2), try rt.get(a, Loopy, "value"), 1e-6);
+    try cx.set(a, Loopy, "input", 1);
+    try cx.set(b, Loopy, "input", 1);
+    f.cx.txns.end();
+    try testing.expectApproxEqAbs(@as(f64, 2), try cx.get(a, Loopy, "value"), 1e-6);
     try testing.expectApproxEqAbs(@as(f64, 2), f.r.partAs(Loopy, b).?.value, 1e-6);
-    try testing.expect(rt.problemOf(rt.keyOf(a, Loopy, "loopy").?) == null);
+    try testing.expect(cx.problemOf(cx.keyOf(a, Loopy, "loopy").?) == null);
 
     // A gain over 1 never settles: flagged, the last round's values stand.
-    const sub = try rt.subscribe(a, Loopy, "value");
-    f.t.begin();
+    const sub = try cx.subscribe(a, Loopy, "value");
+    f.cx.txns.begin();
     f.r.partAs(Loopy, a).?.gain = 2;
     f.r.partAs(Loopy, b).?.gain = 2;
-    try rt.set(a, Loopy, "input", 3);
-    f.t.end();
+    try cx.set(a, Loopy, "input", 3);
+    f.cx.txns.end();
     var flagged = false;
-    for (rt.problems.items) |p| if (p.err == error.NotConverging) {
+    for (cx.problems.items) |p| if (p.err == error.NotConverging) {
         flagged = true;
     };
     try testing.expect(flagged);
-    rt.unsubscribe(sub);
+    cx.unsubscribe(sub);
 
-    f.t.begin();
-    try f.t.destroy(a);
-    try f.t.destroy(b);
-    f.t.end();
+    f.cx.txns.begin();
+    try f.cx.txns.destroy(a);
+    try f.cx.txns.destroy(b);
+    f.cx.txns.end();
 }
 
 const Half = struct {
@@ -3037,30 +3140,31 @@ fn loopPair(comptime opt_in: bool) !void {
     try f.rt.register(Half);
     try f.rt.register(Copy);
     const rt = &f.rt;
+    const cx = &f.cx;
     _ = try rt.step(.{ .name = "half", .on = Half, .via = .{.{ "copy", Copy, "value" }}, .writes = .{"value"}, .run = halfStep, .iterate = opt_in });
     const copy = rt.step(.{ .name = "copy", .on = Copy, .via = .{.{ "half", Half, "value" }}, .writes = .{"value"}, .run = copyStep });
     // Without a step that can end it, the loop is refused when it is made.
     if (!opt_in) return testing.expectError(error.Cycle, copy);
     _ = try copy;
 
-    f.t.begin();
-    const h = try f.t.createAs(Half);
-    const k = try f.t.createAs(Copy);
+    f.cx.txns.begin();
+    const h = try f.cx.txns.createAs(Half);
+    const k = try f.cx.txns.createAs(Copy);
     f.r.partAs(Half, h).?.copy = .of(k);
     f.r.partAs(Copy, k).?.half = .of(h);
-    f.t.end();
-    const v = try rt.get(h, Half, "value");
+    f.cx.txns.end();
+    const v = try cx.get(h, Half, "value");
     var cycle = false;
-    for (rt.problems.items) |p| if (p.err == error.Cycle) {
+    for (cx.problems.items) |p| if (p.err == error.Cycle) {
         cycle = true;
     };
     try testing.expectApproxEqAbs(@as(f64, 2), v, 1e-6);
     try testing.expect(!cycle);
 
-    f.t.begin();
-    try f.t.destroy(h);
-    try f.t.destroy(k);
-    f.t.end();
+    f.cx.txns.begin();
+    try f.cx.txns.destroy(h);
+    try f.cx.txns.destroy(k);
+    f.cx.txns.end();
 }
 
 test "react: one step on a loop that can end the calculation is enough to iterate" {
@@ -3074,29 +3178,30 @@ test "react: a slice of references replaced by hand and reported rewires the ste
     defer f.deinit();
     try f.rt.register(Sheet);
     const rt = &f.rt;
+    const cx = &f.cx;
     _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
-    f.t.begin();
-    const a = try f.t.createAs(Sheet);
-    const b = try f.t.createAs(Sheet);
-    try rt.set(a, Sheet, "input", 5);
-    try rt.set(b, Sheet, "input", 1);
-    f.t.end();
-    try testing.expectEqual(@as(i64, 1), try rt.get(b, Sheet, "values"));
+    f.cx.txns.begin();
+    const a = try f.cx.txns.createAs(Sheet);
+    const b = try f.cx.txns.createAs(Sheet);
+    try cx.set(a, Sheet, "input", 5);
+    try cx.set(b, Sheet, "input", 1);
+    f.cx.txns.end();
+    try testing.expectEqual(@as(i64, 1), try cx.get(b, Sheet, "values"));
     var src = [_]model.Ref(Sheet){.of(a)};
-    f.t.begin();
+    f.cx.txns.begin();
     f.r.partAs(Sheet, b).?.sources = &src;
-    try f.t.rewired(b);
-    f.t.end();
-    try testing.expectEqual(@as(i64, 6), try rt.get(b, Sheet, "values"));
-    f.t.begin();
-    try rt.set(a, Sheet, "input", 7);
-    f.t.end();
-    try testing.expectEqual(@as(i64, 8), try rt.get(b, Sheet, "values"));
-    f.t.begin();
+    try f.cx.txns.rewired(b);
+    f.cx.txns.end();
+    try testing.expectEqual(@as(i64, 6), try cx.get(b, Sheet, "values"));
+    f.cx.txns.begin();
+    try cx.set(a, Sheet, "input", 7);
+    f.cx.txns.end();
+    try testing.expectEqual(@as(i64, 8), try cx.get(b, Sheet, "values"));
+    f.cx.txns.begin();
     f.r.partAs(Sheet, b).?.sources = &.{};
-    try f.t.destroy(a);
-    try f.t.destroy(b);
-    f.t.end();
+    try f.cx.txns.destroy(a);
+    try f.cx.txns.destroy(b);
+    f.cx.txns.end();
 }
 
 test "react: a $state field changed outside a transaction is caught at the next safepoint" {
@@ -3105,38 +3210,39 @@ test "react: a $state field changed outside a transaction is caught at the next 
     defer f.deinit();
     try f.rt.register(Sheet);
     const rt = &f.rt;
+    const cx = &f.cx;
     rt.check_writes = true;
     _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
 
-    f.t.begin();
-    const a = try f.t.createAs(Sheet);
-    try rt.set(a, Sheet, "input", 1);
-    f.t.end();
-    const sub = try rt.subscribe(a, Sheet, "values");
-    defer rt.unsubscribe(sub);
-    f.t.begin();
-    try rt.set(a, Sheet, "input", 2);
-    f.t.end();
-    try testing.expectEqual(@as(usize, 0), rt.outside_writes);
+    f.cx.txns.begin();
+    const a = try f.cx.txns.createAs(Sheet);
+    try cx.set(a, Sheet, "input", 1);
+    f.cx.txns.end();
+    const sub = try cx.subscribe(a, Sheet, "values");
+    defer cx.unsubscribe(sub);
+    f.cx.txns.begin();
+    try cx.set(a, Sheet, "input", 2);
+    f.cx.txns.end();
+    try testing.expectEqual(@as(usize, 0), cx.counts.outside_writes);
     try testing.expectEqual(@as(i64, 2), f.r.partAs(Sheet, a).?.values);
 
     // The mistake: a plain write, nothing logged.
     f.r.partAs(Sheet, a).?.input = 7;
-    f.t.begin();
-    f.t.end();
-    try testing.expectEqual(@as(usize, 1), rt.outside_writes);
-    try testing.expectEqual(@as(usize, 1), rt.problems.items.len);
-    try testing.expectEqual(error.WrittenOutsideTransaction, rt.problems.items[0].err);
+    f.cx.txns.begin();
+    f.cx.txns.end();
+    try testing.expectEqual(@as(usize, 1), cx.counts.outside_writes);
+    try testing.expectEqual(@as(usize, 1), cx.problems.items.len);
+    try testing.expectEqual(error.WrittenOutsideTransaction, cx.problems.items[0].err);
     // Reported only: nothing ran because of it.
     try testing.expectEqual(@as(i64, 2), f.r.partAs(Sheet, a).?.values);
     // A write meant to be quiet is not reported.
-    rt.setQuiet(a, Sheet, "input", 9);
-    f.t.begin();
-    f.t.end();
-    try testing.expectEqual(@as(usize, 1), rt.outside_writes);
-    f.t.begin();
-    try f.t.destroy(a);
-    f.t.end();
+    cx.setQuiet(a, Sheet, "input", 9);
+    f.cx.txns.begin();
+    f.cx.txns.end();
+    try testing.expectEqual(@as(usize, 1), cx.counts.outside_writes);
+    f.cx.txns.begin();
+    try f.cx.txns.destroy(a);
+    f.cx.txns.end();
 }
 
 test "react: a dirty step output nobody observes is poisoned until pulled" {
@@ -3145,32 +3251,33 @@ test "react: a dirty step output nobody observes is poisoned until pulled" {
     defer f.deinit();
     try f.rt.register(Sheet);
     const rt = &f.rt;
+    const cx = &f.cx;
     rt.poison_dirty = true;
     _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
 
-    f.t.begin();
-    const a = try f.t.createAs(Sheet);
-    try rt.set(a, Sheet, "input", 5);
-    f.t.end();
+    f.cx.txns.begin();
+    const a = try f.cx.txns.createAs(Sheet);
+    try cx.set(a, Sheet, "input", 5);
+    f.cx.txns.end();
     // Nothing observes `values`: left dirty, and its bytes poisoned.
     const poisoned: i64 = @bitCast(@as(u64, 0xaaaaaaaaaaaaaaaa));
     try testing.expectEqual(poisoned, f.r.partAs(Sheet, a).?.values);
     // `get` brings it up to date, the real value in place.
-    try testing.expectEqual(@as(i64, 5), try rt.get(a, Sheet, "values"));
+    try testing.expectEqual(@as(i64, 5), try cx.get(a, Sheet, "values"));
     try testing.expectEqual(@as(i64, 5), f.r.partAs(Sheet, a).?.values);
 
     // Dirty again; the next safepoint puts the old bytes back before
     // anything compares them.
-    f.t.begin();
-    try rt.set(a, Sheet, "input", 6);
-    f.t.end();
+    f.cx.txns.begin();
+    try cx.set(a, Sheet, "input", 6);
+    f.cx.txns.end();
     try testing.expectEqual(poisoned, f.r.partAs(Sheet, a).?.values);
-    f.t.begin();
-    f.t.end();
-    try testing.expectEqual(@as(i64, 6), try rt.get(a, Sheet, "values"));
-    f.t.begin();
-    try f.t.destroy(a);
-    f.t.end();
+    f.cx.txns.begin();
+    f.cx.txns.end();
+    try testing.expectEqual(@as(i64, 6), try cx.get(a, Sheet, "values"));
+    f.cx.txns.begin();
+    try f.cx.txns.destroy(a);
+    f.cx.txns.end();
 }
 
 /// The design's link (a bar with a hole at each end) as a compiler of
@@ -3191,7 +3298,7 @@ const LinkDef = struct {
 
     fn mmOf(c: *Ctx, obj: Obj, name: []const u8) !f64 {
         const v = try c.read(obj, name);
-        return v.as(c.rt.r, Length).?.in(units.mm);
+        return v.as(c.cx.rt.r, Length).?.in(units.mm);
     }
     /// `$derived(reach + 2 * rim)`
     fn long(ctx: ?*anyopaque, c: *Ctx, obj: Obj, out: []u8) anyerror!void {
@@ -3229,12 +3336,12 @@ const LinkDef = struct {
         _ = try f.rt.addStep(.{ .name = "hold", .on = d.link, .writes = &.{"end"}, .call = .{ .ctx = d, .run = hold, .serial = serial } });
     }
 
-    fn setLength(d: *LinkDef, rt: *React, o: Obj, name: []const u8, v: f64, u: units.Unit) !void {
+    fn setLength(d: *LinkDef, cx: *Context, o: Obj, name: []const u8, v: f64, u: units.Unit) !void {
         const x: Length = .{ .v = v, .unit = u };
-        try rt.write(o, name, d.length_t, std.mem.asBytes(&x));
+        try cx.write(o, name, d.length_t, std.mem.asBytes(&x));
     }
-    fn endOf(rt: *React, o: Obj) !f64 {
-        return (try rt.read(o, "end")).as(rt.r, f64).?;
+    fn endOf(cx: *Context, o: Obj) !f64 {
+        return (try cx.read(o, "end")).as(cx.rt.r, f64).?;
     }
 };
 
@@ -3245,70 +3352,71 @@ test "react: a class made at run time: state, limits, derived values, a step" {
     var d: LinkDef = .{};
     try d.define(&f, true);
     const rt = &f.rt;
+    const cx = &f.cx;
 
-    f.t.begin();
-    const o = try f.t.create(d.link);
-    f.t.end();
+    f.cx.txns.begin();
+    const o = try f.cx.txns.create(d.link);
+    f.cx.txns.end();
     // Its fields' defaults; nothing runs until it is read.
     try testing.expectEqual(@as(usize, 0), d.holds);
-    try testing.expectEqual(@as(f64, 39), try LinkDef.endOf(rt, o));
+    try testing.expectEqual(@as(f64, 39), try LinkDef.endOf(cx, o));
     try testing.expectEqual(@as(usize, 1), d.holds);
 
     // Read in the transaction that wrote what it depends on.
-    f.t.begin();
-    try d.setLength(rt, o, "reach", 62, LinkDef.units.mm);
-    try testing.expectEqual(@as(f64, 40), try LinkDef.endOf(rt, o));
-    f.t.end();
-    try testing.expectEqual(@as(f64, 40), try LinkDef.endOf(rt, o));
+    f.cx.txns.begin();
+    try d.setLength(cx, o, "reach", 62, LinkDef.units.mm);
+    try testing.expectEqual(@as(f64, 40), try LinkDef.endOf(cx, o));
+    f.cx.txns.end();
+    try testing.expectEqual(@as(f64, 40), try LinkDef.endOf(cx, o));
     try testing.expectEqual(@as(usize, 2), d.holds);
     d.holds = 1;
 
     // Observed: run at the transaction's end, once, whatever it read.
-    const sub = try rt.subscribeTo(o, "hold");
-    f.t.begin();
-    try d.setLength(rt, o, "reach", 90, LinkDef.units.mm);
-    try d.setLength(rt, o, "rim", 1, LinkDef.units.inch);
-    f.t.end();
+    const sub = try cx.subscribeTo(o, "hold");
+    f.cx.txns.begin();
+    try d.setLength(cx, o, "reach", 90, LinkDef.units.mm);
+    try d.setLength(cx, o, "rim", 1, LinkDef.units.inch);
+    f.cx.txns.end();
     try testing.expectEqual(@as(usize, 2), d.holds);
-    try testing.expectApproxEqAbs(@as(f64, 70.4), try LinkDef.endOf(rt, o), 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 70.4), try LinkDef.endOf(cx, o), 1e-9);
 
     // The same length in other parts: `long` comes out the same, so the
     // step is not run again.
-    f.t.begin();
-    try d.setLength(rt, o, "rim", 25.4, LinkDef.units.mm);
-    f.t.end();
+    f.cx.txns.begin();
+    try d.setLength(cx, o, "rim", 25.4, LinkDef.units.mm);
+    f.cx.txns.end();
     try testing.expectEqual(@as(usize, 2), d.holds);
 
     // What is refused.
-    try testing.expectError(error.NotInTransaction, d.setLength(rt, o, "reach", 50, LinkDef.units.mm));
-    f.t.begin();
-    try testing.expectError(error.OutOfRange, d.setLength(rt, o, "reach", 5, LinkDef.units.mm));
-    try testing.expectError(error.OutOfRange, d.setLength(rt, o, "reach", 5, LinkDef.units.inch));
-    try testing.expectError(error.OutOfRange, d.setLength(rt, o, "reach", std.math.nan(f64), LinkDef.units.mm));
+    try testing.expectError(error.NotInTransaction, d.setLength(cx, o, "reach", 50, LinkDef.units.mm));
+    f.cx.txns.begin();
+    try testing.expectError(error.OutOfRange, d.setLength(cx, o, "reach", 5, LinkDef.units.mm));
+    try testing.expectError(error.OutOfRange, d.setLength(cx, o, "reach", 5, LinkDef.units.inch));
+    try testing.expectError(error.OutOfRange, d.setLength(cx, o, "reach", std.math.nan(f64), LinkDef.units.mm));
     const bare: f64 = 50;
-    try testing.expectError(error.WrongType, rt.write(o, "reach", d.f64_t, std.mem.asBytes(&bare)));
-    try testing.expectError(error.WrittenByStep, rt.write(o, "end", d.f64_t, std.mem.asBytes(&bare)));
-    try testing.expectError(error.NotState, rt.write(o, "note", d.f64_t, std.mem.asBytes(&bare)));
-    try testing.expectError(error.NoSuchField, rt.write(o, "long", d.length_t, std.mem.asBytes(&LinkDef.min)));
-    try testing.expectError(error.NoSuchField, rt.write(o, "nothing", d.f64_t, std.mem.asBytes(&bare)));
-    f.t.end();
+    try testing.expectError(error.WrongType, cx.write(o, "reach", d.f64_t, std.mem.asBytes(&bare)));
+    try testing.expectError(error.WrittenByStep, cx.write(o, "end", d.f64_t, std.mem.asBytes(&bare)));
+    try testing.expectError(error.NotState, cx.write(o, "note", d.f64_t, std.mem.asBytes(&bare)));
+    try testing.expectError(error.NoSuchField, cx.write(o, "long", d.length_t, std.mem.asBytes(&LinkDef.min)));
+    try testing.expectError(error.NoSuchField, cx.write(o, "nothing", d.f64_t, std.mem.asBytes(&bare)));
+    f.cx.txns.end();
     try testing.expectEqual(@as(usize, 2), d.holds);
 
     // A step that fails keeps the last result, and says so.
     d.fail = true;
-    f.t.begin();
-    try d.setLength(rt, o, "reach", 30, LinkDef.units.mm);
-    f.t.end();
-    try testing.expectEqual(@as(?anyerror, error.Contradiction), rt.problemOf(sub.key));
-    try testing.expectApproxEqAbs(@as(f64, 70.4), rt.r.number(rt.r.fieldOf(o, "end").?.ptr, d.f64_t).?, 1e-9);
+    f.cx.txns.begin();
+    try d.setLength(cx, o, "reach", 30, LinkDef.units.mm);
+    f.cx.txns.end();
+    try testing.expectEqual(@as(?anyerror, error.Contradiction), cx.problemOf(sub.key));
+    try testing.expectApproxEqAbs(@as(f64, 70.4), cx.rt.r.number(cx.rt.r.fieldOf(o, "end").?.ptr, d.f64_t).?, 1e-9);
     // So does a derived value, which is an error to read.
-    try testing.expectError(error.Contradiction, rt.read(o, "long"));
-    try testing.expectApproxEqAbs(@as(f64, 140.8), rt.last(o, "long").?.as(rt.r, LinkDef.Length).?.v, 1e-9);
+    try testing.expectError(error.Contradiction, cx.read(o, "long"));
+    try testing.expectApproxEqAbs(@as(f64, 140.8), cx.last(o, "long").?.as(cx.rt.r, LinkDef.Length).?.v, 1e-9);
     d.fail = false;
-    f.t.begin();
-    try d.setLength(rt, o, "reach", 40, LinkDef.units.mm);
-    f.t.end();
-    try testing.expectApproxEqAbs(@as(f64, 45.4), try LinkDef.endOf(rt, o), 1e-9);
+    f.cx.txns.begin();
+    try d.setLength(cx, o, "reach", 40, LinkDef.units.mm);
+    f.cx.txns.end();
+    try testing.expectApproxEqAbs(@as(f64, 45.4), try LinkDef.endOf(cx, o), 1e-9);
 
     // Its parameters, for a command line or a property sheet.
     var ps: std.ArrayList(CellId) = .empty;
@@ -3325,9 +3433,9 @@ test "react: a class made at run time: state, limits, derived values, a step" {
     try rt.registerClass(other, &.{.{ .name = "a" }}, &.{});
     try testing.expectError(error.SecondWriter, rt.addStep(.{ .name = "hold 2", .on = d.link, .writes = &.{"end"}, .call = .{ .run = LinkDef.hold } }));
 
-    f.t.begin();
-    try f.t.destroy(o);
-    f.t.end();
+    f.cx.txns.begin();
+    try f.cx.txns.destroy(o);
+    f.cx.txns.end();
 }
 
 test "react: a run-time class over a Zig one, and read through references" {
@@ -3336,6 +3444,7 @@ test "react: a run-time class over a Zig one, and read through references" {
     defer f.deinit();
     const al = testing.allocator;
     const rt = &f.rt;
+    const cx = &f.cx;
     try rt.register(Cellar);
     try rt.register(Sheet);
     const i64_t = try f.r.valueType(al, i64);
@@ -3345,13 +3454,13 @@ test "react: a run-time class over a Zig one, and read through references" {
             const n: *usize = @ptrCast(@alignCast(ctx));
             n.* += 1;
             // The Zig class's derived value and field, by name.
-            const v = (try c.read(obj, "sum")).as(c.rt.r, i64).? + (try c.read(obj, "a")).as(c.rt.r, i64).?;
+            const v = (try c.read(obj, "sum")).as(c.cx.rt.r, i64).? + (try c.read(obj, "a")).as(c.cx.rt.r, i64).?;
             @memcpy(out, std.mem.asBytes(&v));
         }
         fn copy(_: ?*anyopaque, c: *Ctx, obj: Obj, _: []u8) anyerror!void {
-            const at: *const model.Ref(Cellar) = @ptrCast(@alignCast(c.rt.r.fieldOf(obj, "from").?.ptr));
-            const v: i64 = if (at.obj()) |o| (try c.read(o, "a")).as(c.rt.r, i64).? else -1;
-            try c.write("got", c.rt.r.idOf(i64).?, std.mem.asBytes(&v));
+            const at: *const model.Ref(Cellar) = @ptrCast(@alignCast(c.cx.rt.r.fieldOf(obj, "from").?.ptr));
+            const v: i64 = if (at.obj()) |o| (try c.read(o, "a")).as(c.cx.rt.r, i64).? else -1;
+            try c.write("got", c.cx.rt.r.idOf(i64).?, std.mem.asBytes(&v));
         }
     };
     var n: usize = 0;
@@ -3364,33 +3473,33 @@ test "react: a run-time class over a Zig one, and read through references" {
     try rt.registerClass(taker, &.{.{ .name = "got" }}, &.{});
     _ = try rt.addStep(.{ .name = "copy", .on = taker, .via = &.{.{ .field = "from", .target = f.r.idOf(Cellar).?, .name = "a" }}, .writes = &.{"got"}, .call = .{ .run = Fns.copy } });
 
-    f.t.begin();
-    const o = try f.t.create(sub);
-    const t = try f.t.create(taker);
-    try rt.set(o, Cellar, "a", 2);
-    try rt.set(o, Cellar, "b", 3);
-    f.t.end();
-    _ = try rt.subscribeTo(t, "got");
-    try testing.expectEqual(@as(i64, 7), (try rt.read(o, "triple")).as(&f.r, i64).?);
-    try testing.expectEqual(@as(i64, 7), (try rt.read(o, "triple")).as(&f.r, i64).?);
+    f.cx.txns.begin();
+    const o = try f.cx.txns.create(sub);
+    const t = try f.cx.txns.create(taker);
+    try cx.set(o, Cellar, "a", 2);
+    try cx.set(o, Cellar, "b", 3);
+    f.cx.txns.end();
+    _ = try cx.subscribeTo(t, "got");
+    try testing.expectEqual(@as(i64, 7), (try cx.read(o, "triple")).as(&f.r, i64).?);
+    try testing.expectEqual(@as(i64, 7), (try cx.read(o, "triple")).as(&f.r, i64).?);
     try testing.expectEqual(@as(usize, 1), n);
-    try testing.expectEqual(@as(i64, -1), (try rt.read(t, "got")).as(&f.r, i64).?);
+    try testing.expectEqual(@as(i64, -1), (try cx.read(t, "got")).as(&f.r, i64).?);
 
     // Pointed at it: its declared dependency follows the reference.
-    f.t.begin();
-    try f.t.setRef(t, @ptrCast(@alignCast(f.r.fieldOf(t, "from").?.ptr)), o);
-    f.t.end();
-    try testing.expectEqual(@as(i64, 2), (try rt.read(t, "got")).as(&f.r, i64).?);
-    f.t.begin();
-    try rt.set(o, Cellar, "a", 9);
-    f.t.end();
-    try testing.expectEqual(@as(i64, 9), (try rt.read(t, "got")).as(&f.r, i64).?);
-    try testing.expectEqual(@as(i64, 21), (try rt.read(o, "triple")).as(&f.r, i64).?);
+    f.cx.txns.begin();
+    try f.cx.txns.setRef(t, @ptrCast(@alignCast(f.r.fieldOf(t, "from").?.ptr)), o);
+    f.cx.txns.end();
+    try testing.expectEqual(@as(i64, 2), (try cx.read(t, "got")).as(&f.r, i64).?);
+    f.cx.txns.begin();
+    try cx.set(o, Cellar, "a", 9);
+    f.cx.txns.end();
+    try testing.expectEqual(@as(i64, 9), (try cx.read(t, "got")).as(&f.r, i64).?);
+    try testing.expectEqual(@as(i64, 21), (try cx.read(o, "triple")).as(&f.r, i64).?);
 
-    f.t.begin();
-    try f.t.destroy(t);
-    try f.t.destroy(o);
-    f.t.end();
+    f.cx.txns.begin();
+    try f.cx.txns.destroy(t);
+    try f.cx.txns.destroy(o);
+    f.cx.txns.end();
 }
 
 test "react: a script's functions run only on the calling thread" {
@@ -3409,26 +3518,27 @@ test "react: a script's functions run only on the calling thread" {
     var d: LinkDef = .{};
     try d.define(&f, true);
     const rt = &f.rt;
+    const cx = &f.cx;
     rt.threads = 4;
     for (rt.cells.items) |*c| if (c.kind == .step) {
         c.call.?.run = Where.hold;
     };
     var os: [32]Obj = undefined;
-    f.t.begin();
-    for (&os) |*o| o.* = try f.t.create(d.link);
-    f.t.end();
-    for (os) |o| _ = try rt.subscribeTo(o, "end");
-    f.t.begin();
-    for (os, 0..) |o, i| try d.setLength(rt, o, "reach", @floatFromInt(30 + i), LinkDef.units.mm);
-    f.t.end();
-    try testing.expect(rt.last_parts > 1);
+    f.cx.txns.begin();
+    for (&os) |*o| o.* = try f.cx.txns.create(d.link);
+    f.cx.txns.end();
+    for (os) |o| _ = try cx.subscribeTo(o, "end");
+    f.cx.txns.begin();
+    for (os, 0..) |o, i| try d.setLength(cx, o, "reach", @floatFromInt(30 + i), LinkDef.units.mm);
+    f.cx.txns.end();
+    try testing.expect(cx.counts.parts > 1);
     try testing.expectEqual(@as(usize, 32), d.holds);
     try testing.expectEqual(@as(usize, 0), Where.elsewhere.load(.monotonic));
-    for (os, 0..) |o, i| try testing.expectEqual(@as(f64, @floatFromInt(48 + i)) / 2, rt.r.number(rt.r.fieldOf(o, "end").?.ptr, d.f64_t).?);
+    for (os, 0..) |o, i| try testing.expectEqual(@as(f64, @floatFromInt(48 + i)) / 2, cx.rt.r.number(cx.rt.r.fieldOf(o, "end").?.ptr, d.f64_t).?);
 
-    f.t.begin();
-    for (os) |o| try f.t.destroy(o);
-    f.t.end();
+    f.cx.txns.begin();
+    for (os) |o| try f.cx.txns.destroy(o);
+    f.cx.txns.end();
 }
 
 const Knob = struct {
@@ -3443,20 +3553,94 @@ test "react: a Zig class's parameters and their limits" {
     try f.init(.{Knob});
     defer f.deinit();
     const rt = &f.rt;
+    const cx = &f.cx;
     try rt.register(Knob);
-    f.t.begin();
-    const o = try f.t.createAs(Knob);
-    try rt.set(o, Knob, "level", 11);
-    try testing.expectError(error.OutOfRange, rt.set(o, Knob, "level", 12));
-    try rt.set(o, Knob, "free", 12);
-    f.t.end();
-    try testing.expectEqual(@as(f32, 11), try rt.get(o, Knob, "level"));
+    f.cx.txns.begin();
+    const o = try f.cx.txns.createAs(Knob);
+    try cx.set(o, Knob, "level", 11);
+    try testing.expectError(error.OutOfRange, cx.set(o, Knob, "level", 12));
+    try cx.set(o, Knob, "free", 12);
+    f.cx.txns.end();
+    try testing.expectEqual(@as(f32, 11), try cx.get(o, Knob, "level"));
     var ps: std.ArrayList(CellId) = .empty;
     defer ps.deinit(testing.allocator);
     try rt.params(f.r.idOf(Knob).?, testing.allocator, &ps);
     try testing.expectEqual(@as(usize, 1), ps.items.len);
 
-    f.t.begin();
-    try f.t.destroy(o);
-    f.t.end();
+    f.cx.txns.begin();
+    try f.cx.txns.destroy(o);
+    f.cx.txns.end();
+}
+
+/// One host's work with the definitions several share: its own objects in
+/// its own context, on whatever thread it is called.
+fn oneOfSeveral(rt: *React, seed: i64, ok: *bool) void {
+    const Work = struct {
+        fn run(r: *React, n: i64) !void {
+            var cx: Context = .init(r, std.heap.page_allocator);
+            defer cx.deinit();
+            cx.txns.begin();
+            const a = try cx.txns.createAs(Sheet);
+            const b = try cx.txns.createAs(Sheet);
+            var src = [_]model.Ref(Sheet){.of(a)};
+            r.r.partAs(Sheet, b).?.sources = &src;
+            cx.txns.end();
+            _ = try cx.subscribe(b, Sheet, "values");
+            for (0..200) |i| {
+                const x: i64 = n + @as(i64, @intCast(i));
+                cx.txns.begin();
+                try cx.set(a, Sheet, "input", x);
+                try cx.set(b, Sheet, "input", 1);
+                cx.txns.end();
+                try testing.expectEqual(x + 1, r.r.partAs(Sheet, b).?.values);
+                cx.idle();
+            }
+            cx.txns.begin();
+            r.r.partAs(Sheet, b).?.sources = &.{};
+            try cx.txns.destroy(a);
+            try cx.txns.destroy(b);
+            cx.txns.end();
+        }
+    };
+    ok.* = if (Work.run(rt, seed)) |_| true else |_| false;
+}
+
+test "react: contexts on several threads share one set of definitions and one settler" {
+    var r: Registry = .{ .track = false, .structure_guard = true };
+    defer r.deinit(testing.allocator);
+    try model.Static(.{Sheet}).register(&r, testing.allocator);
+    var rt: React = .{ .r = &r, .al = testing.allocator };
+    defer rt.deinit();
+    try rt.register(Sheet);
+    _ = try rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
+    try rt.startSettler(testing.io);
+    var ok: [4]bool = @splat(false);
+    var ts: [4]std.Thread = undefined;
+    for (&ts, &ok, 0..) |*t, *o, i| t.* = try std.Thread.spawn(.{}, oneOfSeveral, .{ &rt, @as(i64, @intCast(i * 1000)), o });
+    for (ts) |t| t.join();
+    for (ok) |o| try testing.expect(o);
+}
+
+test "react: what is defined after a context has objects reaches them, in every context" {
+    var f: Fixture = .{};
+    try f.init(.{Pair});
+    defer f.deinit();
+    const rt = &f.rt;
+    var other: Context = .init(rt, testing.allocator);
+    defer other.deinit();
+    try rt.register(Pair);
+    var ps: [2]Obj = undefined;
+    for ([_]*Context{ &f.cx, &other }, &ps) |cx, *p| {
+        cx.txns.begin();
+        p.* = try cx.txns.createAs(Pair);
+        try cx.set(p.*, Pair, "x", 7);
+        cx.txns.end();
+    }
+    _ = try rt.step(.{ .name = "x>y", .on = Pair, .reads = .{"x"}, .writes = .{"y"}, .run = xToY });
+    for ([_]*Context{ &f.cx, &other }, ps) |cx, p| {
+        try testing.expectEqual(@as(i64, 7), try cx.get(p, Pair, "y"));
+        cx.txns.begin();
+        try cx.txns.destroy(p);
+        cx.txns.end();
+    }
 }

@@ -546,6 +546,10 @@ pub const FieldDef = Field;
 
 pub const Error = Allocator.Error || error{ NoSuchType, NotAClass, Duplicate, TooLarge, NotEmpty };
 
+/// This thread is inside `Txns.create` or its freeing of what was
+/// destroyed (`Registry.structure_guard`).
+pub threadlocal var in_transaction_call: bool = false;
+
 pub const Registry = struct {
     infos: std.ArrayList(Info) = .empty,
     /// Debug builds: every object made or bound through this registry and
@@ -569,18 +573,14 @@ pub const Registry = struct {
     pending: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
     /// The static type table it was made with (`Static`), 0 for none.
     static_key: usize = 0,
-    /// Debug builds: asked by `create` and `destroy` whether a structural
-    /// change may happen now (the transaction layer, `txn.zig`, sets it:
-    /// only inside a transaction, through it). Null: always.
-    structure_guard: ?Guard = null,
+    /// Debug builds: objects are made and destroyed only through the
+    /// transaction layer (`txn.zig`), which says it is at it on its thread
+    /// (`in_transaction_call`). A rule for every object of these types,
+    /// whichever document's.
+    structure_guard: bool = false,
     /// Methods: each class's implementations of the operations its chain
     /// lists (`methods.zig`).
     methods: std.AutoHashMapUnmanaged(methods.Key, methods.Impl) = .empty,
-
-    pub const Guard = struct {
-        ctx: *const anyopaque,
-        allows: *const fn (ctx: *const anyopaque) bool,
-    };
 
     pub fn deinit(r: *Registry, al: Allocator) void {
         for (r.infos.items) |inf| {
@@ -1167,7 +1167,7 @@ pub const Registry = struct {
     pub fn create(r: *Registry, al: Allocator, t: TypeId) Error!Obj {
         const inf = r.get(t) orelse return error.NoSuchType;
         if (inf.type != .class) return error.NotAClass;
-        if (checks) if (r.structure_guard) |g| if (!g.allows(g.ctx)) @panic("gom4z: object created outside a transaction (use Txns.create)");
+        if (checks and r.structure_guard and !in_transaction_call) @panic("gom4z: object created outside a transaction (use Txns.create)");
         // At least one byte: every object has an address of its own.
         const size = @max(1, inf.size);
         const p = al.rawAlloc(size, inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
@@ -1193,7 +1193,7 @@ pub const Registry = struct {
     /// Frees an instance: its size and alignment from its type.
     pub fn destroy(r: *Registry, al: Allocator, obj: Obj) void {
         const inf = r.get(obj.type).?;
-        if (checks) if (r.structure_guard) |g| if (!g.allows(g.ctx)) @panic("gom4z: object destroyed outside a transaction (use Txns.destroy)");
+        if (checks and r.structure_guard and !in_transaction_call) @panic("gom4z: object destroyed outside a transaction (use Txns.destroy)");
         if (checks) r.leaving(obj);
         al.rawFree(obj.bytes()[0..@max(1, inf.size)], inf.alignment, @returnAddress());
     }

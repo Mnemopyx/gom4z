@@ -110,11 +110,20 @@ pub const Loop = struct {
     chain: u16,
 };
 
-/// Called at each outermost `begin` and `end`.
+/// Called at each outermost `begin` and `end`. What it works on it finds
+/// from the `Txns` (`@fieldParentPtr` of the struct holding it).
 pub const Hook = struct {
-    ctx: *anyopaque,
-    begin: ?*const fn (ctx: *anyopaque, t: *Txns) void = null,
-    end: *const fn (ctx: *anyopaque, t: *Txns, rec: *const Record) anyerror!void,
+    begin: ?*const fn (t: *Txns) void = null,
+    end: *const fn (t: *Txns, rec: *const Record) anyerror!void,
+};
+
+/// What is the same for every `Txns` of a kind: code, and limits.
+pub const Rules = struct {
+    hooks: []const Hook = &.{},
+    /// A job run more often than this in one chain is not settling.
+    max_repeats: u16 = 100,
+    /// The last-resort cap on a chain's length (Svelte's is about 1000).
+    max_chain: u16 = 1000,
 };
 
 pub const Txns = struct {
@@ -122,10 +131,7 @@ pub const Txns = struct {
     al: Allocator,
     /// The reverse index to keep at each safepoint, if any.
     uses: ?*uses_mod.Uses = null,
-    /// A job run more often than this in one chain is not settling.
-    max_repeats: u16 = 100,
-    /// The last-resort cap on a chain's length (Svelte's is about 1000).
-    max_chain: u16 = 1000,
+    rules: *const Rules = &.{},
 
     depth: u32 = 0,
     serial: u64 = 0,
@@ -134,9 +140,6 @@ pub const Txns = struct {
     writes: std.ArrayList(Write) = .empty,
     changes: std.ArrayList(Change) = .empty,
     queue: std.ArrayList(Job) = .empty,
-    hooks: std.ArrayList(Hook) = .empty,
-    /// Inside `create`/`destroy` here (the registry's guard asks).
-    in_call: bool = false,
     draining: bool = false,
     /// Follow-up jobs dropped as loops.
     stopped: usize = 0,
@@ -145,37 +148,12 @@ pub const Txns = struct {
     /// The last error a hook or a follow-up job returned.
     last_error: ?anyerror = null,
 
-    /// `t` must not move afterwards (the registry's guard points at it).
-    pub fn attach(t: *Txns) void {
-        t.r.structure_guard = .{ .ctx = t, .allows = allows };
-    }
-
     pub fn deinit(t: *Txns) void {
-        if (t.r.structure_guard) |g| if (g.ctx == @as(*const anyopaque, t)) {
-            t.r.structure_guard = null;
-        };
         for (t.queue.items) |j| if (j.free) |f| f(j.ctx);
         t.writes.deinit(t.al);
         t.changes.deinit(t.al);
         t.queue.deinit(t.al);
-        t.hooks.deinit(t.al);
         t.loops.deinit(t.al);
-    }
-
-    fn allows(ctx: *const anyopaque) bool {
-        const t: *const Txns = @ptrCast(@alignCast(ctx));
-        return t.depth > 0 and t.in_call;
-    }
-
-    pub fn addHook(t: *Txns, h: Hook) Allocator.Error!void {
-        try t.hooks.append(t.al, h);
-    }
-
-    pub fn removeHook(t: *Txns, ctx: *anyopaque) void {
-        var i: usize = 0;
-        while (i < t.hooks.items.len) {
-            if (t.hooks.items[i].ctx == ctx) _ = t.hooks.orderedRemove(i) else i += 1;
-        }
     }
 
     pub fn isOpen(t: *const Txns) bool {
@@ -190,7 +168,7 @@ pub const Txns = struct {
     pub fn begin(t: *Txns) void {
         if (t.depth == 0) {
             t.serial += 1;
-            for (t.hooks.items) |h| if (h.begin) |f| f(h.ctx, t);
+            for (t.rules.hooks) |h| if (h.begin) |f| f(t);
         }
         t.depth += 1;
     }
@@ -203,8 +181,8 @@ pub const Txns = struct {
     pub fn create(t: *Txns, ty: TypeId) model.Error!Obj {
         t.requireOpen();
         try t.changes.ensureUnusedCapacity(t.al, 1);
-        t.in_call = true;
-        defer t.in_call = false;
+        model.in_transaction_call = true;
+        defer model.in_transaction_call = false;
         const obj = try t.r.create(t.al, ty);
         t.changes.appendAssumeCapacity(.{ .created = obj });
         return obj;
@@ -284,11 +262,11 @@ pub const Txns = struct {
             };
         }
         const rec: Record = .{ .serial = t.serial, .cause = t.cause, .writes = t.writes.items, .changes = t.changes.items };
-        for (t.hooks.items) |h| h.end(h.ctx, t, &rec) catch |e| {
+        for (t.rules.hooks) |h| h.end(t, &rec) catch |e| {
             t.last_error = e;
         };
         t.depth += 1;
-        t.in_call = true;
+        model.in_transaction_call = true;
         for (t.changes.items) |c| switch (c) {
             .destroyed => |o| {
                 if (t.uses) |u| u.forget(t.al, o);
@@ -296,7 +274,7 @@ pub const Txns = struct {
             },
             else => {},
         };
-        t.in_call = false;
+        model.in_transaction_call = false;
         t.depth -= 1;
         t.writes.clearRetainingCapacity();
         t.changes.clearRetainingCapacity();
@@ -340,7 +318,7 @@ pub const Txns = struct {
         while (t.queue.items.len > 0) {
             const j = t.queue.orderedRemove(0);
             defer if (j.free) |f| f(j.ctx);
-            if (j.chain > t.max_chain) {
+            if (j.chain > t.rules.max_chain) {
                 t.caught(.too_long, j);
                 continue;
             }
@@ -349,7 +327,7 @@ pub const Txns = struct {
             if (g) |e| {
                 if (!e.found_existing) e.value_ptr.* = 0;
                 e.value_ptr.* += 1;
-                if (e.value_ptr.* > t.max_repeats) {
+                if (e.value_ptr.* > t.rules.max_repeats) {
                     t.caught(.not_settling, j);
                     continue;
                 }
@@ -400,16 +378,14 @@ test "transactions: structure only inside one, writes logged, the reverse index 
     try S.register(&r, al);
     var u: uses_mod.Uses = .{};
     defer u.deinit(al);
-    var t: Txns = .{ .r = &r, .al = al, .uses = &u };
-    t.attach();
-    defer t.deinit();
-
+    r.structure_guard = true;
     const Seen = struct {
         n: usize = 0,
         writes: usize = 0,
         created: usize = 0,
-        fn end(ctx: *anyopaque, _: *Txns, rec: *const Record) anyerror!void {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
+        t: Txns,
+        fn end(tx: *Txns, rec: *const Record) anyerror!void {
+            const s: *@This() = @alignCast(@fieldParentPtr("t", tx));
             s.n += 1;
             s.writes += rec.writes.len;
             for (rec.changes) |c| if (c == .created) {
@@ -417,8 +393,9 @@ test "transactions: structure only inside one, writes logged, the reverse index 
             };
         }
     };
-    var seen: Seen = .{};
-    try t.addHook(.{ .ctx = &seen, .end = Seen.end });
+    var seen: Seen = .{ .t = .{ .r = &r, .al = al, .uses = &u, .rules = &.{ .hooks = &.{.{ .end = Seen.end }} } } };
+    const t = &seen.t;
+    defer t.deinit();
 
     t.begin();
     const a = try t.createAs(Space);
@@ -449,8 +426,8 @@ test "transactions: follow-up jobs run after, each in its own; one that never se
     var r: Registry = .{};
     defer r.deinit(al);
     try S.register(&r, al);
-    var t: Txns = .{ .r = &r, .al = al, .max_repeats = 3 };
-    t.attach();
+    r.structure_guard = true;
+    var t: Txns = .{ .r = &r, .al = al, .rules = &.{ .max_repeats = 3 } };
     defer t.deinit();
 
     const Ctx = struct {
@@ -492,8 +469,8 @@ test "transactions: a follow-up loop going round is caught when it repeats a sta
     var r: Registry = .{};
     defer r.deinit(al);
     try S.register(&r, al);
+    r.structure_guard = true;
     var t: Txns = .{ .r = &r, .al = al };
-    t.attach();
     defer t.deinit();
 
     // Two rules fighting: odd sizes go up, even ones go down (1, 2, 1, …).

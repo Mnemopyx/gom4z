@@ -275,7 +275,7 @@ Where a question was open, the proposed default was taken:
 - **Post-update effects finish before the next action** (they run inside the safepoint).
 - **At a run-time cycle, values written so far stand**; the nodes are flagged `error.Cycle`.
 - **Only actions change structure:** steps cannot create or destroy objects or change references.
-- **Follow-up chains are capped** at `Txns.max_chain` (1000), as a last resort only. Loops are caught instead (Mnemopyx: dependency loops are a real issue; 55e6240): a follow-up job that sets its fields to values it already gave them in the same chain is going round, and one run more than max\_repeats (100) times in a chain is not settling. Either is stopped (what its origin asked for after is dropped) and recorded in Txns.loops. Loops between steps are refused at registration; loops between objects are flagged at run time (error.Cycle). Iterative calculation is built as an explicit opt-in (Mnemopyx: a nice feature, but only on request): see Cycles.
+- **Follow-up chains are capped** at `txn.Rules.max_chain` (1000), as a last resort only. Loops are caught instead (Mnemopyx: dependency loops are a real issue; 55e6240): a follow-up job that sets its fields to values it already gave them in the same chain is going round, and one run more than max\_repeats (100) times in a chain is not settling. Either is stopped (what its origin asked for after is dropped) and recorded in Txns.loops. Loops between steps are refused at registration; loops between objects are flagged at run time (error.Cycle). Iterative calculation is built as an explicit opt-in (Mnemopyx: a nice feature, but only on request): see Cycles.
 
 Not built yet: `.boundary`; effects on the pool (`.thread = .pool`); effects and deferred steps given as data; taking a run-time class’s functions out again (a script compiled anew); settling deferred steps (the settler never starts them). A derived value’s dependencies are recorded as it runs; a step’s are declared and checked by `check()`. Concurrency: a worker that reads anything not yet up to date in its part leaves that node to a serial pass after the rendezvous, so results are always those of a serial run; the allocator must be thread-safe.
 
@@ -298,9 +298,15 @@ pub const _react = .{
 | `.derived` | Field → pure `fn`, a memoized value computed from the object and what it reaches. Pulled when read; never saved. | `$derived` |
 | `.cutoff` | Field → `within(old, new)`: whether readers need marking. | cutoff predicate |
 | `.boundary` | The class’s changes reach outside only through its derived and written results. | boundary |
-| `.param` | `$state` field → `.{ .min, .max }` (either may be left out): a parameter, meant to be set from outside. `React.set` and `write` refuse a value outside its limits (`error.OutOfRange`); `React.params` lists a class’s. | `$prop` |
+| `.param` | `$state` field → `.{ .min, .max }` (either may be left out): a parameter, meant to be set from outside. `Context.set` and `write` refuse a value outside its limits (`error.OutOfRange`); `React.params` lists a class’s. | `$prop` |
 
 A run-time class (an extension’s, a script’s) gives the same as data (built 25 Dec): `React.registerClass(class, state, derived)` and `React.addStep(.{ .name, .on, .reads, .via, .writes, .call })`. Their functions are `Call`s, a context and a function pointer, so one Zig function can run any of a compiler’s. A `Call` is `serial` unless it says otherwise: only the thread the host’s calls come in on runs it, never a worker or the settler. A step may declare no reads; what it reads is recorded. Fields and derived values are then reached by name with their types from the type table: `Ctx.read` / `Ctx.write`, `React.read` / `React.write` / `subscribeTo`; a value of another type than the field’s is refused (`error.WrongType`). A run-time class’s objects start with its fields’ defaults. A reference held in `$state` is set by `React.writeRef`. A value read in the same transaction that wrote what it depends on is up to date: a write marks what is downstream at once, and writing the value a field has already marks nothing. Without the layer, `_react` is ignored.
+
+### Definitions and contexts
+
+Mnemopyx, 2026-12-26: “Engine is code that operates on context.” The layer is in two parts. `React` holds the definitions, one set for a program: the `$state` fields, derived values, steps and effects, the settings and the idle settler. It knows nothing of any object. `Context` is what is kept of one set of objects (a document’s, or a background job’s copy’s): its transactions (`Context.txns`), the nodes, what is dirty and what is observed. `Context.init(&react, al)` makes one, and any number of them share the definitions, on different threads if the definitions do not change meanwhile. What is defined after a context has objects reaches it at its next use (`Context.refresh`). In a derived value or a step, `Ctx.cx` is the context and `Ctx.cx.rt` the definitions; a host that keeps state of its own holds the `Context` in a struct and finds it with `@fieldParentPtr`.
+
+A `Txns` holds one host’s transactions only. Its hooks and limits are `txn.Rules`, a constant that every `Txns` of a kind shares. `Registry.structure_guard` is a switch: objects of those types are made and destroyed only through a `Txns`, whichever document’s. There is one settler for a program, on one context at a time, the last to say it is idle.
 
 ### Reactive steps: Zig functions in the chain
 
@@ -488,7 +494,7 @@ So, outside a transaction, the struct holds a consistent snapshot of what has be
 
 ### Derived values in the side table (as built)
 
-A derived value's result is kept by the layer, never in the object: `React.nodes` maps (object, cell) to a node holding the result's bytes (`memo`), `dirty`, the `deps` recorded as it last ran, `changed_at` / `verified_at`, and any error.
+A derived value's result is kept by the layer, never in the object: `Context.nodes` maps (object, cell) to a node holding the result's bytes (`memo`), `dirty`, the `deps` recorded as it last ran, `changed_at` / `verified_at`, and any error.
 
 - **A read** returns `memo` when the node is clean. When it is dirty, the read runs the function, records its reads as the new `deps`, and compares the result with `memo` by the cutoff. If they are equal, the old result is kept and nothing downstream reruns.
 - **The reasons** are that layouts and files never change when a class gains or loses a derived value, it costs nothing for classes never read reactively, and undo, copies and saving can never capture a stale cache. The cost is a hash lookup per read.

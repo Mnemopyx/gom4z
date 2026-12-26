@@ -35,7 +35,10 @@ pub const txn = @import("txn.zig");
 pub const Txns = txn.Txns;
 /// The reactive layer: $state, derived values, steps, push-pull.
 pub const react = @import("react.zig");
+/// Its definitions, one set for a program, and what it keeps of one
+/// document's objects.
 pub const React = react.React;
+pub const Context = react.Context;
 pub const Segment = model.Segment;
 pub const layoutOf = model.layoutOf;
 /// Layout rules (sizes and alignments as Zig lays types out), checked
