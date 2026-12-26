@@ -79,7 +79,7 @@ A `Registry` (the type table) holds one `Info` per `TypeId`; a `TypeId` is an in
 | signature | a function's type: parameter types, result type, whether it may fail (see Functions) |
 | function | a function as a value (`Fn(F)`): a thunk and its context, of the signature named |
 
-**Fields** record a name, a type, an offset (from `@offsetOf`), an explicit alignment, a default value and notes. Notes record what the type alone can’t say: `unsaved` (never saved, rebuilt on reading), `id_of` (a stable ID naming an object of some class; the identity layer's, under References), `index_of` (an int naming a place in a list of values) and `was` (the name the field had in older files).
+**Fields** record a name, a type, an offset (from `@offsetOf`), an explicit alignment, a default value and notes. Notes record what the type alone can’t say: `unsaved` (never saved, rebuilt on reading; a raw pointer or a function is noted so without a tag, since a file can hold neither: Mnemopyx, 2026-12-26), `id_of` (a stable ID naming an object of some class; the identity layer's, under References), `index_of` (an int naming a place in a list of values) and `was` (the name the field had in older files).
 
 ## Layout: run-time sizeOf, checked against Zig
 

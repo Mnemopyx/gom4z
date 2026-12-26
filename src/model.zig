@@ -18,6 +18,7 @@
 //!   optional), and may add field notes:
 //!   `pub const _fields = .{ .draft = .unsaved, .space = .{ .id_of = Space } };`
 //!   (`.{ .index_of = T }`: an int naming a place in a list of `T`).
+//!   A raw pointer or a function is `unsaved` without saying so.
 //!   Everything else stays plain Zig and pays nothing.
 //! - **Run-time types.** `defineClass` adds a class from a field list (an
 //!   extension's), extending a Zig class or another run-time one.
@@ -772,7 +773,7 @@ pub const Registry = struct {
                 const fields = try al.alloc(Field, s.field_names.len);
                 const list = comptime isList(T);
                 inline for (s.field_names, s.field_types, s.field_attrs, 0..) |fname, ftype, at, i| {
-                    fields[i] = .{ .name = fname, .type = try r.fieldType(al, ftype, label, fname), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname), .alignment = if (at.@"align") |x| @intCast(x) else 0, .default = at.default_value_ptr };
+                    fields[i] = .{ .name = fname, .type = try r.fieldType(al, ftype, label, fname), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname, ftype), .alignment = if (at.@"align") |x| @intCast(x) else 0, .default = at.default_value_ptr };
                     if (list and comptime std.mem.eql(u8, fname, "capacity")) fields[i].notes.unsaved = true;
                 }
                 if (comptime hasCodec(T)) {
@@ -858,16 +859,17 @@ pub const Registry = struct {
         return c;
     }
 
-    fn notesOf(r: *Registry, al: Allocator, comptime T: type, comptime fname: []const u8) Error!Notes {
-        if (comptime !@hasDecl(T, "_fields")) return .{};
-        if (comptime !@hasField(@TypeOf(T._fields), fname)) return .{};
+    fn notesOf(r: *Registry, al: Allocator, comptime T: type, comptime fname: []const u8, comptime F: type) Error!Notes {
+        const own: Notes = .{ .unsaved = comptime neverSaved(F) };
+        if (comptime !@hasDecl(T, "_fields")) return own;
+        if (comptime !@hasField(@TypeOf(T._fields), fname)) return own;
         const n = @field(T._fields, fname);
         if (comptime @TypeOf(n) == @TypeOf(.enum_literal)) {
             if (comptime n == .unsaved) return .{ .unsaved = true };
             @compileError("unknown field note ." ++ @tagName(n) ++ " on " ++ @typeName(T) ++ "." ++ fname);
         }
-        var out: Notes = .{};
-        if (comptime @hasField(@TypeOf(n), "unsaved")) out.unsaved = n.unsaved;
+        var out: Notes = own;
+        if (comptime @hasField(@TypeOf(n), "unsaved")) out.unsaved = out.unsaved or n.unsaved;
         if (comptime @hasField(@TypeOf(n), "id_of")) out.id_of = try r.class(al, n.id_of);
         if (comptime @hasField(@TypeOf(n), "index_of")) out.index_of = try r.valueType(al, n.index_of);
         if (comptime @hasField(@TypeOf(n), "was")) out.was = n.was;
@@ -898,7 +900,7 @@ pub const Registry = struct {
         const s = @typeInfo(T).@"struct";
         const fields = try al.alloc(Field, s.field_names.len);
         inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
-            fields[i] = .{ .name = fname, .type = try r.fieldType(al, ftype, name, fname), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname) };
+            fields[i] = .{ .name = fname, .type = try r.fieldType(al, ftype, name, fname), .offset = @offsetOf(T, fname), .notes = try r.notesOf(al, T, fname, ftype) };
         }
         const pk: Type = .{ .@"struct" = .{ .fields = fields, .upgrade = upgradeOf(T), .saved = savedOf(T) } };
         r.infos.items[part_t.index()].type = pk;
@@ -1680,6 +1682,25 @@ pub fn isClass(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "_class") and !@hasDecl(T, "gom_ref_target");
 }
 
+/// Whether a field of type `T` is noted `unsaved` without being told so: a
+/// pointer that may point anywhere, or a function. A file can hold neither.
+/// Slices, `Ref(C)` and a pointer to one constant value are not among
+/// them: what they lead to can be saved.
+pub fn neverSaved(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"fn", .@"opaque" => true,
+        .optional => |o| neverSaved(o.child),
+        .array => |a| neverSaved(a.child),
+        .pointer => |p| switch (p.size) {
+            .slice => false,
+            .many, .c => true,
+            .one => !p.attrs.@"const" or isClass(p.child) or neverSaved(p.child),
+        },
+        .@"struct" => @hasDecl(T, "gom_fn"),
+        else => false,
+    };
+}
+
 /// A `std.ArrayList` (or one like it: `items` a slice, `capacity`, a
 /// `Slice` declaration).
 fn isList(comptime T: type) bool {
@@ -2273,4 +2294,33 @@ test "a class may name its scope, so a library's names never clash with its host
     try std.testing.expect(h != l);
     var b: [64]u8 = undefined;
     try std.testing.expectEqualStrings("somelib.Dial", r.qualifiedName(l, &b));
+}
+
+test "pointers and functions are noted unsaved without a tag" {
+    const al = std.testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const Held = struct {
+        pub const _fields = .{ .n = .{ .was = "count" }, .cache = .unsaved, .old = .{ .was = "older" } };
+        n: u32 = 0,
+        cache: u32 = 0,
+        old: ?*u32 = null,
+        any: ?*anyopaque = null,
+        many: ?[*]u8 = null,
+        call: ?*const fn (u32) u32 = null,
+        calls: [2]?*const fn () void = .{ null, null },
+        object: ?*const Space = null,
+        name: []const u8 = "",
+        one: ?*const u32 = null,
+        ref: Ref(Space) = .{},
+        list: std.ArrayList(u32) = .empty,
+    };
+    const t = try r.zigType(al, Held);
+    for (r.get(t).?.type.@"struct".fields) |f| {
+        const saved = for ([_][]const u8{ "n", "name", "one", "ref", "list" }) |s| {
+            if (std.mem.eql(u8, s, f.name)) break true;
+        } else false;
+        try std.testing.expectEqual(saved, !f.notes.unsaved);
+        if (std.mem.eql(u8, f.name, "old")) try std.testing.expectEqualStrings("older", f.notes.was);
+    }
 }
