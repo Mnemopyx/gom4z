@@ -742,3 +742,17 @@ A scope is a set of objects with a `Context` of its own: a document, or a copy o
 - **`Statistics`**, optional, gives figures of a filter's own from the link's `Counts` (signals, merged, updates, time held, time the receiver took).
 
 The tests run every kind, and four no one should write, through random work.
+
+## Points, directions and transforms (built 2026-12-27)
+
+Mnemopyx, 2026-12-27: "I'd like to bring transformation matrices into the GOM as types"; "2D and 3D matrices as types. I'm considering making matrix math part of GravenScript"; on general matrices, "Transforms are fine for now." In `src/transform.zig`:
+
+- **`Point2`, `Point3`** are places: coordinates are `Length`s, each in the unit it was given in. **`Direction2`, `Direction3`** are numbers only. A transform moves a point (`t.apply(p)`) and only turns and scales a direction (`t.turn(d)`), so the two cannot be mixed up.
+- **`Transform2`, `Transform3`** are affine maps, held as they are read: where each axis goes (`x`, `y`, `z`: the matrix's columns) and where the origin goes (`at`, a point). The move has units and the rest cannot. A plane in space with an origin and axes is a `Transform3` as it stands (`Transform3.frame(at, along, up)`).
+- **`a.mul(b)` is `a * b`: `b` first, then `a`**, so `translate(60 mm, 0 mm) * rotate(30°)` turns, then moves. A language with operators writes it so.
+- Made by `translate`, `rotate` (counter-clockwise; in space about an axis, right-handed), `scale`, `skew`; quarter turns are exact. `inverse` (null for one that flattens), `about(point)`, `det`, `rigid`, `valid`, `eql(b, tolerance)`.
+- **Units:** a point comes out in the units of the transform's own move. Work over many points takes the numbers out once, in one unit (`numbers(mm)`: columns, then the move; in the plane the a b c d e f of SVG), and gives them back with `fromNumbers`.
+- **One layout** for memory, files and scripts: extern structs of `f64` and `Length`, their fields named in the type table. A script's matrix will be the type a host stores.
+- **A transform is a result.** Where an object was turned by a typed angle, keep the angle and make the matrix from it: a second turn then adds to the angle, and nothing drifts.
+
+General matrices are not here.

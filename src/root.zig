@@ -48,6 +48,14 @@ pub const layoutOf = model.layoutOf;
 pub const layout = @import("layout.zig");
 /// Units: unit types, interfaces over dimension exponents, quantities.
 pub const units = @import("units.zig");
+/// Points, directions and transformation matrices, in 2D and 3D.
+pub const transform = @import("transform.zig");
+pub const Point2 = transform.Point2;
+pub const Point3 = transform.Point3;
+pub const Direction2 = transform.Direction2;
+pub const Direction3 = transform.Direction3;
+pub const Transform2 = transform.Transform2;
+pub const Transform3 = transform.Transform3;
 pub const Layout = layout.Layout;
 
 test {
@@ -63,6 +71,7 @@ test {
     _ = react;
     _ = links;
     _ = units;
+    _ = transform;
     _ = fns;
     _ = reflect;
     _ = methods;
