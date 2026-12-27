@@ -1828,11 +1828,19 @@ fn initValue(r: *const Registry, t: TypeId, ptr: *anyopaque) void {
     @memset(bytes[0..inf.size], 0);
 }
 
-/// A struct's struct-typed fields from their types' defaults.
+/// A struct's struct-typed fields (`plainStruct`) from their types' defaults.
 fn structFields(r: *const Registry, st: model.Struct, bytes: [*]u8) void {
     for (st.fields) |f| {
-        if (r.get(f.type).?.type == .@"struct") initValue(r, f.type, @ptrCast(bytes + f.offset));
+        if (plainStruct(r, f.type)) initValue(r, f.type, @ptrCast(bytes + f.offset));
     }
+}
+
+/// Whether `t` is a struct set field by field: not one with a codec (a
+/// measure), whose default is the one its field gives it (0° rather than a
+/// bare 0).
+fn plainStruct(r: *const Registry, t: TypeId) bool {
+    const inf = r.get(t).?;
+    return inf.type == .@"struct" and inf.codec == null;
 }
 
 /// A class's part before reading: its class's defaults, then its
@@ -1850,8 +1858,7 @@ fn initPart(r: *const Registry, cl: model.Class, ptr: [*]u8) void {
 /// Each field of the reader's struct where the file has one: before it
 /// is read, its default (as `initValue`'s).
 fn initField(r: *const Registry, f: model.Field, bytes: [*]u8) void {
-    const fi = r.get(f.type).?;
-    if (fi.type == .@"struct") return initValue(r, f.type, @ptrCast(bytes + f.offset));
+    if (plainStruct(r, f.type)) return initValue(r, f.type, @ptrCast(bytes + f.offset));
     // Otherwise it holds its default already (the struct's own, set
     // before): what a value the reader cannot take keeps.
 }
@@ -1862,7 +1869,7 @@ fn initField(r: *const Registry, f: model.Field, bytes: [*]u8) void {
 pub fn initFieldOf(r: *const Registry, f: model.Field, defaults: ?*const anyopaque, bytes: [*]u8) void {
     const inf = r.get(f.type).?;
     const to = bytes + f.offset;
-    if (inf.type == .@"struct") return initValue(r, f.type, to);
+    if (plainStruct(r, f.type)) return initValue(r, f.type, to);
     if (defaults) |d| {
         const src: [*]const u8 = @ptrCast(d);
         @memcpy(to[0..inf.size], src[f.offset..][0..inf.size]);
@@ -2264,6 +2271,9 @@ const NewMeasure = struct {
     pub const _class = .{ .name = "Measured" };
     q: @import("units.zig").Quantity = .{ .v = 0 },
     name: []const u8 = "",
+    // Not in the older file: in a struct of its own too.
+    turn: @import("units.zig").Angle = .{ .v = 90, .unit = @import("units.zig").deg },
+    own: struct { rotate: @import("units.zig").Angle = .{ .unit = @import("units.zig").deg } } = .{},
 };
 
 test "an enum value read where text is held now: its name" {
@@ -2288,6 +2298,11 @@ test "an enum value read where text is held now: its name" {
     try std.testing.expectEqualStrings("second", n.name);
     try std.testing.expectEqual(@as(f64, 12), n.q.v);
     try std.testing.expectEqual(@import("units.zig").pt, n.q.unit);
+    // A measure the file lacks: its field's default, unit and all.
+    const deg = @import("units.zig").deg;
+    try std.testing.expectEqual(90, n.turn.v);
+    try std.testing.expectEqual(deg, n.turn.unit);
+    try std.testing.expectEqual(deg, n.own.rotate.unit);
 }
 
 test "a truncated or damaged binary file is refused, not read past" {
