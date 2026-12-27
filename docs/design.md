@@ -728,3 +728,17 @@ One value with the objects it reaches, for what is saved outside an object tree 
 `Copier` (`src/copy.zig`) copies objects whole from one place in memory to another: `object(o)` for each wanted, `value(t, from, to)` for a value held in none, then `finish`. A copy is what writing the originals and reading them back would give, without the file: nothing shared with the originals (slices, lists and values held out of line are made again), references to the copies of what they referred to, `.unsaved` fields and those a file cannot hold at their defaults, `_saved` applied, a type with a form of its own put through it. It is for giving a thread objects of its own (Mnemopyx, 23 Dec: the event thread never shares with work that takes longer than a frame).
 
 A value with nothing outside itself and nothing left out is its bytes, copied with the object it is in; which types those are is worked out from the type table once a copier, so only slices, references and the like are visited. Copying only reads the originals, so several threads may copy the same ones while none changes them.
+
+## Links between scopes (built 2026-12-26)
+
+Mnemopyx, 26 Dec: dependent views follow live work, at a rate set by "configurable signal filters between scopes in the react system"; "What's important is the filter interface, moreso than the implementation at this point." Proposal and trials: https://claude.ai/artifact/AXy5fYtgj3D3VXDoKxzpTj.
+
+A scope is a set of objects with a `Context` of its own: a document, or a copy of it being tried. Inside one, signals run free. `src/links.zig` is what stands between two:
+
+- **`Link`**, one for each receiver, does everything that is the same whatever the policy: holds what changed, merges it, asks the filter when polled, and counts. No thread, clock or timer: times are nanoseconds (`i64`) given by the caller, and `wake` says when to poll next.
+- **`Filter`**, an interface of one function, `answer(Ask) Answer`, says only when: `.pass`, `.hold` (not yet), or `.batch` (not yet, commits too: they go as one). It keeps nothing, so it may be replaced at any time, and it can only delay. A kind is a class with its settings as fields and a line in `kinds`; a host's list may have more, an extension's functions among them.
+- **What waits** is the receiver's choice, in code: `Newest`, the set of what changed ("For UI, losing intermediate updates is not a problem"), or `Every(Edit)`, each edit in order ("each individual edit should not be dropped"). A trial is no edit: an `Every` link has no way to hear of one.
+- **What a link sees to, whatever the filter:** what is recorded waits no longer than `limit`; the end of a trial goes at once unless the filter batches; a trial given up that was never heard of is never heard of; a filter that fails holds nothing up.
+- **`Statistics`**, optional, gives figures of a filter's own from the link's `Counts` (signals, merged, updates, time held, time the receiver took).
+
+The tests run every kind, and four no one should write, through random work.

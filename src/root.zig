@@ -39,6 +39,8 @@ pub const react = @import("react.zig");
 /// document's objects.
 pub const React = react.React;
 pub const Context = react.Context;
+/// Signals from one scope to another: links, and the filters that say when.
+pub const links = @import("links.zig");
 pub const Segment = model.Segment;
 pub const layoutOf = model.layoutOf;
 /// Layout rules (sizes and alignments as Zig lays types out), checked
@@ -59,6 +61,7 @@ test {
     _ = uses;
     _ = txn;
     _ = react;
+    _ = links;
     _ = units;
     _ = fns;
     _ = reflect;
