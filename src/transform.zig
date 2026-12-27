@@ -457,6 +457,11 @@ test "undone, about a point, mirrored, flattened" {
     try testing.expect(Transform2.scale(1e-8, 1e-8).inverse() != null);
 }
 
+test "made at compile time" {
+    const t: Transform3 = comptime .translate(.of(1, units.inch), .of(0, mm), .of(8, mm));
+    try testing.expectEqual(units.inch, t.at.x.unit);
+}
+
 test "in space: right-handed turns, undone, frames" {
     const q = Transform3.rotate(.{ .z = 2 }, .of(90, units.deg)).?;
     try nearAll(&.{ 0, 1, 0 }, &q.turn(.{ .x = 1 }).array());

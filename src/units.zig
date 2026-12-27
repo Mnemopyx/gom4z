@@ -1006,6 +1006,8 @@ fn Table(comptime E: type, comptime builtins: []const E) type {
             return @atomicLoad(usize, &t.count, .acquire);
         }
         fn get(t: *const @This(), i: usize) *const E {
+            // At compile time only the built-in ones are there.
+            if (@inComptime()) return &builtins[i];
             return &t.blocks[i / block].?[i % block];
         }
         /// Under the lock.
