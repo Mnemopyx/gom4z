@@ -493,7 +493,7 @@ pub fn readTypes(al: Allocator, bytes: []const u8) ReadError!Types {
 /// Whether `types` has a class the registry lacks: reading a file written
 /// with it adds to the registry.
 pub fn hasNewClass(r: *const Registry, types: *const Types) bool {
-    for (types.types) |t| if (t.kind == .class and serial.byQualifiedName(r, t.name) == null) return true;
+    for (types.types) |t| if (t.kind == .class and serial.classOfName(r, t.name) == null) return true;
     return false;
 }
 
@@ -1003,7 +1003,7 @@ fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opt
     @memset(defining, false);
     var def: Define = .{ .r = r, .al = opts.types_al orelse al, .types = h.types, .memo = memo, .defining = defining, .partly = opts.kept != null };
     for (h.classes, h.ids, 0..) |c, id, k| {
-        const t = serial.byQualifiedName(r, h.types[c].name) orelse (try def.typeOf(c)) orelse return error.UnknownClass;
+        const t = serial.classOfName(r, h.types[c].name) orelse (try def.typeOf(c)) orelse return error.UnknownClass;
         out[made] = try r.create(al, t);
         made += 1;
         if (opts.identity) |ids| if (id) |v| try ids.assign(al, out[made - 1], @enumFromInt(v));
@@ -1019,7 +1019,6 @@ fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opt
         keep = .{ .store = k, .al = ka, .take = .{ .to = &k.types, .al = ka, .scratch = sa } };
         ctx.keep = &keep;
     }
-    var nb: [256]u8 = undefined;
     for (h.classes, out, 0..) |c, obj, oi| {
         ctx.base = h.in.i;
         ctx.entries = h.kept.of(@intCast(oi));
@@ -1031,7 +1030,7 @@ fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opt
         for (try fileChain(h.types, c, &fb)) |fc| {
             const fpart = h.types[fc].part;
             const lv = for (own) |x| {
-                if (std.mem.eql(u8, r.qualifiedName(x, &nb), h.types[fc].name)) break x;
+                if (serial.classOfName(r, h.types[fc].name) == x) break x;
             } else null;
             if (lv) |x| {
                 const cl = r.get(x).?.type.class;
@@ -1048,7 +1047,7 @@ fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opt
         for (ctx.entries) |*e| {
             if (e.kind != .level) continue;
             const lv = for (own) |x| {
-                if (std.mem.eql(u8, r.qualifiedName(x, &nb), e.name)) break x;
+                if (serial.classOfName(r, e.name) == x) break x;
             } else null;
             if (lv) |x| {
                 const cl = r.get(x).?.type.class;
@@ -1111,7 +1110,8 @@ const Define = struct {
     fn make(d: *Define, f: u32) Error!?TypeId {
         const ft = &d.types[f];
         switch (ft.kind) {
-            .class, .@"struct", .@"enum" => if (serial.byQualifiedName(d.r, ft.name)) |t| return t,
+            .class => if (serial.classOfName(d.r, ft.name)) |t| return t,
+            .@"struct", .@"enum" => if (serial.byQualifiedName(d.r, ft.name)) |t| return t,
             else => {},
         }
         // One with a form of its own in files: that form.
@@ -1581,6 +1581,12 @@ const Ctx = struct {
                     if (fieldFor(st, fd.name)) |of| {
                         initField(r, of, bytes);
                         try c.readAt(.{ .name = of.name }, fd.type, of.type, @ptrCast(bytes + of.offset));
+                    } else if (besideFor(r, st, fd.name)) |b| {
+                        var level: kept_.Path = .{ .up = c.at, .step = .{ .name = b.in.name } };
+                        c.at = &level;
+                        defer c.at = level.up;
+                        initField(r, b.field, bytes + b.in.offset);
+                        try c.readAt(.{ .name = b.field.name }, fd.type, b.field.type, @ptrCast(bytes + b.in.offset + b.field.offset));
                     } else if (c.keep != null and !isGone(st, fd.name)) {
                         try extra.append(c.scratch, .{ .kind = .field, .name = fd.name, .blob = try c.blob(fd.type) });
                     } else try c.skip(fd.type);
@@ -1701,7 +1707,7 @@ const Ctx = struct {
                 if (i >= ftype.fields.len) return error.BadFile;
                 const fd = ftype.fields[i];
                 const fw = c.ft(fd.type).writable;
-                for (u.fields, 0..) |of, k| if (std.mem.eql(u8, of.name, fd.name)) {
+                for (u.fields, 0..) |of, k| if (std.mem.eql(u8, of.name, fd.name) or (of.notes.was.len > 0 and std.mem.eql(u8, of.notes.was, fd.name))) {
                     const pl = u.activate(ptr, @intCast(k));
                     initValue(r, of.type, pl);
                     if (fw) try c.readAt(.{ .name = of.name }, fd.type, of.type, pl);
@@ -1773,6 +1779,18 @@ fn fieldFor(st: model.Struct, name: []const u8) ?model.Field {
     for (st.fields) |of| {
         if (of.notes.unsaved) continue;
         if (std.mem.eql(u8, of.name, name) or (of.notes.was.len > 0 and std.mem.eql(u8, of.notes.was, name))) return of;
+    }
+    return null;
+}
+
+/// The reader's field for a file's `name` in a struct whose fields stood
+/// beside it (`Notes.beside`), and which struct.
+fn besideFor(r: *const Registry, st: model.Struct, name: []const u8) ?struct { in: model.Field, field: model.Field } {
+    for (st.fields) |of| {
+        if (!of.notes.beside) continue;
+        const inner = r.get(of.type).?.type;
+        if (inner != .@"struct") continue;
+        if (fieldFor(inner.@"struct", name)) |f| return .{ .in = of, .field = f };
     }
     return null;
 }
@@ -2184,6 +2202,56 @@ test "a binary file of an older shape: by name, converted, upgraded" {
     try std.testing.expectEqual(@as(u32, 42), n.gone_twice);
     // A union field gone: its default.
     try std.testing.expectEqual(@as(u8, 9), r2.partAs(NewNote, tree.roots[1]).?.shape.ring);
+}
+
+// A class renamed, some of its fields gathered into a struct of their own,
+// and a union's field renamed.
+const Slab = struct {
+    pub const _class = .{ .name = "Slab" };
+    w: f64 = 0,
+    lines: []const []const u8 = &.{},
+    made: bool = false,
+    on: union(enum) { slab: u8, other } = .other,
+};
+const FaceUse = struct {
+    pub const _class = .{ .name = "FaceUse", .was = "Slab" };
+    pub const _fields = .{ .content = .{ .beside = true }, .part = .{ .beside = true } };
+    w: f64 = 0,
+    content: struct { lines: []const []const u8 = &.{}, margin: f64 = 5 } = .{},
+    part: struct {
+        pub const _fields = .{ .is = .{ .was = "made" } };
+        is: bool = true,
+    } = .{},
+    on: union(enum) {
+        pub const _fields = .{ .face = .{ .was = "slab" } };
+        face: u8,
+        other,
+    } = .other,
+};
+
+test "a class renamed, its fields gathered into structs, from an older file" {
+    const al = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(al);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var r1: Registry = .{ .track = false };
+    defer r1.deinit(al);
+    _ = try r1.class(al, Slab);
+    const o = try r1.create(aa, r1.idOf(Slab).?);
+    r1.partAs(Slab, o).?.* = .{ .w = 4, .lines = &.{ "a", "b" }, .on = .{ .slab = 7 } };
+    var buf: std.Io.Writer.Allocating = .init(al);
+    defer buf.deinit();
+    try write(&r1, al, &.{o}, &buf.writer);
+    var r2: Registry = .{ .track = false };
+    defer r2.deinit(al);
+    _ = try r2.class(al, FaceUse);
+    const got = r2.partAs(FaceUse, (try read(&r2, aa, aa, buf.written())).roots[0]).?;
+    try std.testing.expectEqual(@as(f64, 4), got.w);
+    try std.testing.expectEqual(@as(usize, 2), got.content.lines.len);
+    try std.testing.expectEqualStrings("b", got.content.lines[1]);
+    try std.testing.expectEqual(@as(f64, 5), got.content.margin);
+    try std.testing.expect(!got.part.is);
+    try std.testing.expectEqual(@as(u8, 7), got.on.face);
 }
 
 // An enum field that became text (a unit's name, now its symbol).

@@ -344,6 +344,10 @@ pub const Notes = struct {
     /// The name it had in older files (`.{ .was = "text" }`): read from
     /// there when a file has no field of its own name.
     was: []const u8 = "",
+    /// A struct whose own fields stood beside it, in its owner, in older
+    /// files (`.{ .beside = true }`): each is read from there when the
+    /// owner has no field of that name now.
+    beside: bool = false,
 };
 
 pub const Struct = struct {
@@ -547,6 +551,8 @@ pub const Class = struct {
     /// Every object of it (and of classes extending it) gets an ID from
     /// the identity layer (`_class = .{ .identified = true }`).
     identified: bool = false,
+    /// The name it had in older files (`_class = .{ .was = "Panel" }`).
+    was: []const u8 = "",
     /// Its part's default value (a Zig struct whose fields all have
     /// defaults), which `create` starts each instance with; null: zeroed.
     defaults: ?*const anyopaque = null,
@@ -805,7 +811,7 @@ pub const Registry = struct {
             .@"union" => |u| blk: {
                 const fields = try al.alloc(Field, u.field_names.len);
                 inline for (u.field_names, u.field_types, 0..) |fname, ftype, i| {
-                    fields[i] = .{ .name = fname, .type = try r.fieldType(al, ftype, label, fname), .offset = 0 };
+                    fields[i] = .{ .name = fname, .type = try r.fieldType(al, ftype, label, fname), .offset = 0, .notes = try r.notesOf(al, T, fname, ftype) };
                 }
                 break :blk .{ .@"union" = .{
                     .tag = if (u.tag_type) |Tag| (if (comptime isAnonymous(Tag)) try r.zigTypeAs(al, Tag, label ++ ".tag") else try r.zigType(al, Tag)) else .none,
@@ -886,6 +892,7 @@ pub const Registry = struct {
         if (comptime @hasField(@TypeOf(n), "id_of")) out.id_of = try r.class(al, n.id_of);
         if (comptime @hasField(@TypeOf(n), "index_of")) out.index_of = try r.valueType(al, n.index_of);
         if (comptime @hasField(@TypeOf(n), "was")) out.was = n.was;
+        if (comptime @hasField(@TypeOf(n), "beside")) out.beside = n.beside;
         return out;
     }
 
@@ -919,6 +926,7 @@ pub const Registry = struct {
         r.infos.items[part_t.index()].type = pk;
         r.infos.items[part_t.index()].holds_refs = r.holdsRefs(pk);
         r.infos.items[t.index()].holds_refs = r.holdsRefs(r.infos.items[t.index()].type);
+        if (comptime @hasField(@TypeOf(tag), "was")) r.infos.items[t.index()].type.class.was = tag.was;
         if (comptime @hasField(@TypeOf(tag), "identified")) r.infos.items[t.index()].type.class.identified = tag.identified;
         if (comptime allDefaults(T)) r.infos.items[t.index()].type.class.defaults = @ptrCast(&DefaultOf(T).value);
         try methods.enterOwn(r, al, T, t);

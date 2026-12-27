@@ -850,7 +850,7 @@ pub fn readWith(r: *Registry, al: Allocator, data: Allocator, text: []const u8, 
         const o = if (ov == .object) ov.object else return error.BadFile;
         const cls = o.get("class") orelse return error.BadFile;
         if (cls != .string) return error.BadFile;
-        const t = byQualifiedName(r, cls.string) orelse return error.UnknownClass;
+        const t = classOfName(r, cls.string) orelse return error.UnknownClass;
         out[made] = try r.create(al, t);
         made += 1;
         if (opts.identity) |ids| if (o.get("id")) |iv| {
@@ -887,6 +887,17 @@ pub fn byQualifiedName(r: *const Registry, name: []const u8) ?TypeId {
     var it = std.mem.splitScalar(u8, name, '.');
     while (it.next()) |part| scope = r.lookup(scope, part) orelse return null;
     return scope;
+}
+
+/// The class a file calls `name`: that name's, or one that had it once
+/// (`Class.was`).
+pub fn classOfName(r: *const Registry, name: []const u8) ?TypeId {
+    if (byQualifiedName(r, name)) |t| return t;
+    for (r.infos.items, 0..) |inf, i| {
+        if (inf.type != .class or inf.type.class.was.len == 0) continue;
+        if (std.mem.eql(u8, inf.type.class.was, name)) return @enumFromInt(i);
+    }
+    return null;
 }
 
 /// The type descriptors a file carries (`"types"`): each named type's
