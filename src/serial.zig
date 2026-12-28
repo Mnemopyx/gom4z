@@ -531,7 +531,7 @@ fn shapeInto(r: *const Registry, t: TypeId, h: *std.hash.Wyhash, top: bool) void
         return;
     }
     switch (inf.type) {
-        .int => |i| h.update(std.mem.asBytes(&[2]u16{ @intFromEnum(i.signedness), i.bits })),
+        .int => |i| h.update(std.mem.asBytes(&[2]u16{ @backingInt(i.signedness), i.bits })),
         .float => |bits| h.update(std.mem.asBytes(&bits)),
         .@"enum" => |e| {
             shapeInto(r, e.tag, h, false);
@@ -636,6 +636,11 @@ pub const Seen = struct {
     }
 };
 
+noinline fn writePacked(r: *const Registry, s: *std.json.Stringify, index: Seen, st: model.Struct, f: model.Field, from: [*]const u8) WriteError!void {
+    var l: Registry.Loose = undefined;
+    return writeValue(r, s, index, f.type, l.take(r, st, f, from));
+}
+
 fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId, ptr: *anyopaque) WriteError!void {
     const inf = r.get(t).?;
     const bytes: [*]u8 = @ptrCast(ptr);
@@ -679,7 +684,7 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId
             for (st.fields) |f| {
                 if (f.notes.unsaved or !writable(r, f.type)) continue;
                 try s.objectField(f.name);
-                try writeValue(r, s, index, f.type, @ptrCast(from + f.offset));
+                if (st.layout == .@"packed") try writePacked(r, s, index, st, f, from) else try writeValue(r, s, index, f.type, @ptrCast(from + f.offset));
             }
             try s.endObject();
         },
@@ -894,9 +899,9 @@ pub fn byQualifiedName(r: *const Registry, name: []const u8) ?TypeId {
 pub fn classOfName(r: *const Registry, name: []const u8) ?TypeId {
     if (byQualifiedName(r, name)) |t| return t;
     for (0..r.count()) |i| {
-        const inf = r.get(@enumFromInt(i)).?;
+        const inf = r.get(@fromBackingInt(@intCast(i))).?;
         if (inf.type != .class or inf.type.class.was.len == 0) continue;
-        if (std.mem.eql(u8, inf.type.class.was, name)) return @enumFromInt(i);
+        if (std.mem.eql(u8, inf.type.class.was, name)) return @fromBackingInt(@intCast(i));
     }
     return null;
 }
@@ -1005,6 +1010,12 @@ const Ctx = struct {
         return @intCast(n);
     }
 
+    noinline fn readPacked(c: Ctx, st: model.Struct, f: model.Field, bytes: [*]u8, v: std.json.Value) ReadError!void {
+        var l: Registry.Loose = undefined;
+        try c.readValue(f.type, l.take(c.r, st, f, bytes), v);
+        l.put(c.r, st, f, bytes);
+    }
+
     fn readValue(c: Ctx, t: TypeId, ptr: *anyopaque, v: std.json.Value) ReadError!void {
         const r = c.r;
         const inf = r.get(t).?;
@@ -1062,6 +1073,10 @@ const Ctx = struct {
                     if (f.notes.unsaved) continue;
                     const fv = v.object.get(f.name) orelse
                         (if (f.notes.was.len > 0) v.object.get(f.notes.was) else null) orelse continue;
+                    if (st.layout == .@"packed") {
+                        try c.readPacked(st, f, bytes, fv);
+                        continue;
+                    }
                     // A value the file has starts from its type's
                     // defaults (not whatever the field held: a part's
                     // field may be `undefined` by default).
@@ -1176,6 +1191,10 @@ pub fn initValueOf(r: *const Registry, t: TypeId, ptr: *anyopaque) void {
         }
         // Field by field: a field's own default, else its type's.
         @memset(bytes[0..inf.size], 0);
+        if (st.layout == .@"packed") {
+            for (st.fields) |f| binary.initPacked(r, st, f, bytes);
+            return;
+        }
         for (st.fields) |f| {
             const fs = r.get(f.type).?.size;
             if (f.default) |d| {

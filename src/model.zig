@@ -970,6 +970,62 @@ pub const Registry = struct {
         return workOutLayout(Of{ .r = r }, r.get(t) orelse return null);
     }
 
+    /// Run-time `@bitSizeOf` of a type a packed struct may hold.
+    fn bitSizeOf(r: *const Registry, t: TypeId) u16 {
+        const Of = struct {
+            r: *const Registry,
+            fn at(o: @This(), x: TypeId) *const Info {
+                return o.r.get(x).?;
+            }
+        };
+        return countBits(Of{ .r = r }, r.get(t).?) orelse 0;
+    }
+
+    /// A field of a packed struct as a value of its own: its bits lie
+    /// among others', so it has no address (`Field.offset` is but the byte
+    /// it begins in).
+    pub const Loose = struct {
+        /// (As long as the longest integer.)
+        bytes: [8192]u8 align(16),
+
+        /// Field `f` of packed struct `s` at `from`.
+        pub fn take(l: *Loose, r: *const Registry, s: Struct, f: Field, from: [*]const u8) *anyopaque {
+            const bits = r.bitSizeOf(f.type);
+            const to = l.bytes[0..r.get(f.type).?.size];
+            @memset(to, 0);
+            copyBits(to, 0, from[0..r.get(s.backing).?.size], f.bit, bits);
+            // A negative one fills the bytes it is held in.
+            const signed = switch (r.get(f.type).?.type) {
+                .int => |i| i.signedness == .signed,
+                .@"enum" => |e| r.get(e.tag).?.type.int.signedness == .signed,
+                else => false,
+            };
+            if (signed and bits > 0 and getBit(to, bits - 1)) for (bits..to.len * 8) |k| setBit(to, k, true);
+            return &l.bytes;
+        }
+
+        /// Writes it back as field `f` of the one at `to`.
+        pub fn put(l: *const Loose, r: *const Registry, s: Struct, f: Field, to: [*]u8) void {
+            copyBits(to[0..r.get(s.backing).?.size], f.bit, l.bytes[0..r.get(f.type).?.size], 0, r.bitSizeOf(f.type));
+        }
+
+        fn copyBits(to: []u8, to_bit: usize, from: []const u8, from_bit: usize, n: usize) void {
+            for (0..n) |k| setBit(to, to_bit + k, getBit(from, from_bit + k));
+        }
+        /// Bit `k`, from the lowest, of the integer `b` holds.
+        fn getBit(b: []const u8, k: usize) bool {
+            return b[byteOf(b.len, k)] >> @intCast(k % 8) & 1 != 0;
+        }
+        fn setBit(b: []u8, k: usize, on: bool) void {
+            const at = &b[byteOf(b.len, k)];
+            const mask = @as(u8, 1) << @intCast(k % 8);
+            at.* = if (on) at.* | mask else at.* & ~mask;
+        }
+        fn byteOf(len: usize, k: usize) usize {
+            return if (native_endian == .little) k / 8 else len - 1 - k / 8;
+        }
+    };
+
     /// Run-time `@sizeOf`: from the type table (`layout`).
     pub fn sizeOf(r: *const Registry, t: TypeId) ?u64 {
         return (r.layout(t) orelse return null).size;

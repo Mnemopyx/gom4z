@@ -192,6 +192,11 @@ pub const Copier = struct {
     fn fields(c: *Copier, t: TypeId, defaults: ?*const anyopaque, bytes: [*]u8) Error!void {
         const st = c.r.get(t).?.type.@"struct";
         for (st.fields) |f| {
+            // (Its fields hold nothing of its own: only bits.)
+            if (st.layout == .@"packed") {
+                if (f.notes.unsaved or !serial.writable(c.r, f.type)) serial.binary.initPacked(c.r, st, f, bytes);
+                continue;
+            }
             if (f.notes.unsaved or !serial.writable(c.r, f.type))
                 serial.binary.initFieldOf(c.r, f, defaults orelse st.defaults, bytes)
             else

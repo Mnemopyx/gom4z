@@ -359,7 +359,7 @@ fn hashValue(r: *const Registry, al: Allocator, t: TypeId, ptr: *anyopaque) Allo
 /// has one and it is set, else all it holds.
 fn keyOf(r: *const Registry, al: Allocator, t: TypeId, ptr: *anyopaque) Allocator.Error!kept_.Key {
     const inf = r.get(t).?;
-    if (inf.type == .@"struct" and !inf.type.@"struct".list) for (inf.type.@"struct".fields) |f| {
+    if (inf.type == .@"struct" and !inf.type.@"struct".list and inf.type.@"struct".layout != .@"packed") for (inf.type.@"struct".fields) |f| {
         if (!std.mem.eql(u8, f.name, "id")) continue;
         const fi = r.get(f.type).?;
         if (fi.type != .int and fi.type != .@"enum") break;
@@ -623,7 +623,8 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
             if (node) |n| for (n.extra.items) |*x| try seen.put.?.entry(seen, o.buf.items.len - seen.put.?.base, t, x.kind, x.name, &x.blob);
             for (st.fields) |f| {
                 if (f.notes.unsaved or !serial.writable(r, f.type)) continue;
-                try writeValue(r, o, seen, f.type, @ptrCast(from + f.offset), if (node) |n| n.kid(.{ .name = f.name }) else null);
+                const kid = if (node) |n| n.kid(.{ .name = f.name }) else null;
+                if (st.layout == .@"packed") try writePacked(r, o, seen, st, f, from, kid) else try writeValue(r, o, seen, f.type, @ptrCast(from + f.offset), kid);
             }
         },
         .array => |a| {
@@ -672,6 +673,12 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
         },
         else => {},
     }
+}
+
+/// (Apart from `writeValue`: a `Loose` is large, and that calls itself.)
+noinline fn writePacked(r: *const Registry, o: *Out, seen: serial.Seen, st: model.Struct, f: model.Field, from: [*]const u8, node: ?*const kept_.Node) WriteError!void {
+    var l: Registry.Loose = undefined;
+    return writeValue(r, o, seen, f.type, l.take(r, st, f, from), node);
 }
 
 // ------------------------------------------------------------- reading
@@ -1401,6 +1408,16 @@ const Ctx = struct {
         }
     }
 
+    /// Field `of` of the packed struct at `bytes`, from a value of file
+    /// type `f`, or from what was kept of it.
+    noinline fn readPacked(c: *Ctx, st: model.Struct, of: model.Field, bytes: [*]u8, f: u32, e: ?*const FEntry) ReadError!void {
+        var l: Registry.Loose = undefined;
+        const p = l.take(c.r, st, of, bytes);
+        const step: kept_.Step = .{ .name = of.name };
+        if (e) |x| try c.readEntryAt(x, step, of.type, p) else try c.readAt(step, f, of.type, p);
+        l.put(c.r, st, of, bytes);
+    }
+
     /// Reads a value of file type `f` into `ptr`, a value of the reader's
     /// type `t` (already holding its defaults).
     fn readValue(c: *Ctx, f: u32, t: TypeId, ptr: *anyopaque) ReadError!void {
@@ -1531,6 +1548,10 @@ const Ctx = struct {
                 var extra: std.ArrayList(kept_.Extra) = .empty;
                 for (ftype.fields) |fd| {
                     if (fieldFor(st, fd.name)) |of| {
+                        if (st.layout == .@"packed") {
+                            try c.readPacked(st, of, bytes, fd.type, null);
+                            continue;
+                        }
                         initField(r, of, bytes);
                         try c.readAt(.{ .name = of.name }, fd.type, of.type, @ptrCast(bytes + of.offset));
                     } else if (besideFor(r, st, fd.name)) |b| {
@@ -1548,6 +1569,10 @@ const Ctx = struct {
                     var i: usize = 0;
                     while (c.next(&i, start, f, .field)) |e| {
                         if (fieldFor(st, e.name)) |of| {
+                            if (st.layout == .@"packed") {
+                                try c.readPacked(st, of, bytes, f, e);
+                                continue;
+                            }
                             initField(r, of, bytes);
                             try c.readEntryAt(e, .{ .name = of.name }, of.type, @ptrCast(bytes + of.offset));
                         } else if (c.keep != null and !isGone(st, e.name)) {
@@ -1768,16 +1793,34 @@ fn initValue(r: *const Registry, t: TypeId, ptr: *anyopaque) void {
             @memcpy(bytes[0..inf.size], src[0..inf.size]);
         } else {
             @memset(bytes[0..inf.size], 0);
+            if (st.layout == .@"packed") {
+                for (st.fields) |f| initPacked(r, st, f, bytes);
+                return;
+            }
             for (st.fields) |f| if (f.default) |d| {
                 const fs = r.get(f.type).?.size;
                 const src: [*]const u8 = @ptrCast(d);
                 @memcpy(bytes[f.offset..][0..fs], src[0..fs]);
             };
         }
-        structFields(r, st, bytes);
+        if (st.layout != .@"packed") structFields(r, st, bytes);
         return;
     }
     @memset(bytes[0..inf.size], 0);
+}
+
+/// Field `f` of packed struct `st` at `bytes`: the struct's default for it,
+/// else its own.
+pub noinline fn initPacked(r: *const Registry, st: model.Struct, f: model.Field, bytes: [*]u8) void {
+    var l: Registry.Loose = undefined;
+    if (st.defaults) |d| {
+        _ = l.take(r, st, f, @ptrCast(d));
+    } else {
+        var alone = f;
+        alone.offset = 0;
+        initFieldOf(r, alone, null, &l.bytes);
+    }
+    l.put(r, st, f, bytes);
 }
 
 /// A struct's struct-typed fields (`plainStruct`) from their types' defaults.
@@ -2744,4 +2787,70 @@ test "one value written alone: objects it reaches with it, references by ID foun
     defer out.deinit();
     try dump(al, bytes, null, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "0000000000000000000000000000002a") != null);
+}
+
+const Packed = struct {
+    pub const _class = .{};
+    const Fit = enum(u3) { loose, close, tight };
+    const Bits = packed struct(u72) {
+        pub const _fields = .{ .scratch = .unsaved };
+        on: bool = false,
+        up: bool = true,
+        level: i5 = -3,
+        scratch: u2 = 1,
+        fit: Fit = .close,
+        in: packed struct(u9) { a: bool = true, n: i8 = -1 } = .{},
+        x: f32 = 1.5,
+        rest: u19 = 7,
+    };
+    bits: Bits = .{},
+    after: u32 = 5,
+};
+
+test "a packed struct's fields, saved each by its own bits" {
+    const al = std.testing.allocator;
+    const S = model.Static(.{Packed});
+    var r = S.registry();
+    r.track = false; // (copies are the arena's)
+    defer r.deinit(al);
+    var prng: std.Random.DefaultPrng = .init(1);
+    const rnd = prng.random();
+    for (0..200) |_| {
+        const o = try S.create(&r, al, Packed);
+        defer r.destroy(al, o);
+        const v = r.partAs(Packed, o).?;
+        v.bits = .{
+            .on = rnd.boolean(),
+            .up = rnd.boolean(),
+            .level = rnd.int(i5),
+            .fit = rnd.enumValue(Packed.Fit),
+            .in = .{ .a = rnd.boolean(), .n = rnd.int(i8) },
+            .x = @floatFromInt(rnd.int(i16)),
+            .rest = rnd.int(u19),
+        };
+        const want = v.*;
+        // What is not saved comes back as it starts.
+        v.bits.scratch = 2;
+        var arena: std.heap.ArenaAllocator = .init(al);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var bin: std.Io.Writer.Allocating = .init(aa);
+        try write(&r, aa, &.{o}, &bin.writer);
+        const from_bin = try read(&r, al, aa, bin.written());
+        defer from_bin.deinit(&r, al);
+        try std.testing.expectEqual(want, r.partAs(Packed, from_bin.roots[0]).?.*);
+
+        var json: std.Io.Writer.Allocating = .init(aa);
+        try serial.writeJson(&r, aa, &.{o}, &json.writer);
+        const from_json = try serial.read(&r, al, aa, json.written());
+        defer from_json.deinit(&r, al);
+        try std.testing.expectEqual(want, r.partAs(Packed, from_json.roots[0]).?.*);
+
+        var c: @import("copy.zig").Copier = .init(&r, aa, al);
+        defer c.deinit();
+        const again = try c.object(o);
+        try c.finish();
+        try std.testing.expectEqual(want, r.partAs(Packed, again).?.*);
+    }
 }
