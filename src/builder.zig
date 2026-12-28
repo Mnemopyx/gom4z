@@ -48,15 +48,22 @@ pub const Group = struct {
     }
 };
 
-/// Begins a field, for `Builder.Type.addField`. `of` is a Zig type, or a
-/// type of any origin (`TypeDef.Use`: `gear.type`, `.{ .id = t }`):
+/// Begins a field, for `Builder.Type.addField`. `of` is a Zig type, one
+/// being built (`fit.type`), one the table has (its `TypeId`), or a
+/// definition (`&bin`):
 ///
 /// ```zig
 /// gear.addField(makeField("teeth", u32).setDefault(12).setOldName("count"));
 /// gear.addField(makeField("fit", fit.type));
+/// gear.addField(makeField("bore", t).setDefault(&bytes));
 /// ```
 pub fn makeField(name: []const u8, of: anytype) FieldBuilder(if (@TypeOf(of) == type) of else void) {
-    return .{ .info = .{ .name = name, .type = if (@TypeOf(of) == type) .of(of) else of } };
+    return .{ .info = .{ .name = name, .type = switch (@TypeOf(of)) {
+        type => .of(of),
+        TypeId => .{ .id = of },
+        *const TypeDef => .{ .def = of },
+        else => of,
+    } } };
 }
 
 /// A field being put together: each step gives it back with one thing more
@@ -452,7 +459,7 @@ test "a field of a type known by its ID, and all a field can say" {
     defer b.deinit();
     const c = b.addClass("Bored", .none);
     const five: f32 = 5;
-    c.addField(makeField("bore", .{ .id = t }).setDefault(&five));
+    c.addField(makeField("bore", t).setDefault(&five));
     c.addField(makeField("cache", u8).setOffset(8).setAlignment(8).setUnsaved().setOldName("memo"));
     try b.finalize(&r);
     const fs = r.get(r.get(b.getId(c)).?.type.class.part).?.type.@"struct".fields;
