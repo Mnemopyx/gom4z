@@ -24,10 +24,13 @@
 //!   signature (`TypeDef`, `Registry.define`), a thunk and a context: a script's
 //!   function. Zig code holding an `Fn(F)` calls it, typed, after `bind`
 //!   has checked the hashes agree.
-//! - **Interfaces.** `VTable(I)`: one `Fn` per function of interface `I`
-//!   (a struct of `fn` types taking the receiver as an `Obj`); `Dyn(I)` is
-//!   an object with its vtable. A Zig class fills one at compile time
-//!   (`vtableOf`); code made at run time fills one by name, each checked.
+//! - **Interfaces.** A struct of `fn` types taking the object first, tagged
+//!   `_interface`: a type in the table, as one put together at run time is
+//!   (`Builder.addInterface`). A class says which it has (`_class = .{
+//!   .implements = .{ Shape } }`, `Builder.Type.addInterface`) and is
+//!   checked once, as it is compiled or defined; a class extending it has
+//!   them too. `Dyn(I).of(r, obj)` is an object with its class's functions,
+//!   called the same whoever made the class.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -36,6 +39,9 @@ const serial = @import("serial.zig");
 const Registry = model.Registry;
 const TypeId = model.TypeId;
 const Obj = model.Obj;
+const TypeDef = model.TypeDef;
+const Slot = model.Implementation.Slot;
+const methods = @import("methods.zig");
 
 /// The uniform call: `ctx` is the function's own (null for Zig
 /// functions; a script's closure), `args[i]` points at argument i (of the
@@ -243,16 +249,11 @@ fn namesOf(comptime list: anytype) []const [:0]const u8 {
 /// The thunk calling `f`: arguments unpacked by their static types.
 pub fn thunkOf(comptime f: anytype) Thunk {
     const info = @typeInfo(@TypeOf(f)).@"fn";
-    const R = info.return_type.?;
     return struct {
         fn call(_: ?*anyopaque, args: []const *const anyopaque, ret: *anyopaque) anyerror!void {
             var tuple: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
             inline for (info.param_types, 0..) |T, i| tuple[i] = @as(*const T.?, @ptrCast(@alignCast(args[i]))).*;
-            const r = @call(.auto, f, tuple);
-            if (@typeInfo(R) == .error_union) {
-                const v = try r;
-                if (@TypeOf(v) != void) @as(*@TypeOf(v), @ptrCast(@alignCast(ret))).* = v;
-            } else if (R != void) @as(*R, @ptrCast(@alignCast(ret))).* = r;
+            return give(@call(.auto, f, tuple), ret);
         }
     }.call;
 }
@@ -292,108 +293,163 @@ fn At(comptime f: anytype, comptime A: anytype) type {
 
 // ---------------------------------------------------------- interfaces
 
-/// Interface `I`'s vtable: one `Fn` per declared function. `I` is a
-/// struct tagged `pub const _interface = .{};` whose public declarations
-/// are function types taking the receiver first as an `Obj`:
-/// `pub const area = fn (Obj) f64;`.
-pub fn VTable(comptime I: type) type {
-    if (!@hasDecl(I, "_interface")) @compileError(@typeName(I) ++ " is not an interface (`pub const _interface = .{};`)");
-    const names = comptime methodNames(I);
-    var types: [names.len]type = undefined;
-    var attrs: [names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
-    for (names, 0..) |n, i| {
-        types[i] = Fn(@field(I, n));
-        attrs[i] = .{ .default_value_ptr = &Fn(@field(I, n)){} };
-    }
-    return @Struct(.auto, null, names, &types, &attrs);
-}
-
-fn methodNames(comptime I: type) []const [:0]const u8 {
+/// Interface `I`'s functions, for its definition. `I` is a struct tagged
+/// `pub const _interface = .{};` whose public declarations are function
+/// types taking the object first: `pub const area = fn (Obj) f64;`.
+pub fn functionsOf(comptime I: type) []const TypeDef.Function {
     comptime {
-        var out: []const [:0]const u8 = &.{};
-        for (@typeInfo(I).@"struct".decl_names) |n| {
-            const v = @field(I, n);
-            if (@TypeOf(v) == type and @typeInfo(v) == .@"fn") out = out ++ .{n};
+        var out: []const TypeDef.Function = &.{};
+        for (functionNames(I)) |n| {
+            const f = @typeInfo(@field(I, n)).@"fn";
+            var ps: []const TypeDef.Use = &.{};
+            for (f.param_types[1..]) |P| ps = ps ++ &[_]TypeDef.Use{.of(P.?)};
+            out = out ++ &[_]TypeDef.Function{.{ .name = n, .param_types = ps, .return_type = .of(PayloadOf(f.return_type.?)), .fallible = @typeInfo(f.return_type.?) == .error_union }};
         }
         return out;
     }
 }
 
-/// An object and its vtable for interface `I`: what Zig code calls
-/// without knowing the object's class, or whether it was compiled with
-/// it.
+fn functionNames(comptime I: type) []const [:0]const u8 {
+    comptime {
+        if (!model.isInterface(I)) @compileError(@typeName(I) ++ " is not an interface (`pub const _interface = .{};`)");
+        var out: []const [:0]const u8 = &.{};
+        for (@typeInfo(I).@"struct".decl_names) |n| {
+            const v = @field(I, n);
+            if (@TypeOf(v) != type or @typeInfo(v) != .@"fn") continue;
+            const ps = @typeInfo(v).@"fn".param_types;
+            if (ps.len == 0 or ps[0] != Obj) @compileError(@typeName(I) ++ "." ++ n ++ ": an interface's functions take the object, an `Obj`, first");
+            out = out ++ .{n};
+        }
+        return out;
+    }
+}
+
+fn PayloadOf(comptime R: type) type {
+    return if (@typeInfo(R) == .error_union) @typeInfo(R).error_union.payload else R;
+}
+
+/// How Zig class `C` has the interfaces its tag names, for its definition:
+/// its functions of the same names, each taking `*C` or `*const C` first. A
+/// function missing or of another type is a compile error; one a class
+/// above has for the interface may be left to it.
+pub fn implementationsOf(comptime C: type) []const TypeDef.Implementation {
+    comptime {
+        if (!@hasField(@TypeOf(C._class), "implements")) return &.{};
+        var out: []const TypeDef.Implementation = &.{};
+        for (C._class.implements) |I| {
+            var given: []const TypeDef.Implementation.Given = &.{};
+            for (functionNames(I)) |n| {
+                if (methods.implements(C, n)) {
+                    checkFunction(C, I, n);
+                    given = given ++ &[_]TypeDef.Implementation.Given{.{ .name = n, .thunk = methodThunkOf(C, @field(C, n)) }};
+                } else if (!hasAbove(C, I)) @compileError(@typeName(C) ++ " says it implements " ++ @typeName(I) ++ " but has no function \"" ++ n ++ "\"");
+            }
+            out = out ++ &[_]TypeDef.Implementation{.{ .interface = .of(I), .functions = given }};
+        }
+        return out;
+    }
+}
+
+/// Whether a class above `C` says it implements `I`.
+fn hasAbove(comptime C: type, comptime I: type) bool {
+    comptime {
+        for (model.layoutOf(C).chain) |A| {
+            if (A == C or !@hasField(@TypeOf(A._class), "implements")) continue;
+            for (A._class.implements) |J| if (I == J) return true;
+        }
+        return false;
+    }
+}
+
+fn checkFunction(comptime C: type, comptime I: type, comptime name: []const u8) void {
+    comptime {
+        const where = @typeName(C) ++ "." ++ name;
+        const want = @typeInfo(@field(I, name)).@"fn";
+        const got = @typeInfo(@TypeOf(@field(C, name))).@"fn";
+        if (got.param_types.len != want.param_types.len) @compileError(where ++ " takes another number of parameters than " ++ @typeName(I) ++ "." ++ name);
+        if (got.param_types[0] != *C and got.param_types[0] != *const C) @compileError(where ++ ": it must take *" ++ @typeName(C) ++ " or *const " ++ @typeName(C) ++ " first");
+        for (want.param_types[1..], got.param_types[1..], 1..) |w, g, i| {
+            if (w != g) @compileError(std.fmt.comptimePrint("{s}: parameter {d} is {s}; {s}.{s} takes {s}", .{ where, i, if (g) |x| @typeName(x) else "anytype", @typeName(I), name, @typeName(w.?) }));
+        }
+        const R = got.return_type orelse @compileError(where ++ " has a generic result");
+        if (PayloadOf(R) != PayloadOf(want.return_type.?)) @compileError(where ++ " returns another type than " ++ @typeName(I) ++ "." ++ name ++ " (" ++ @typeName(want.return_type.?) ++ ")");
+        if (R != PayloadOf(R) and @typeInfo(want.return_type.?) != .error_union) @compileError(where ++ " may fail; " ++ @typeName(I) ++ "." ++ name ++ " may not");
+    }
+}
+
+/// The thunk calling `m`, which takes `*C` first, on an object: its `C`
+/// part is passed.
+fn methodThunkOf(comptime C: type, comptime m: anytype) Thunk {
+    const L = comptime model.layoutOf(C);
+    const off = L.offsets[L.offsets.len - 1];
+    return struct {
+        fn call(_: ?*anyopaque, args: []const *const anyopaque, ret: *anyopaque) anyerror!void {
+            const o: *const Obj = @ptrCast(@alignCast(args[0]));
+            var tuple: std.meta.ArgsTuple(@TypeOf(m)) = undefined;
+            tuple[0] = @ptrCast(@alignCast(o.bytes() + off));
+            inline for (1..tuple.len) |i| tuple[i] = @as(*const @TypeOf(tuple[i]), @ptrCast(@alignCast(args[i]))).*;
+            return give(@call(.auto, m, tuple), ret);
+        }
+    }.call;
+}
+
+/// What a function returned, written to `ret`, or its error.
+fn give(r: anytype, ret: *anyopaque) anyerror!void {
+    const v = if (@typeInfo(@TypeOf(r)) == .error_union) try r else r;
+    if (@TypeOf(v) != void) @as(*@TypeOf(v), @ptrCast(@alignCast(ret))).* = v;
+}
+
+/// An object seen through interface `I`: what Zig code calls without
+/// knowing the object's class, or whether it was compiled with it.
+///
+/// ```zig
+/// if (Dyn(Shape).of(&r, obj)) |shape| total += try shape.call(.area, .{});
+/// ```
 pub fn Dyn(comptime I: type) type {
+    const names = functionNames(I);
     return struct {
         const Self = @This();
         obj: Obj,
-        vtable: *const VTable(I),
+        /// Its class's functions for `I`, in `I`'s order.
+        functions: *const [names.len]Slot,
+
+        /// Null: its class does not say it has `I`.
+        pub fn of(r: *const Registry, obj: Obj) ?Self {
+            const m = r.getImplementation(obj.type, r.idOf(I) orelse return null) orelse return null;
+            return .{ .obj = obj, .functions = m.functions[0..names.len] };
+        }
 
         /// Calls `name` on the object with the rest of the arguments.
-        pub fn call(d: Self, comptime name: []const u8, rest: anytype) anyerror!CallResult(I, name) {
-            return @field(d.vtable, name).call(.{d.obj} ++ rest);
+        pub fn call(d: Self, comptime name: @EnumLiteral(), rest: anytype) anyerror!PayloadOf(Returned(name)) {
+            const F = @field(I, @tagName(name));
+            const i = comptime for (names, 0..) |n, i| {
+                if (std.mem.eql(u8, n, @tagName(name))) break i;
+            };
+            const f = d.functions[i];
+            return (Fn(F){ .thunk = f.thunk, .ctx = f.ctx }).call(.{d.obj} ++ rest);
+        }
+
+        fn Returned(comptime name: @EnumLiteral()) type {
+            if (!@hasDecl(I, @tagName(name))) @compileError(@typeName(I) ++ " has no function \"" ++ @tagName(name) ++ "\"");
+            return @typeInfo(@field(I, @tagName(name))).@"fn".return_type.?;
         }
     };
 }
 
-fn CallResult(comptime I: type, comptime name: []const u8) type {
-    const R = @typeInfo(@field(I, name)).@"fn".return_type.?;
-    return if (@typeInfo(R) == .error_union) @typeInfo(R).error_union.payload else R;
-}
-
-/// Class `C`'s vtable for interface `I`, made at compile time from `C`'s
-/// functions of the same names (each taking `*C` or `*const C` first;
-/// the object's `C` part is passed).
-pub fn vtableOf(comptime I: type, comptime C: type) *const VTable(I) {
-    const V = VTable(I);
-    const S = struct {
-        const table: V = blk: {
-            var v: V = .{};
-            for (methodNames(I)) |n| {
-                const Sig = @field(I, n);
-                @field(v, n) = Fn(Sig).of(adapt(Sig, C, @field(C, n)));
-            }
-            break :blk v;
-        };
-    };
-    return &S.table;
-}
-
-/// `m` (taking `*C` first) as a function of type `Sig` (taking the
-/// object first).
-fn adapt(comptime Sig: type, comptime C: type, comptime m: anytype) Sig {
-    const L = comptime model.layoutOf(C);
-    const off = L.offsets[L.offsets.len - 1];
-    const ps = @typeInfo(Sig).@"fn".param_types;
-    const R = @typeInfo(Sig).@"fn".return_type.?;
-    return switch (ps.len) {
-        1 => struct {
-            fn g(o: Obj) R {
-                return m(@ptrCast(@alignCast(o.bytes() + off)));
-            }
-        }.g,
-        2 => struct {
-            fn g(o: Obj, a: ps[1].?) R {
-                return m(@ptrCast(@alignCast(o.bytes() + off)), a);
-            }
-        }.g,
-        3 => struct {
-            fn g(o: Obj, a: ps[1].?, b: ps[2].?) R {
-                return m(@ptrCast(@alignCast(o.bytes() + off)), a, b);
-            }
-        }.g,
-        else => @compileError("interface functions: the receiver and up to 2 more parameters"),
-    };
-}
-
-/// A vtable for `I` filled from functions found by name in `scope` (made
-/// at run time, say), each one's signature checked against `I`'s.
-pub fn vtableFrom(comptime I: type, r: *Registry, al: Allocator, fs: *const Functions, scope: TypeId) !VTable(I) {
-    var v: VTable(I) = .{};
-    inline for (comptime methodNames(I)) |n| {
-        const f = fs.find(scope, n) orelse return error.MissingFunction;
-        @field(v, n) = try Fn(@field(I, n)).bind(r, al, f);
-    }
-    return v;
+/// Calls function `name` of interface `i` on `obj`, whatever its class: how
+/// code made at run time does (a script). The arguments' types are checked.
+pub fn callInterface(r: *const Registry, obj: Obj, i: TypeId, name: []const u8, arg_types: []const TypeId, args: []const *const anyopaque, ret: *anyopaque) anyerror!void {
+    const m = r.getImplementation(obj.type, i) orelse return error.WrongReceiver;
+    const want = r.get(i).?.type.interface;
+    const k = want.indexOf(name) orelse return error.MissingFunction;
+    const params = want.functions[k].signature.params;
+    if (args.len != params.len or arg_types.len != args.len) return error.WrongArgumentCount;
+    for (arg_types, params) |a, p| if (a != p) return error.WrongArgumentType;
+    var all: [16]*const anyopaque = undefined;
+    if (args.len >= all.len) return error.WrongArgumentCount;
+    all[0] = &obj;
+    @memcpy(all[1..][0..args.len], args);
+    return m.functions[k].thunk(m.functions[k].ctx, all[0 .. args.len + 1], ret);
 }
 
 // --------------------------------------------------------------- tests
@@ -513,7 +569,7 @@ const Shape = struct {
     pub const scale = fn (Obj, f64) void;
 };
 const Square = struct {
-    pub const _class = .{};
+    pub const _class = .{ .implements = .{Shape} };
     side: f64 = 2,
     pub fn area(s: *const Square) f64 {
         return s.side * s.side;
@@ -523,42 +579,117 @@ const Square = struct {
     }
 };
 
-test "interfaces: a Zig class's vtable, and one made at run time, called alike" {
+/// A Square's child, which scales as nothing: it keeps the interface, and
+/// all but that function, from Square.
+const Rigid = struct {
+    pub const _class = .{ .extends = Square, .implements = .{Shape} };
+    pub fn scale(_: *Rigid, _: f64) void {}
+};
+/// Functions of the same names, and it says nothing.
+const Alike = struct {
+    pub const _class = .{};
+    pub fn area(_: *const Alike) f64 {
+        return 1;
+    }
+    pub fn scale(_: *Alike, _: f64) void {}
+};
+
+test "interfaces: said by a class, kept by the classes extending it, asked of any object" {
+    const al = std.testing.allocator;
+    inline for (.{ model.Static(.{ Rigid, Alike }), void }) |S| {
+        var r: Registry = if (S == void) .{} else S.registry();
+        defer r.deinit(al);
+        const sq = try r.create(al, try r.class(al, Square));
+        defer r.destroy(al, sq);
+        const ri = try r.create(al, try r.class(al, Rigid));
+        defer r.destroy(al, ri);
+        const other = try r.create(al, try r.class(al, Alike));
+        defer r.destroy(al, other);
+        for ([_]Obj{ sq, ri }, [_]f64{ 36, 4 }) |o, want| {
+            const s = Dyn(Shape).of(&r, o).?;
+            try std.testing.expectEqual(4, try s.call(.area, .{}));
+            try s.call(.scale, .{3});
+            try std.testing.expectEqual(want, try s.call(.area, .{}));
+        }
+        try std.testing.expect(Dyn(Shape).of(&r, other) == null);
+        // In the table, by name, for code that has no Zig type of it.
+        const shape = r.lookup(.none, "Shape").?;
+        try std.testing.expect(r.implements(ri.type, shape) and !r.implements(other.type, shape));
+        var out: f64 = 0;
+        try callInterface(&r, sq, shape, "area", &.{}, &.{}, &out);
+        try std.testing.expectEqual(36, out);
+        try std.testing.expectError(error.WrongReceiver, callInterface(&r, other, shape, "area", &.{}, &.{}, &out));
+        try std.testing.expectError(error.WrongArgumentCount, callInterface(&r, sq, shape, "scale", &.{}, &.{}, &out));
+        try std.testing.expectEqual(0, r.checkLayouts());
+    }
+}
+
+/// What a script would come through: a function with a context.
+const Script = struct {
+    fn area(ctx: ?*anyopaque, args: []const *const anyopaque, ret: *anyopaque) anyerror!void {
+        _ = args;
+        @as(*f64, @ptrCast(@alignCast(ret))).* = @as(*const f64, @ptrCast(@alignCast(ctx.?))).*;
+    }
+    fn scale(ctx: ?*anyopaque, args: []const *const anyopaque, _: *anyopaque) anyerror!void {
+        @as(*f64, @ptrCast(@alignCast(ctx.?))).* *= @as(*const f64, @ptrCast(@alignCast(args[1]))).*;
+    }
+};
+
+test "interfaces: a class made at run time, of a Zig interface and of one of its own" {
     const al = std.testing.allocator;
     var r: Registry = .{};
     defer r.deinit(al);
-    const sq = try r.create(al, try r.class(al, Square));
-    defer r.destroy(al, sq);
-    const d: Dyn(Shape) = .{ .obj = sq, .vtable = vtableOf(Shape, Square) };
-    try std.testing.expectEqual(4, try d.call("area", .{}));
-    try d.call("scale", .{3});
-    try std.testing.expectEqual(36, try d.call("area", .{}));
-
-    // Functions made at run time (as a script would), found by name and
-    // checked against the interface's signatures.
     var fs: Functions = .{};
     defer fs.deinit(al);
-    const obj_t = try r.zigType(al, Obj);
-    const f64_t = try r.zigType(al, f64);
-    const void_t = try r.zigType(al, void);
-    const Script = struct {
-        fn area(ctx: ?*anyopaque, args: []const *const anyopaque, ret: *anyopaque) anyerror!void {
-            const k: *const f64 = @ptrCast(@alignCast(ctx.?));
-            _ = args;
-            @as(*f64, @ptrCast(@alignCast(ret))).* = k.*;
-        }
-        fn scale(_: ?*anyopaque, _: []const *const anyopaque, _: *anyopaque) anyerror!void {}
-    };
-    var fixed: f64 = 7;
     const ns = try r.define(al, &.{ .name = "script", .kind = .namespace });
-    _ = try fs.define(&r, al, ns, "area", try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{.{ .id = obj_t }}, .ret = .{ .id = f64_t } } } }), Script.area, &fixed);
-    // A wrong signature is caught when the vtable is filled.
-    _ = try fs.define(&r, al, ns, "scale", try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{.{ .id = obj_t }}, .ret = .{ .id = void_t } } } }), Script.scale, null);
-    try std.testing.expectError(error.SignatureMismatch, vtableFrom(Shape, &r, al, &fs, ns));
-    _ = try fs.define(&r, al, ns, "scale", try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{ .{ .id = obj_t }, .{ .id = f64_t } }, .ret = .{ .id = void_t } } } }), Script.scale, null);
-    const vt = try vtableFrom(Shape, &r, al, &fs, ns);
-    const d2: Dyn(Shape) = .{ .obj = sq, .vtable = &vt };
-    try std.testing.expectEqual(7, try d2.call("area", .{}));
+    const obj_t: model.TypeDef.Use = .of(Obj);
+    const gives = try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{obj_t}, .ret = .of(f64) } } });
+    const takes = try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{ obj_t, .of(f64) }, .ret = .of(void) } } });
+    var fixed: f64 = 7;
+    const area = (try fs.define(&r, al, ns, "area", gives, Script.area, &fixed)).*;
+    const scale = (try fs.define(&r, al, ns, "scale", takes, Script.scale, &fixed)).*;
+
+    const newFn = @import("builder.zig").newFn;
+    var b: @import("builder.zig").Builder = .init(al);
+    defer b.deinit();
+    const named = b.addInterface("Named");
+    named.addFn(newFn(.{ .name = "count", .return_type = u32 }));
+    const blob = b.addClass("Blob", .none);
+    blob.addInterface(TypeDef.Use.of(Shape), .{ .area = area, .scale = scale });
+    blob.addInterface(named, .{ .count = struct {
+        fn f(_: Obj) u32 {
+            return 9;
+        }
+    }.f });
+    const child = b.addClass("Drop", blob.type);
+    try b.finalize(&r);
+
+    for ([_]TypeId{ b.getId(blob), b.getId(child) }, [_]f64{ 14, 28 }) |t, want| {
+        const o = try r.create(al, t);
+        defer r.destroy(al, o);
+        const s = Dyn(Shape).of(&r, o).?;
+        try s.call(.scale, .{2});
+        try std.testing.expectEqual(want, try s.call(.area, .{}));
+        var n: u32 = 0;
+        try callInterface(&r, o, b.getId(named), "count", &.{}, &.{}, &n);
+        try std.testing.expectEqual(9, n);
+    }
+
+    // What is refused, where, and that nothing is left of it.
+    const before = r.count();
+    inline for (.{
+        .{ .{ .area = area }, error.MissingFunction, "scale" },
+        .{ .{ .area = area, .scale = area }, error.SignatureMismatch, "scale" },
+        .{ .{ .area = area, .scale = scale, .turn = scale }, error.BadDefinition, "turn" },
+    }) |x| {
+        var bad: @import("builder.zig").Builder = .init(al);
+        defer bad.deinit();
+        bad.addClass("Bad", .none).addInterface(TypeDef.Use.of(Shape), x[0]);
+        try std.testing.expectError(x[1], bad.finalize(&r));
+        try std.testing.expectEqualStrings("Bad", bad.problem.?.type);
+        try std.testing.expectEqualStrings(x[2], bad.problem.?.field);
+        try std.testing.expectEqual(before, r.count());
+    }
 }
 
 const Holder = struct {

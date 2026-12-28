@@ -53,6 +53,7 @@ const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const rules = @import("layout.zig");
 const methods = @import("methods.zig");
+const fns = @import("fns.zig");
 const native_endian = @import("builtin").cpu.arch.endian();
 const log = std.log.scoped(.gom);
 pub const Layout = rules.Layout;
@@ -64,7 +65,7 @@ pub const TypeId = enum(u32) {
     _,
 
     pub fn index(t: TypeId) usize {
-        return @intFromEnum(t);
+        return @backingInt(t);
     }
 };
 
@@ -282,6 +283,8 @@ pub const Type = union(enum) {
     pointer: Pointer,
     ref: TypeId,
     class: Class,
+    /// What a class may promise to do (`Class.interfaces`): no values.
+    interface: Interface,
     /// A scope for names only (an extension's).
     namespace,
     /// Known by size alone (a function pointer, an opaque type).
@@ -292,6 +295,32 @@ pub const Type = union(enum) {
     /// A function as a value (`fns.Fn(F)`): a thunk and its context,
     /// of the signature named (two pointers).
     function: TypeId,
+};
+
+/// Operations that classes with nothing else in common may each have, and
+/// say they do (`_class = .{ .implements = .{ I } }`; a definition's
+/// `implements`). Having functions of the same names says nothing.
+pub const Interface = struct {
+    functions: []const Function,
+
+    /// (Its parameters are those after the object.)
+    pub const Function = struct { name: []const u8, signature: Signature };
+
+    pub fn indexOf(i: Interface, name: []const u8) ?usize {
+        for (i.functions, 0..) |f, k| if (std.mem.eql(u8, f.name, name)) return k;
+        return null;
+    }
+};
+
+/// How a class does what an interface asks: a function for each of the
+/// interface's, in its order, each taking the object (an `Obj`) first.
+/// Checked when the class came into the table, so a call checks nothing.
+pub const Implementation = struct {
+    interface: TypeId,
+    functions: []const Slot,
+
+    /// `ctx`: a function's own, made at run time (a script's closure).
+    pub const Slot = struct { thunk: fns.Thunk, ctx: ?*anyopaque = null };
 };
 
 /// A function's type as the table holds it.
@@ -563,6 +592,8 @@ pub const Class = struct {
     /// Its part's default value (a Zig struct whose fields all have
     /// defaults), which `create` starts each instance with; null: zeroed.
     defaults: ?*const anyopaque = null,
+    /// The interfaces it has, those of the classes above it among them.
+    interfaces: []const Implementation = &.{},
 };
 
 /// What a type's definition can be refused with (`Registry.define`; for a
@@ -577,6 +608,10 @@ pub const Error = Allocator.Error || error{
     /// It cannot be laid out as it says: it holds itself by value, a field
     /// is past its end or out of line, a union's tag does not name it.
     BadDefinition,
+    /// A class lacks a function of an interface it says it has.
+    MissingFunction,
+    /// Its function takes or gives something else than the interface's.
+    SignatureMismatch,
 };
 
 /// What a definition was refused for, and where.
@@ -666,6 +701,19 @@ pub const Registry = struct {
         return r.methods.get(k) orelse r.base.method(k);
     }
 
+    /// How class `t` has interface `i`; null: it does not.
+    pub fn getImplementation(r: *const Registry, t: TypeId, i: TypeId) ?*const Implementation {
+        const inf = r.get(t) orelse return null;
+        if (inf.type != .class) return null;
+        for (inf.type.class.interfaces) |*m| if (m.interface == i) return m;
+        return null;
+    }
+
+    /// Whether class `t`, or one above it, says it has interface `i`.
+    pub fn implements(r: *const Registry, t: TypeId, i: TypeId) bool {
+        return r.getImplementation(t, i) != null;
+    }
+
     /// How many types it holds: their IDs are the numbers below this.
     pub fn count(r: *const Registry) usize {
         return r.base.infos.len + r.added.items.len;
@@ -714,9 +762,13 @@ pub const Registry = struct {
         const to: Taking = .{ .r = r, .al = al, .open = &open, .at = at };
         for (defs, out) |d, *o| o.* = try Intern(Taking).take(to, d);
         try Intern(Taking).rest(to);
+        try Intern(Taking).implementAll(to, first);
         markRefs(r, first);
         // (One given a size of its own may be larger than its fields need.)
-        if (checks and open.items.len == 0) for (first..r.count()) |i| r.checkLayout(@enumFromInt(i));
+        const zig_only = for (open.items) |o| {
+            if (o.def.zig == null) break false;
+        } else true;
+        if (checks and zig_only) for (first..r.count()) |i| r.checkLayout(@fromBackingInt(@intCast(i)));
     }
 
     /// Takes back the types from `first` on (a definition refused).
@@ -744,7 +796,7 @@ pub const Registry = struct {
     }
 
     fn nameKey(buf: []u8, scope: TypeId, name: []const u8) []const u8 {
-        return std.fmt.bufPrint(buf, "{d}\x00{s}", .{ @intFromEnum(scope), name }) catch name;
+        return std.fmt.bufPrint(buf, "{d}\x00{s}", .{ @backingInt(scope), name }) catch name;
     }
 
     fn enterName(r: *Registry, al: Allocator, scope: TypeId, name: []const u8, t: TypeId) Error!void {
@@ -855,7 +907,7 @@ pub const Registry = struct {
         }
         fn add(to: Taking, inf: Info) Error!TypeId {
             try to.r.added.append(to.al, inf);
-            return @enumFromInt(to.r.count() - 1);
+            return @fromBackingInt(@intCast(to.r.count() - 1));
         }
         fn list(to: Taking, comptime T: type, n: usize) Error![]T {
             return to.r.own(to.al, T, n);
@@ -1016,9 +1068,9 @@ pub const Registry = struct {
     pub fn checkLayouts(r: *const Registry) usize {
         var n: usize = 0;
         for (0..r.count()) |i| {
-            const inf = r.get(@enumFromInt(i)).?;
-            if (inf.type == .namespace) continue;
-            const l = r.layout(@enumFromInt(i)) orelse continue;
+            const inf = r.get(@fromBackingInt(@intCast(i))).?;
+            if (inf.type == .namespace or inf.type == .interface) continue;
+            const l = r.layout(@fromBackingInt(@intCast(i))) orelse continue;
             if (l.size != inf.size or l.alignment != inf.alignment.toByteUnits()) {
                 log.warn("layout of {s}: {d} bytes aligned {d} from the table, given {d} aligned {d}", .{ inf.name, l.size, l.alignment, inf.size, inf.alignment.toByteUnits() });
                 n += 1;
@@ -1030,7 +1082,7 @@ pub const Registry = struct {
     /// Debug builds: type `t`, just added from Zig, is as big as Zig made it.
     fn checkLayout(r: *const Registry, t: TypeId) void {
         const inf = r.get(t).?;
-        if (inf.type == .namespace) return;
+        if (inf.type == .namespace or inf.type == .interface) return;
         const got = r.layout(t) orelse return;
         if (got.size != inf.size or got.alignment != inf.alignment.toByteUnits()) std.debug.panic("gom4z: layout of {s} from the table is {d} bytes aligned {d}; Zig's is {d} aligned {d}", .{ inf.name, got.size, got.alignment, inf.size, inf.alignment.toByteUnits() });
     }
@@ -1567,7 +1619,7 @@ pub fn StaticWith(comptime classes: anytype, comptime more: anytype) type {
 
 fn idIn(comptime list: []const type, comptime T: type) TypeId {
     @setEvalBranchQuota(100_000);
-    for (list, 0..) |C, i| if (C == T) return @enumFromInt(i);
+    for (list, 0..) |C, i| if (C == T) return @fromBackingInt(@intCast(i));
     @compileError(@typeName(T) ++ " is not in this static type table");
 }
 
@@ -1595,6 +1647,12 @@ fn closure(comptime classes: anytype) []const type {
         const final = out[0..out.len].*;
         return &final;
     }
+}
+
+/// A struct of `fn` types tagged `pub const _interface = .{};` (`.name`,
+/// `.scope`: as a class's).
+pub fn isInterface(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "_interface");
 }
 
 pub fn isClass(comptime T: type) bool {
@@ -1807,7 +1865,7 @@ fn hashName(scope: u32, name: []const u8) u32 {
 /// types together"). It is `@typeInfo`'s opposite: a kind for each thing
 /// that takes apart, each made of the ones before it: primitives, what is
 /// made of one type, enums, structs, packed structs, unions, tagged unions;
-/// then classes, which add inheritance.
+/// then classes, which add inheritance, and the interfaces they have.
 ///
 /// `TypeDef.of(T)` is Zig type `T`'s, made at compile time. Any other is
 /// written out, or put together step by step (`Builder`), as a program runs
@@ -1883,6 +1941,8 @@ pub const TypeDef = struct {
         /// A reference to an object of a class; `.none`: of any.
         ref: Use,
         class: TypeDef.Class,
+        /// Its functions. (Named in its scope, as a class is.)
+        interface: []const TypeDef.Function,
         namespace,
         /// Known by its layout alone.
         @"opaque",
@@ -1989,6 +2049,32 @@ pub const TypeDef = struct {
         defaults: ?*const anyopaque = null,
         /// Its implementations of operations (`methods.newMethod`).
         methods: []const Method = &.{},
+        /// The interfaces it says it has.
+        implements: []const TypeDef.Implementation = &.{},
+    };
+
+    /// A function of an interface: what it takes after the object.
+    pub const Function = struct {
+        name: []const u8,
+        param_types: []const Use = &.{},
+        return_type: Use,
+        fallible: bool = false,
+    };
+
+    /// How a class has an interface: a function for each of its, by name.
+    /// One not given is the parent's, if that has the interface.
+    pub const Implementation = struct {
+        interface: Use,
+        functions: []const Given = &.{},
+
+        pub const Given = struct {
+            name: []const u8,
+            /// Its type, the object (`Obj`) first. A Zig class's: `.none`,
+            /// checked by the compiler.
+            signature: Use = .none,
+            thunk: fns.Thunk,
+            ctx: ?*anyopaque = null,
+        };
     };
 
     /// `base`: the class that lists the operation.
@@ -2020,9 +2106,10 @@ fn DefOf(comptime T: type, comptime label: []const u8) type {
             @setEvalBranchQuota(1_000_000_000);
             const class_ = isClass(T);
             if (!class_) rules.check(T);
+            const tag = if (class_) T._class else if (isInterface(T)) T._interface else .{};
             return .{
-                .name = if (class_ and @hasField(@TypeOf(T._class), "name")) T._class.name else label,
-                .scope = if (class_ and @hasField(@TypeOf(T._class), "scope")) .{ .def = &NamespaceOf(T._class.scope).def } else .none,
+                .name = if (@hasField(@TypeOf(tag), "name")) tag.name else label,
+                .scope = if (@hasField(@TypeOf(tag), "scope")) .{ .def = &NamespaceOf(tag.scope).def } else .none,
                 .layout = if (hasSize(T)) .{ .size = @sizeOf(T), .alignment = @alignOf(T) } else rules.zero,
                 .zig = .{ .key = KeyOf(T).ptr, .hash = KeyOf(T).hash },
                 .kind = if (class_) .{ .class = classDef(T, if (@hasField(@TypeOf(T._class), "name")) T._class.name else label) } else kindDef(T, label),
@@ -2056,6 +2143,7 @@ fn kindDef(comptime T: type, comptime label: []const u8) TypeDef.Kind {
         .@"struct" => blk: {
             if (@hasDecl(T, "gom_ref_target")) break :blk .{ .ref = .of(T.gom_ref_target) };
             if (@hasDecl(T, "gom_fn")) break :blk .{ .function = .of(T.gom_fn) };
+            if (isInterface(T)) break :blk .{ .interface = fns.functionsOf(T) };
             break :blk .{ .@"struct" = .{
                 .fields = fieldDefs(T, label, true),
                 .layout = @typeInfo(T).@"struct".layout,
@@ -2156,6 +2244,7 @@ fn classDef(comptime T: type, comptime label: []const u8) TypeDef.Class {
         .identified = if (@hasField(Tag, "identified")) tag.identified else false,
         .defaults = if (allDefaults(T)) @ptrCast(&DefaultOf(T).value) else null,
         .methods = methods.ownOf(T),
+        .implements = fns.implementationsOf(T),
     };
 }
 
@@ -2190,7 +2279,7 @@ fn markRefs(in: anytype, first: usize) void {
         var i = in.count();
         while (i > first) {
             i -= 1;
-            const inf = in.addedInfo(@enumFromInt(i));
+            const inf = in.addedInfo(@fromBackingInt(@intCast(i)));
             if (inf.holds_refs or !holdsRefs(in, inf.type)) continue;
             inf.holds_refs = true;
             again = true;
@@ -2212,7 +2301,7 @@ fn workOutLayout(in: anytype, inf: *const Info) ?Layout {
         .pointer => |p| if (p.size == .slice) rules.slice else rules.pointer,
         .optional => |o| rules.optional(in.layout(o.child) orelse return null, o.zero_null),
         .ref => rules.ref,
-        .signature => rules.zero,
+        .signature, .interface => rules.zero,
         .function => rules.slice,
         .@"struct" => |s| blk: {
             if (s.layout == .@"packed") break :blk in.layout(s.backing);
@@ -2348,7 +2437,7 @@ fn Intern(comptime To: type) type {
             const t = try takeWhole(to, u);
             return switch (to.get(t).type) {
                 .class => |c| c.part,
-                .namespace => error.BadDefinition,
+                .namespace, .interface => error.BadDefinition,
                 else => t,
             };
         }
@@ -2371,6 +2460,11 @@ fn Intern(comptime To: type) type {
             // Its place first, so a type reached again through a pointer finds it.
             const t = try to.add(makePlaceholder(d));
             try to.know(d, t);
+            if (d.kind == .interface) {
+                const scope = try place(to, d.scope);
+                to.info(t).scope = scope;
+                try to.enterName(scope, d.name, t);
+            }
             const ty = try takeKind(to, d, t);
             to.info(t).type = ty;
             return t;
@@ -2402,6 +2496,10 @@ fn Intern(comptime To: type) type {
             const ty = try takePart(to, d);
             to.info(part).type = ty;
             try addMethods(to, d, t);
+            if (c.implements.len > 0) {
+                try to.enter(.{ .def = d, .id = t, .group = &.{}, .state = .done });
+                try placeInterfaces(to, d);
+            }
             return t;
         }
 
@@ -2417,7 +2515,7 @@ fn Intern(comptime To: type) type {
             if (findOpen(to, d)) |i| return to.opened()[i].id;
             const before = to.at.*;
             to.at.* = .{ .type = d.name, .group = group };
-            const named = d.kind == .class or d.kind == .namespace;
+            const named = d.kind == .class or d.kind == .interface or d.kind == .namespace;
             const scope = if (named) try place(to, d.scope) else .none;
             // The same namespace, by whoever defines it.
             if (d.kind == .namespace) if (to.lookup(scope, d.name)) |t| {
@@ -2429,6 +2527,7 @@ fn Intern(comptime To: type) type {
             inf.name = try to.text(d.name);
             inf.scope = scope;
             if (d.kind == .namespace) inf.type = .namespace;
+            if (d.kind == .interface) inf.type = .{ .interface = .{ .functions = &.{} } };
             if (d.kind == .class) {
                 var part = inf;
                 part.scope = .none;
@@ -2465,6 +2564,7 @@ fn Intern(comptime To: type) type {
                 try settle(to, d, part);
                 try setClass(to, d, t, to.get(t).name, to.get(t).scope, parent, part);
                 try addMethods(to, d, t);
+                try placeInterfaces(to, d);
             } else {
                 const ty = try takeKind(to, d, t);
                 to.info(t).type = ty;
@@ -2561,15 +2661,16 @@ fn Intern(comptime To: type) type {
                     if (e.names.len != e.values.len) return error.BadDefinition;
                     break :blk try checkEnum(to, try chooseEnumTag(to, e.tag, std.mem.max(i64, e.values)), try to.texts(e.names), try to.numbers(e.values));
                 },
-                .signature => |g| blk: {
-                    const params = try to.list(TypeId, g.params.len);
-                    for (g.params, params) |x, *o| {
-                        o.* = try place(to, x);
-                        if (o.* == .none) return error.NoSuchType;
+                .signature => |g| .{ .signature = try takeSignature(to, g.params, g.ret, g.fallible) },
+                .interface => |given| blk: {
+                    const out = try to.list(Interface.Function, given.len);
+                    for (given, out, 0..) |f, *o, i| {
+                        to.at.field = f.name;
+                        for (given[0..i]) |b| if (std.mem.eql(u8, b.name, f.name)) return error.Duplicate;
+                        o.* = .{ .name = if (constant) f.name else try to.text(f.name), .signature = try takeSignature(to, f.param_types, f.return_type, f.fallible) };
                     }
-                    const ret = try place(to, g.ret);
-                    if (ret == .none) return error.NoSuchType;
-                    break :blk .{ .signature = .{ .params = params, .ret = ret, .fallible = g.fallible } };
+                    to.at.field = "";
+                    break :blk .{ .interface = .{ .functions = out } };
                 },
                 .ref => |c| .{ .ref = try place(to, c) },
                 .function => |c| .{ .function = try takeWhole(to, c) },
@@ -2601,10 +2702,20 @@ fn Intern(comptime To: type) type {
             };
         }
 
+        fn takeSignature(to: To, params: []const TypeDef.Use, ret: TypeDef.Use, fallible: bool) Error!Signature {
+            const out = try to.list(TypeId, params.len);
+            for (params, out) |x, *o| {
+                o.* = try place(to, x);
+                if (o.* == .none) return error.NoSuchType;
+            }
+            const given = try place(to, ret);
+            return if (given == .none) error.NoSuchType else .{ .params = out, .ret = given, .fallible = fallible };
+        }
+
         /// The unsigned integer of `bits`: the table's, or one added.
         fn findUint(to: To, bits: u16) Error!TypeId {
-            for (0..to.count()) |i| switch (to.get(@enumFromInt(i)).type) {
-                .int => |x| if (x.bits == bits and x.signedness == .unsigned) return @enumFromInt(i),
+            for (0..to.count()) |i| switch (to.get(@fromBackingInt(@intCast(i))).type) {
+                .int => |x| if (x.bits == bits and x.signedness == .unsigned) return @fromBackingInt(@intCast(i)),
                 else => {},
             };
             if (bits >= uint_names.len) return error.TooLarge;
@@ -2756,6 +2867,130 @@ fn Intern(comptime To: type) type {
             };
         }
 
+        // ------------------------------------------------------ interfaces
+
+        /// Sees that the interfaces class `d` says it has, and the types
+        /// of its functions for them, are in the table.
+        fn placeInterfaces(to: To, d: *const TypeDef) Error!void {
+            for (d.kind.class.implements) |m| {
+                if (m.interface == .none) return error.NoSuchType;
+                _ = try place(to, m.interface);
+                for (m.functions) |f| _ = try place(to, f.signature);
+            }
+        }
+
+        /// Gives the classes from `first` on their interfaces, once every
+        /// type is in: those of the class above, and their own, checked.
+        fn implementAll(to: To, first: usize) Error!void {
+            var depth: usize = 0;
+            var deepest: usize = 0;
+            // A class after the one it extends.
+            while (depth <= deepest) : (depth += 1) for (first..to.count()) |i| switch (to.get(@fromBackingInt(@intCast(i))).type) {
+                .class => |c| {
+                    deepest = @max(deepest, c.depth);
+                    if (c.depth == depth) try implement(to, @fromBackingInt(@intCast(i)), c.parent);
+                },
+                else => {},
+            };
+        }
+
+        fn implement(to: To, t: TypeId, parent: TypeId) Error!void {
+            const above: []const Implementation = if (parent != .none) to.get(parent).type.class.interfaces else &.{};
+            const o = for (to.opened()) |o| {
+                if (o.id == t) break o;
+            } else {
+                to.info(t).type.class.interfaces = above;
+                return;
+            };
+            const own = o.def.kind.class.implements;
+            if (own.len == 0) {
+                to.info(t).type.class.interfaces = above;
+                return;
+            }
+            const before = to.at.*;
+            to.at.* = .{ .type = o.def.name, .group = o.group };
+            var n = above.len;
+            for (own, 0..) |m, i| {
+                const id = try place(to, m.interface);
+                for (own[0..i]) |b| if (try place(to, b.interface) == id) return error.Duplicate;
+                n += @intFromBool(findIn(above, id) == null);
+            }
+            const out = try to.list(Implementation, n);
+            @memcpy(out[0..above.len], above);
+            var at = above.len;
+            for (own) |m| {
+                const id = try place(to, m.interface);
+                const have = findIn(above, id);
+                const made: Implementation = .{ .interface = id, .functions = try fillSlots(to, o.def, m, id, if (have) |k| above[k].functions else null) };
+                out[have orelse at] = made;
+                if (have == null) at += 1;
+            }
+            to.info(t).type.class.interfaces = out;
+            to.at.* = before;
+        }
+
+        fn findIn(list: []const Implementation, id: TypeId) ?usize {
+            for (list, 0..) |x, k| if (x.interface == id) return k;
+            return null;
+        }
+
+        /// `m`'s functions in the order of interface `id`'s; one it lacks is
+        /// the class above's.
+        fn fillSlots(to: To, d: *const TypeDef, m: TypeDef.Implementation, id: TypeId, above: ?[]const Implementation.Slot) Error![]const Implementation.Slot {
+            if (to.get(id).type != .interface) return error.BadDefinition;
+            const want = to.get(id).type.interface;
+            for (m.functions, 0..) |f, i| {
+                to.at.field = f.name;
+                if (want.indexOf(f.name) == null) return error.BadDefinition;
+                for (m.functions[0..i]) |b| if (std.mem.eql(u8, b.name, f.name)) return error.Duplicate;
+            }
+            const out = try to.list(Implementation.Slot, want.functions.len);
+            for (want.functions, out, 0..) |w, *o, i| {
+                to.at.field = w.name;
+                const f = for (m.functions) |f| {
+                    if (std.mem.eql(u8, f.name, w.name)) break f;
+                } else {
+                    o.* = (above orelse return error.MissingFunction)[i];
+                    continue;
+                };
+                if (d.zig == null) {
+                    const s = try place(to, f.signature);
+                    if (s == .none or to.get(s).type != .signature) return error.SignatureMismatch;
+                    const g = to.get(s).type.signature;
+                    if (g.params.len != w.signature.params.len + 1 or g.params[0] != to.find(TypeDef.of(Obj)) or !isSame(to, g.ret, w.signature.ret, 0)) return error.SignatureMismatch;
+                    for (g.params[1..], w.signature.params) |a, b| if (!isSame(to, a, b, 0)) return error.SignatureMismatch;
+                }
+                o.* = .{ .thunk = f.thunk, .ctx = f.ctx };
+            }
+            to.at.field = "";
+            return out;
+        }
+
+        /// Whether two entries are of one type: a type with a name only
+        /// itself, any other by what it is made of. (Not whether a function
+        /// may fail: any call through a thunk may.)
+        fn isSame(to: To, a: TypeId, b: TypeId, deep: u8) bool {
+            if (a == b) return true;
+            if (a == .none or b == .none or deep == 32) return false;
+            const x = &to.get(a).type;
+            const y = &to.get(b).type;
+            if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*)) return false;
+            return switch (x.*) {
+                .void, .bool => true,
+                .int => |i| i.bits == y.int.bits and i.signedness == y.int.signedness,
+                .float => |f| f == y.float,
+                .optional => |o| isSame(to, o.child, y.optional.child, deep + 1),
+                .array => |l| l.len == y.array.len and l.sentinel == y.array.sentinel and isSame(to, l.child, y.array.child, deep + 1),
+                .pointer => |p| p.size == y.pointer.size and p.is_const == y.pointer.is_const and isSame(to, p.child, y.pointer.child, deep + 1),
+                .ref => |c| isSame(to, c, y.ref, deep + 1),
+                .function => |f| isSame(to, f, y.function, deep + 1),
+                .signature => |g| g.params.len == y.signature.params.len and isSame(to, g.ret, y.signature.ret, deep + 1) and for (g.params, y.signature.params) |p, q| {
+                    if (!isSame(to, p, q, deep + 1)) break false;
+                } else true,
+                else => false,
+            };
+        }
+
         fn addMethods(to: To, d: *const TypeDef, t: TypeId) Error!void {
             for (d.kind.class.methods) |m| {
                 const base = try place(to, m.base);
@@ -2793,7 +3028,7 @@ pub const Table = struct {
     }
 
     fn named(t: *const Table, scope: TypeId, name: []const u8) ?TypeId {
-        var i: usize = hashName(@intFromEnum(scope), name);
+        var i: usize = hashName(@backingInt(scope), name);
         while (true) : (i += 1) {
             const id = t.names[i & (t.names.len - 1)];
             if (id == .none) return null;
@@ -2804,7 +3039,7 @@ pub const Table = struct {
 
     fn hashOp(k: methods.Key) usize {
         const n: u32 = @truncate(k.op.name ^ (k.op.name >> 32));
-        return n +% @intFromEnum(k.type) *% 31 +% @intFromEnum(k.op.base) *% 1021;
+        return n +% @backingInt(k.type) *% 31 +% @backingInt(k.op.base) *% 1021;
     }
 
     fn method(t: *const Table, k: methods.Key) ?methods.Impl {
@@ -2841,6 +3076,12 @@ const Making = struct {
     zig_n: *usize,
     names: []TypeId,
     methods: []Table.Method,
+    function_pool: []Interface.Function,
+    functions_n: *usize,
+    implementation_pool: []Implementation,
+    implementations_n: *usize,
+    slot_pool: []Implementation.Slot,
+    slots_n: *usize,
 
     fn find(m: Making, d: *const TypeDef) ?TypeId {
         var i: usize = d.zig.?.hash;
@@ -2884,7 +3125,7 @@ const Making = struct {
         if (m.n.* == m.infos.len) return error.TooLarge;
         m.infos[m.n.*] = inf;
         m.n.* += 1;
-        return @enumFromInt(m.n.* - 1);
+        return @fromBackingInt(@intCast(m.n.* - 1));
     }
     fn list(m: Making, comptime T: type, n: usize) Error![]T {
         const pool, const used = switch (T) {
@@ -2892,6 +3133,9 @@ const Making = struct {
             TypeId => .{ m.id_pool, m.ids_n },
             i64 => .{ m.number_pool, m.numbers_n },
             []const u8 => .{ m.name_pool, m.names_n },
+            Interface.Function => .{ m.function_pool, m.functions_n },
+            Implementation => .{ m.implementation_pool, m.implementations_n },
+            Implementation.Slot => .{ m.slot_pool, m.slots_n },
             else => unreachable,
         };
         if (n > pool.len - used.*) return error.TooLarge;
@@ -2929,7 +3173,7 @@ const Making = struct {
     }
     fn enterName(m: Making, scope: TypeId, name: []const u8, t: TypeId) Error!void {
         if (m.lookup(scope, name) != null) return error.Duplicate;
-        var i: usize = hashName(@intFromEnum(scope), name);
+        var i: usize = hashName(@backingInt(scope), name);
         while (m.names[i & (m.names.len - 1)] != .none) i += 1;
         m.names[i & (m.names.len - 1)] = t;
     }
@@ -2959,6 +3203,12 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
         var zig: [2 * most]Table.Keyed = @splat(.{});
         var names: [most]TypeId = @splat(.none);
         var ops: [most]Table.Method = @splat(.{});
+        var function_pool: [most / 8]Interface.Function = undefined;
+        var implementation_pool: [most / 8]Implementation = undefined;
+        var slot_pool: [most / 4]Implementation.Slot = undefined;
+        var functions_n: usize = 0;
+        var implementations_n: usize = 0;
+        var slots_n: usize = 0;
         var n: usize = 0;
         var fields_n: usize = 0;
         var ids_n: usize = 0;
@@ -2990,6 +3240,12 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
             .zig_n = &zig_n,
             .names = &names,
             .methods = &ops,
+            .function_pool = &function_pool,
+            .functions_n = &functions_n,
+            .implementation_pool = &implementation_pool,
+            .implementations_n = &implementations_n,
+            .slot_pool = &slot_pool,
+            .slots_n = &slots_n,
         };
         const T = Intern(Making);
         // The classes' places are kept first: their IDs are known without
@@ -3003,6 +3259,7 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
             for (defs) |*d| _ = T.take(to, d) catch |e| refused(d.name, e, at);
         };
         T.rest(to) catch |e| refused("", e, at);
+        T.implementAll(to, 0) catch |e| refused("", e, at);
         markRefs(to, 0);
 
         // What was used, as constants that refer to each other.
@@ -3018,6 +3275,11 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
             e.values = own_numbers[e.values.ptr - &number_pool ..][0..e.values.len];
         }
         const own_fields = field_pool[0..fields_n].*;
+        const own_slots = slot_pool[0..slots_n].*;
+        for (implementation_pool[0..implementations_n]) |*m| m.functions = if (m.functions.len == 0) &.{} else own_slots[m.functions.ptr - &slot_pool ..][0..m.functions.len];
+        const own_implementations = implementation_pool[0..implementations_n].*;
+        for (function_pool[0..functions_n]) |*f| f.signature.params = ownIds(&own_ids, &id_pool, f.signature.params);
+        const own_functions = function_pool[0..functions_n].*;
         for (infos[0..n]) |*inf| {
             if (inf.codec) |c| inf.codec = &own_codecs[c - &codecs[0]];
             switch (inf.type) {
@@ -3026,8 +3288,12 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
                     u.fields = if (u.fields.len == 0) &.{} else own_fields[u.fields.ptr - &field_pool ..][0..u.fields.len];
                     if (u.tag_values.len > 0) u.tag_values = own_numbers[u.tag_values.ptr - &number_pool ..][0..u.tag_values.len];
                 },
-                .class => |*c| c.ancestors = own_ids[c.ancestors.ptr - &id_pool ..][0..c.ancestors.len],
-                .signature => |*g| g.params = if (g.params.len == 0) &.{} else own_ids[g.params.ptr - &id_pool ..][0..g.params.len],
+                .class => |*c| {
+                    c.ancestors = ownIds(&own_ids, &id_pool, c.ancestors);
+                    if (c.interfaces.len > 0) c.interfaces = own_implementations[c.interfaces.ptr - &implementation_pool ..][0..c.interfaces.len];
+                },
+                .signature => |*g| g.params = ownIds(&own_ids, &id_pool, g.params),
+                .interface => |*i| i.functions = if (i.functions.len == 0) &.{} else own_functions[i.functions.ptr - &function_pool ..][0..i.functions.len],
                 else => {},
             }
         }
@@ -3044,7 +3310,7 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
         for (names) |t| names_n += @intFromBool(t != .none);
         var by_name: [room(names_n)]TypeId = @splat(.none);
         for (names) |t| if (t != .none) {
-            var i: usize = hashName(@intFromEnum(infos[t.index()].scope), infos[t.index()].name);
+            var i: usize = hashName(@backingInt(infos[t.index()].scope), infos[t.index()].name);
             while (by_name[i & (by_name.len - 1)] != .none) i += 1;
             by_name[i & (by_name.len - 1)] = t;
         };
@@ -3061,6 +3327,11 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
         const own_ops = by_op;
         return .{ .table = .{ .infos = &own_infos, .zig = &own_keys, .names = &own_names, .methods = &own_ops }, .open = &own_open };
     }
+}
+
+/// What `ids`, in `pool`, is in `own`, the part of it kept.
+fn ownIds(comptime own: []const TypeId, comptime pool: [*]const TypeId, comptime ids: []const TypeId) []const TypeId {
+    return if (ids.len == 0) &.{} else own[ids.ptr - pool ..][0..ids.len];
 }
 
 /// How long an open-addressed table of `n` is: a power of two, at least
@@ -3379,7 +3650,7 @@ test "a static type table: IDs fixed at compile time, parts at compile-time offs
     try std.testing.expectEqual(4, S.types.len);
     try std.testing.expect(S.types[0] == Space and S.types[1] == Canvas);
     const frame_id = comptime S.id(Frame);
-    try std.testing.expectEqual(@as(TypeId, @enumFromInt(2)), frame_id);
+    try std.testing.expectEqual(@as(TypeId, @fromBackingInt(@intCast(2))), frame_id);
 
     var r: Registry = .{};
     defer r.deinit(al);
@@ -3756,7 +4027,7 @@ test "a definition that can't be is refused, and leaves nothing" {
     inline for (.{ &D.loop, &D.above, &D.small, &D.narrow, &D.no_tag, &D.slice_bits }) |d| try std.testing.expectError(error.BadDefinition, r.define(al, d));
     try std.testing.expectError(error.Duplicate, r.define(al, &D.twice));
     try std.testing.expectError(error.NotAClass, r.define(al, &D.from_int));
-    try std.testing.expectError(error.NoSuchType, r.define(al, &.{ .kind = .{ .ref = .{ .id = @enumFromInt(900) } } }));
+    try std.testing.expectError(error.NoSuchType, r.define(al, &.{ .kind = .{ .ref = .{ .id = @fromBackingInt(@intCast(900)) } } }));
     try std.testing.expectEqual(@as(usize, 0), r.count());
     try std.testing.expect(r.idOf(u8) == null and r.lookup(.none, "bins") == null);
 }

@@ -112,6 +112,8 @@ const Kind = enum(u8) {
     @"opaque" = 13,
     signature = 14,
     function = 15,
+    /// (Never in files: nothing saved is made of one.)
+    interface = 16,
     _,
 };
 
@@ -929,7 +931,7 @@ fn readDescriptors(a: Allocator, in_: *In) ReadError![]FType {
                 t.list = (try in.int(u8)) != 0;
             },
             .function => t.child = try in.int(u32),
-            .void, .bool, .namespace, .@"opaque" => {},
+            .void, .bool, .namespace, .interface, .@"opaque" => {},
             _ => return error.BadFile,
         }
     }

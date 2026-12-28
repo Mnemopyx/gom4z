@@ -21,8 +21,8 @@
 //! What is let through at once is one update, for the receiver to take in
 //! as one transaction however many changes there were.
 //!
-//! A new filter is a class here (or anywhere: an extension's, its functions
-//! found by name, `fns.vtableFrom`) and a line in `kinds`; the tests below
+//! A new filter is a class with the interface `Filter`, here (with a line
+//! in `kinds`) or anywhere, an extension's among them; the tests below
 //! run on all of them.
 //!
 //! Times are nanoseconds, of whatever clock the caller keeps to. No thread,
@@ -168,7 +168,7 @@ pub const Figures = struct {
 
 /// Everything, as it comes: at most once a poll.
 pub const Live = struct {
-    pub const _class = .{};
+    pub const _class = .{ .implements = .{Filter} };
     pub const title = "Live";
 
     pub fn answer(_: *const Live, _: *const Ask) anyerror!Answer {
@@ -178,7 +178,7 @@ pub const Live = struct {
 
 /// The newest, at most every so often; the last too, after it goes quiet.
 pub const AtMostEvery = struct {
-    pub const _class = .{};
+    pub const _class = .{ .implements = .{ Filter, Statistics } };
     pub const title = "At most every so often";
     interval: i64 = 250 * ms,
 
@@ -195,7 +195,7 @@ pub const AtMostEvery = struct {
 
 /// Nothing that is only being tried.
 pub const OnCommit = struct {
-    pub const _class = .{};
+    pub const _class = .{ .implements = .{Filter} };
     pub const title = "On commit";
 
     pub fn answer(_: *const OnCommit, a: *const Ask) anyerror!Answer {
@@ -206,7 +206,7 @@ pub const OnCommit = struct {
 /// Commits close together go as one: once it is quiet, or after the
 /// longest wait.
 pub const Coalesce = struct {
-    pub const _class = .{};
+    pub const _class = .{ .implements = .{ Filter, Statistics } };
     pub const title = "Coalescing";
     quiet: i64 = 50 * ms,
     longest: i64 = 250 * ms,
@@ -224,41 +224,38 @@ pub const Coalesce = struct {
 /// A kind of filter, to be chosen by its title.
 pub const Kind = struct {
     title: []const u8,
-    filter: fns.VTable(Filter),
-    statistics: ?fns.VTable(Statistics) = null,
     make: *const fn (r: *Registry, al: Allocator) model.Error!Obj,
 
     pub fn of(comptime C: type) Kind {
-        return .{
-            .title = C.title,
-            .filter = fns.vtableOf(Filter, C).*,
-            .statistics = if (@hasDecl(C, "figures")) fns.vtableOf(Statistics, C).* else null,
-            .make = struct {
-                fn make(r: *Registry, al: Allocator) model.Error!Obj {
-                    return r.create(al, try r.class(al, C));
-                }
-            }.make,
-        };
+        return .{ .title = C.title, .make = struct {
+            fn make(r: *Registry, al: Allocator) model.Error!Obj {
+                return r.create(al, try r.class(al, C));
+            }
+        }.make };
     }
 };
 
 /// The kinds there are here. (A host's own list may have more.)
 pub const kinds = [_]Kind{ .of(Live), .of(AtMostEvery), .of(OnCommit), .of(Coalesce) };
 
-/// A filter in use: an object with its settings, of a kind.
+/// A filter in use: an object with its settings, whatever its class.
 pub const Use = struct {
-    obj: Obj,
-    kind: *const Kind,
+    filter: fns.Dyn(Filter),
+    statistics: ?fns.Dyn(Statistics) = null,
+
+    /// Null: `obj`'s class does not say it is a filter.
+    pub fn of(r: *const Registry, obj: Obj) ?Use {
+        return .{ .filter = fns.Dyn(Filter).of(r, obj) orelse return null, .statistics = fns.Dyn(Statistics).of(r, obj) };
+    }
 
     fn answer(u: Use, a: *const Ask) anyerror!Answer {
-        return u.kind.filter.answer.call(.{ u.obj, a });
+        return u.filter.call(.answer, .{a});
     }
 
     /// The figures of its own, of `c`: none where it has none.
     pub fn figures(u: Use, c: *const Counts) Figures {
         var out: Figures = .{};
-        const s = &(u.kind.statistics orelse return out);
-        s.figures.call(.{ u.obj, c, &out }) catch return .{};
+        (u.statistics orelse return out).call(.figures, .{ c, &out }) catch return .{};
         return out;
     }
 };
@@ -497,28 +494,28 @@ fn Link(comptime Edit: type) type {
 /// Filters no one should write, and one that looks at the receiver: what a
 /// link must stand.
 const Never = struct {
-    pub const _class = .{};
+    pub const _class = .{ .implements = .{Filter} };
     pub const title = "Never";
     pub fn answer(_: *const Never, _: *const Ask) anyerror!Answer {
         return .{ .hold = null };
     }
 };
 const Hoard = struct {
-    pub const _class = .{};
+    pub const _class = .{ .implements = .{Filter} };
     pub const title = "Batches for ever";
     pub fn answer(_: *const Hoard, _: *const Ask) anyerror!Answer {
         return .{ .batch = null };
     }
 };
 const Broken = struct {
-    pub const _class = .{};
+    pub const _class = .{ .implements = .{Filter} };
     pub const title = "Fails, and asks to be asked in the past";
     pub fn answer(_: *const Broken, a: *const Ask) anyerror!Answer {
         return if (a.signals % 7 == 3) error.Broken else .{ .hold = 0 };
     }
 };
 const Concerned = struct {
-    pub const _class = .{};
+    pub const _class = .{ .implements = .{Filter} };
     pub const title = "What concerns it";
     pub fn answer(_: *const Concerned, a: *const Ask) anyerror!Answer {
         if (!a.receiver.shown) return .{ .hold = null };
@@ -543,7 +540,7 @@ test "links: whatever the filter, a receiver is level with what is recorded with
         for (0..60) |seed| {
             var prng: std.Random.DefaultPrng = .init(seed);
             const rnd = prng.random();
-            var l: Newest = .{ .gpa = al, .filter = .{ .obj = o, .kind = k }, .receiver = .{ .reads = &.{ idOf(0), idOf(1) } } };
+            var l: Newest = .{ .gpa = al, .filter = .of(&r, o), .receiver = .{ .reads = &.{ idOf(0), idOf(1) } } };
             defer l.deinit();
             // The versions of eight objects: recorded, being tried, and as
             // the receiver has them.
@@ -627,7 +624,7 @@ test "links: each edit goes through once, in order, whatever the filter" {
         for (0..40) |seed| {
             var prng: std.Random.DefaultPrng = .init(seed);
             const rnd = prng.random();
-            var l: Every(u32) = .{ .gpa = al, .filter = .{ .obj = o, .kind = k } };
+            var l: Every(u32) = .{ .gpa = al, .filter = .of(&r, o) };
             defer l.deinit();
             var made: u32 = 0;
             var got: u32 = 0;
@@ -658,7 +655,7 @@ test "links: commits close together go as one, and only where the filter batches
     for (&kinds, want) |*k, updates| {
         const o = try k.make(&r, al);
         defer r.destroy(al, o);
-        var l: Newest = .{ .gpa = al, .filter = .{ .obj = o, .kind = k } };
+        var l: Newest = .{ .gpa = al, .filter = .of(&r, o) };
         defer l.deinit();
         for (0..120) |frame| {
             const now: i64 = @intCast(frame * std.time.ns_per_s / 60);
@@ -680,7 +677,7 @@ test "links: what is counted, and a filter's own figures" {
     const k = &kinds[1];
     const o = try k.make(&r, al);
     defer r.destroy(al, o);
-    var l: Newest = .{ .gpa = al, .filter = .{ .obj = o, .kind = k } };
+    var l: Newest = .{ .gpa = al, .filter = .of(&r, o) };
     defer l.deinit();
     // A second's drag, 50 signals; the receiver takes 100 ms an update.
     for (0..50) |i| {
@@ -704,5 +701,5 @@ test "links: what is counted, and a filter's own figures" {
     // One without figures of its own has none.
     const plain = try kinds[0].make(&r, al);
     defer r.destroy(al, plain);
-    try std.testing.expectEqual(0, (Use{ .obj = plain, .kind = &kinds[0] }).figures(&c).n);
+    try std.testing.expectEqual(0, Use.of(&r, plain).?.figures(&c).n);
 }

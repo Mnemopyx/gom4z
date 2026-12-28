@@ -596,7 +596,7 @@ pub fn reach(r: *const Registry, al: Allocator, o: Obj, order: *std.ArrayList(Ob
 /// Whether a value of `t` is written at all.
 pub fn writable(r: *const Registry, t: TypeId) bool {
     return switch (r.get(t).?.type) {
-        .void, .namespace, .@"opaque", .class, .signature, .function => false,
+        .void, .namespace, .@"opaque", .class, .interface, .signature, .function => false,
         .pointer => |p| p.child != .none and (p.size == .slice or (p.size == .one and p.is_const and r.get(p.child).?.type != .class and !r.get(p.child).?.is_part)) and writable(r, p.child),
         .@"union" => |u| u.reachable(),
         .optional => |o| (o.some != null or o.payload_size != 0) and writable(r, o.child),

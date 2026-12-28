@@ -42,8 +42,8 @@
 //!   root first, offsets from the object's start, `base` naming the class
 //!   it extends: as one flat Zig struct would. A compile-time instance of
 //!   a derived class is an `Instance(C)`.
-//! - **gom4z's own kinds.** `.ref` (a `Ref(C)`), `.function` (a `Fn(F)`)
-//!   and `.namespace` have no `std.builtin.Type` counterpart; both
+//! - **gom4z's own kinds.** `.ref` (a `Ref(C)`), `.function` (a `Fn(F)`),
+//!   `.interface` and `.namespace` have no `std.builtin.Type` counterpart; both
 //!   reflectors report them.
 //! - **Not in the table.** `comptime` fields, `comptime_int`, `type`,
 //!   generic and inline functions, vectors, frames, declarations (only
@@ -83,6 +83,8 @@ pub fn TypeInfo(comptime H: type) type {
         ref: H,
         /// A function as a value (`Fn(F)`): its signature (an `.@"fn"`).
         function: H,
+        /// What a class may say it does: its functions' names.
+        interface: []const []const u8,
         /// A scope for names only.
         namespace,
     };
@@ -212,7 +214,7 @@ pub const Comptime = struct {
     /// prong. (A function returning the `type` itself cannot be called
     /// with a run-time `v`; this one can, being `inline`.)
     pub inline fn kindOf(_: Comptime, v: anytype) Kind {
-        return comptime @enumFromInt(@intFromEnum(std.meta.activeTag(infoOf(Pointee(@TypeOf(v))))));
+        return comptime @fromBackingInt(@intCast(@backingInt(std.meta.activeTag(infoOf(Pointee(@TypeOf(v)))))));
     }
 
     /// Whether `v` points to a slice.
@@ -309,7 +311,7 @@ pub const Comptime = struct {
         const T = Pointee(@TypeOf(v));
         return switch (@typeInfo(T)) {
             .int => v.*,
-            .@"enum" => @intFromEnum(v.*),
+            .@"enum" => @backingInt(v.*),
             .bool => @intFromBool(v.*),
             .error_set => @intFromError(v.*),
             else => @compileError(@typeName(T) ++ " is not a number"),
@@ -494,6 +496,7 @@ pub const Runtime = struct {
                 rt.al.free(u.field_types);
             },
             .@"fn" => |f| rt.al.free(f.param_types),
+            .interface => |ns| rt.al.free(ns),
             else => {},
         };
         rt.infos.deinit(rt.al);
@@ -504,7 +507,7 @@ pub const Runtime = struct {
         const n = rt.reg.count();
         try rt.infos.ensureTotalCapacity(rt.al, n);
         while (rt.infos.items.len < n) {
-            const t: TypeId = @enumFromInt(rt.infos.items.len);
+            const t: TypeId = @fromBackingInt(@intCast(rt.infos.items.len));
             rt.infos.appendAssumeCapacity(try rt.describe(t));
         }
     }
@@ -549,6 +552,11 @@ pub const Runtime = struct {
             },
             .ref => |c| .{ .ref = c },
             .function => |g| .{ .function = g },
+            .interface => |i| blk: {
+                const ns = try al.alloc([]const u8, i.functions.len);
+                for (i.functions, ns) |f, *n| n.* = f.name;
+                break :blk .{ .interface = ns };
+            },
             .namespace => .namespace,
             .@"opaque" => .@"opaque",
         };

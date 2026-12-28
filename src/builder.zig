@@ -15,6 +15,9 @@
 //! const t = b.getId(gear);
 //! ```
 //!
+//! - **Every kind** has its own `add…`: enums, structs (packed or not),
+//!   unions (tagged or not), classes, interfaces. A step a type does not
+//!   take mostly does not compile.
 //! - **Recording cannot fail.** Each step only writes down what it is given
 //!   (`TypeDef`s, which name each other by their place in the builder). The
 //!   first problem, memory running out among them, is kept, and `finalize`
@@ -29,11 +32,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
+const fns = @import("fns.zig");
 const Registry = model.Registry;
 const TypeDef = model.TypeDef;
 const TypeId = model.TypeId;
 const Use = TypeDef.Use;
 const Field = TypeDef.Field;
+const Given = TypeDef.Implementation.Given;
 
 /// Types built together at compile time, for a `Static` table to list.
 pub const Group = struct {
@@ -57,12 +62,7 @@ pub const Group = struct {
 /// gear.addField(newField(t, .{ .name = "bore", .default = &bytes }));
 /// ```
 pub fn newField(of: anytype, options: FieldOptions(if (@TypeOf(of) == type) of else null)) FieldInfo(if (@TypeOf(of) == type) of else null) {
-    return .{ .type = switch (@TypeOf(of)) {
-        type => .of(of),
-        TypeId => .{ .id = of },
-        *const TypeDef => .{ .def = of },
-        else => of,
-    }, .options = options };
+    return .{ .type = useOf(of), .options = options };
 }
 
 /// What a field may be given besides its type; the notes
@@ -96,6 +96,56 @@ pub fn FieldInfo(comptime T: ?type) type {
         const Value = T;
         type: Use,
         options: FieldOptions(T),
+    };
+}
+
+/// A function of an interface, for `Builder.Interface.addFn`: its
+/// `name`, what it takes after the object (`param_types`) and what it gives
+/// (`return_type`; nothing if left out). A type is a Zig type, or what
+/// `newField` takes; given as they come, a slice of `Use`s.
+///
+/// ```zig
+/// shape.addFn(newFn(.{ .name = "scale", .param_types = .{f64} }));
+/// ```
+pub fn newFn(options: anytype) FnInfo(@TypeOf(options)) {
+    const O = @TypeOf(options);
+    comptime for (@typeInfo(O).@"struct".field_names) |n| {
+        for (.{ "name", "param_types", "return_type" }) |k| {
+            if (std.mem.eql(u8, n, k)) break;
+        } else @compileError("no field named '" ++ n ++ "': a function has a name, param_types and a return_type");
+    };
+    if (!@hasField(O, "name")) @compileError("missing struct field: name");
+    var out: FnInfo(O) = .{ .name = options.name, .param_types = undefined, .return_type = .of(void) };
+    if (@hasField(O, "return_type")) out.return_type = useOf(options.return_type);
+    if (@TypeOf(out.param_types) == []const Use) {
+        out.param_types = options.param_types;
+    } else inline for (&out.param_types, 0..) |*p, i| p.* = useOf(options.param_types[i]);
+    return out;
+}
+
+pub fn FnInfo(comptime O: type) type {
+    const P = if (@hasField(O, "param_types")) @FieldType(O, "param_types") else @TypeOf(.{});
+    const T = if (@typeInfo(P) == .pointer and @typeInfo(P).pointer.size == .one) @typeInfo(P).pointer.child else P;
+    const n: ?usize = switch (@typeInfo(T)) {
+        .@"struct" => |s| s.field_names.len,
+        .array => |a| a.len,
+        else => null,
+    };
+    return struct {
+        name: []const u8,
+        param_types: if (n) |k| [k]Use else []const Use,
+        return_type: Use,
+    };
+}
+
+/// The type `of` names: a Zig type, one being built, the ID of one in the
+/// table, or a definition.
+fn useOf(of: anytype) Use {
+    return switch (@TypeOf(of)) {
+        type => .of(of),
+        TypeId => .{ .id = of },
+        *const TypeDef => .{ .def = of },
+        else => of,
     };
 }
 
@@ -185,8 +235,60 @@ pub const Builder = struct {
             t.b.setDef(t.type, d);
         }
 
+        /// Says a class has an interface, one being built or `.of(Shape)`,
+        /// and how: each function by name, a Zig one taking the object (an
+        /// `Obj`) first or one made at run time (`fns.Function`). One left
+        /// out is the parent's, if that has the interface.
+        ///
+        /// ```zig
+        /// square.addInterface(shape, .{ .area = getArea, .scale = scaleBy });
+        /// ```
+        ///
+        /// (`functions` may be a slice of `Given`, their names not known to
+        /// the compiler.)
+        pub fn addInterface(t: Type, interface: anytype, functions: anytype) void {
+            const b = t.b;
+            const use: Use = if (@TypeOf(interface) == Interface) interface.type else useOf(interface);
+            var given: []const Given = &.{};
+            if (@TypeOf(functions) == []const Given) {
+                for (functions) |f| given = b.push(Given, given, .{ .name = b.copyText(f.name), .signature = f.signature, .thunk = f.thunk, .ctx = f.ctx });
+            } else inline for (@typeInfo(@TypeOf(functions)).@"struct".field_names) |n| {
+                const f = @field(functions, n);
+                given = b.push(Given, given, switch (@TypeOf(f)) {
+                    fns.Function, *const fns.Function, *fns.Function => .{ .name = n, .signature = .{ .id = f.type }, .thunk = f.thunk, .ctx = f.ctx },
+                    else => |F| .{ .name = n, .signature = .of(F), .thunk = fns.thunkOf(f) },
+                });
+            }
+            var d = b.getDef(t.type);
+            if (d.kind != .class) return b.refuse(t.type, "");
+            d.kind.class.implements = b.push(TypeDef.Implementation, d.kind.class.implements, .{ .interface = use, .functions = given });
+            b.setDef(t.type, d);
+        }
+
         /// The namespace or class a class is named in.
         pub fn setScope(t: Type, scope: Use) void {
+            t.b.setScopeOf(t.type, scope);
+        }
+    };
+
+    /// An interface being put together: what a class may say it does.
+    pub const Interface = struct {
+        b: *Builder,
+        type: Use,
+
+        /// The next function (`newFn`).
+        pub fn addFn(t: Interface, function: anytype) void {
+            const b = t.b;
+            var ps: []const Use = &.{};
+            for (function.param_types) |p| ps = b.push(Use, ps, p);
+            var d = b.getDef(t.type);
+            if (d.kind != .interface) return; // out of memory (`none`)
+            d.kind.interface = b.push(TypeDef.Function, d.kind.interface, .{ .name = b.copyText(function.name), .param_types = ps, .return_type = function.return_type });
+            b.setDef(t.type, d);
+        }
+
+        /// The namespace or class it is named in.
+        pub fn setScope(t: Interface, scope: Use) void {
             t.b.setScopeOf(t.type, scope);
         }
     };
@@ -262,6 +364,10 @@ pub const Builder = struct {
     /// A class extending `parent` (`.none`: a root).
     pub fn addClass(b: *Builder, name: []const u8, parent: Use) Type {
         return b.addType(.{ .name = name, .kind = .{ .class = .{ .parent = parent } } });
+    }
+
+    pub fn addInterface(b: *Builder, name: []const u8) Interface {
+        return .{ .b = b, .type = b.addType(.{ .name = name, .kind = .{ .interface = &.{} } }).type };
     }
 
     /// Any type, begun from a definition of it. (What it refers to must
