@@ -25,6 +25,7 @@ pub const Problem = model.Problem;
 /// Types put together step by step, then entered all or none.
 pub const builder = @import("builder.zig");
 pub const Builder = builder.Builder;
+pub const makeField = builder.makeField;
 /// Object-tree serialization through the field tables.
 pub const serial = @import("serial.zig");
 /// Objects copied whole, as a file written and read would give them.

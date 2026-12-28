@@ -117,14 +117,15 @@ const fit = b.addEnum("Fit");
 fit.addCase("loose");
 fit.addCase("tight");
 const gear = b.addClass("Gear", .of(Part));
-gear.addFieldWithDefault("teeth", u32, 12);
-gear.addField("fit", fit.type);
-gear.addField("next", b.addRef(gear.type));
+gear.addField(gom.makeField("teeth", u32).setDefault(12).setOldName("count"));
+gear.addField(gom.makeField("fit", fit.type));
+gear.addField(gom.makeField("next", b.addRef(gear.type)));
 try b.finalize(&r);
 const t = b.getId(gear);
 ```
 
 - **Steps record** `TypeDef`s that name each other by place. The first problem, memory running out among them, is kept; `finalize` returns it, and `b.problem` names the type and field.
+- **A field has a builder of its own** (Mnemopyx: “Maybe addField() takes a builder as a param that returns a fieldInfo”): `makeField(name, type)`, each step giving it back, and `addField` asks it for the field (`getInfo`). Given a Zig type, its default is checked as one by the compiler; an options struct could only hold a pointer.
 - **All or nothing.** One builder’s types are checked, laid out and entered together, so they may refer to each other. Refused or abandoned, they leave the table as it was; entered, they cannot change.
 - **At compile time** the same steps (`var b: Builder = .{};`) end in `b.makeGroup()`, a constant a `Static` table lists; `S.id(parts.get("Gear"))` is a type’s ID. A problem is a compile error: “Loop.me refused: BadDefinition”.
 

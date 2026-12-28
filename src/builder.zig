@@ -9,8 +9,8 @@
 //! var b: gom.Builder = .init(al);
 //! defer b.deinit();
 //! const gear = b.addClass("Gear", .of(Part));
-//! gear.addFieldWithDefault("teeth", u32, 12);
-//! gear.addField("next", b.addRef(gear.type));
+//! gear.addField(gom.makeField("teeth", u32).setDefault(12));
+//! gear.addField(gom.makeField("next", b.addRef(gear.type)));
 //! try b.finalize(&r);
 //! const t = b.getId(gear);
 //! ```
@@ -48,6 +48,80 @@ pub const Group = struct {
     }
 };
 
+/// Begins a field, for `Builder.Type.addField`. `of` is a Zig type, or a
+/// type of any origin (`TypeDef.Use`: `gear.type`, `.{ .id = t }`):
+///
+/// ```zig
+/// gear.addField(makeField("teeth", u32).setDefault(12).setOldName("count"));
+/// gear.addField(makeField("fit", fit.type));
+/// ```
+pub fn makeField(name: []const u8, of: anytype) FieldBuilder(if (@TypeOf(of) == type) of else void) {
+    return .{ .info = .{ .name = name, .type = if (@TypeOf(of) == type) .of(of) else of } };
+}
+
+/// A field being put together: each step gives it back with one thing more
+/// said. `T` is its Zig type, `void` if it is known by its `Use` alone.
+pub fn FieldBuilder(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        pub const Value = T;
+        info: Field,
+        default: ?T = null,
+
+        /// What it starts as: a `T`, or, for a type known by its `Use`, a
+        /// pointer to a value of it, which must last until `finalize`.
+        pub fn setDefault(f: Self, v: if (T == void) *const anyopaque else T) Self {
+            var x = f;
+            if (T == void) x.info.default = v else x.default = v;
+            return x;
+        }
+        /// Its place in the struct (else after the field before it).
+        pub fn setOffset(f: Self, bytes: u32) Self {
+            var x = f;
+            x.info.offset = bytes;
+            return x;
+        }
+        pub fn setAlignment(f: Self, bytes: u32) Self {
+            var x = f;
+            x.info.alignment = bytes;
+            return x;
+        }
+        /// Never saved: made again on reading.
+        pub fn setUnsaved(f: Self) Self {
+            var x = f;
+            x.info.notes.unsaved = true;
+            return x;
+        }
+        /// The name it had in older files.
+        pub fn setOldName(f: Self, name: []const u8) Self {
+            var x = f;
+            x.info.notes.was = name;
+            return x;
+        }
+        /// It is the ID of an object of `class`.
+        pub fn setIdOf(f: Self, class: Use) Self {
+            var x = f;
+            x.info.notes.id_of = class;
+            return x;
+        }
+        /// It is a place in the owner's list of `of`.
+        pub fn setIndexOf(f: Self, of: Use) Self {
+            var x = f;
+            x.info.notes.index_of = of;
+            return x;
+        }
+
+        /// The field as said so far.
+        pub fn getInfo(f: *const Self) Field {
+            var x = f.info;
+            if (T != void) if (f.default) |*v| {
+                x.default = v;
+            };
+            return x;
+        }
+    };
+}
+
 pub const Builder = struct {
     al: Allocator = undefined,
     arena: std.heap.ArenaAllocator.State = .init,
@@ -80,28 +154,19 @@ pub const Builder = struct {
             return t.b.types[t.type.in];
         }
 
-        /// A field of a struct, a union or a class.
-        pub fn addField(t: Type, name: []const u8, of: Use) void {
-            t.addFieldDef(.{ .name = name, .type = of });
-        }
-
-        /// A field of Zig type `T` that starts as `default`.
-        pub fn addFieldWithDefault(t: Type, name: []const u8, comptime T: type, default: T) void {
-            t.addFieldDef(.{ .name = name, .type = .of(T), .default = t.b.keep(T, default) });
-        }
-
-        /// A field with all that can be said of one (notes, an alignment).
-        /// At run time its `default` must last until `finalize`.
-        pub fn addFieldDef(t: Type, f: Field) void {
-            var d = t.getDef();
-            const own: Field = own: {
-                var x = f;
-                x.name = t.b.copyText(f.name);
-                x.notes.was = t.b.copyText(f.notes.was);
-                break :own x;
+        /// The next field of a struct, a union or a class, from its own
+        /// builder (`makeField`).
+        pub fn addField(t: Type, field: anytype) void {
+            const b = t.b;
+            var f: Field = field.getInfo();
+            f.name = b.copyText(f.name);
+            f.notes.was = b.copyText(f.notes.was);
+            if (@TypeOf(field).Value != void) if (field.default) |v| {
+                f.default = b.keep(@TypeOf(field).Value, v);
             };
+            var d = t.getDef();
             switch (d.kind) {
-                inline .@"struct", .@"union", .class => |*k| k.fields = t.b.push(Field, k.fields, own),
+                inline .@"struct", .@"union", .class => |*k| k.fields = b.push(Field, k.fields, f),
                 else => return t.refuse(f.name),
             }
             t.set(d);
@@ -339,21 +404,21 @@ fn build(b: *Builder) struct { gear: Builder.Type, train: Builder.Type, fit: Bui
     fit.addCase("loose");
     fit.addCase("tight");
     const flags = b.addPackedStruct("Flags");
-    flags.addField("on", .of(bool));
-    flags.addField("fit", fit.type);
+    flags.addField(makeField("on", bool));
+    flags.addField(makeField("fit", fit.type));
     const drive = b.addTaggedUnion("Drive");
-    drive.addField("by_hand", .of(void));
-    drive.addField("motor", .of(f64));
+    drive.addField(makeField("by_hand", void));
+    drive.addField(makeField("motor", f64));
     const names = b.addNamespace("gears");
     const gear = b.addClass("Gear", .of(Part));
     gear.setScope(names);
-    gear.addFieldWithDefault("teeth", u32, 12);
-    gear.addField("flags", flags.type);
-    gear.addField("drive", drive.type);
-    gear.addField("next", b.addRef(gear.type));
+    gear.addField(makeField("teeth", u32).setDefault(12));
+    gear.addField(makeField("flags", flags.type));
+    gear.addField(makeField("drive", drive.type));
+    gear.addField(makeField("next", b.addRef(gear.type)));
     const train = b.addClass("Train", gear.type);
     train.setScope(names);
-    train.addField("gears", b.addSlice(b.addRef(gear.type)));
+    train.addField(makeField("gears", b.addSlice(b.addRef(gear.type))));
     return .{ .gear = gear, .train = train, .fit = fit };
 }
 
@@ -376,6 +441,24 @@ test "types built step by step, entered together" {
     const teeth = r.fieldOf(o, "teeth").?;
     try testing.expectEqual(@as(f64, 12), r.number(teeth.ptr, teeth.type).?);
     try testing.expectEqual(@as(usize, 0), r.checkLayouts());
+}
+
+test "a field of a type known by its ID, and all a field can say" {
+    const al = testing.allocator;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    const t = try r.zigType(al, f32);
+    var b: Builder = .init(al);
+    defer b.deinit();
+    const c = b.addClass("Bored", .none);
+    const five: f32 = 5;
+    c.addField(makeField("bore", .{ .id = t }).setDefault(&five));
+    c.addField(makeField("cache", u8).setOffset(8).setAlignment(8).setUnsaved().setOldName("memo"));
+    try b.finalize(&r);
+    const fs = r.get(r.get(b.getId(c)).?.type.class.part).?.type.@"struct".fields;
+    try testing.expectEqual(@as(f32, 5), @as(*const f32, @ptrCast(@alignCast(fs[0].default.?))).*);
+    try testing.expect(fs[1].offset == 8 and fs[1].alignment == 8 and fs[1].notes.unsaved);
+    try testing.expectEqualStrings("memo", fs[1].notes.was);
 }
 
 test "the same steps at compile time make a constant" {
@@ -410,10 +493,10 @@ test "a refused builder says where, and leaves nothing" {
         var b: Builder = .init(al);
         defer b.deinit();
         const good = b.addStruct("Good");
-        good.addField("a", .of(u8));
+        good.addField(makeField("a", u8));
         const bad = b.addStruct("Bad");
-        bad.addField("good", good.type);
-        bad.addField("me", bad.type);
+        bad.addField(makeField("good", good.type));
+        bad.addField(makeField("me", bad.type));
         try testing.expectError(error.BadDefinition, b.finalize(&r));
         try testing.expectEqualStrings("Bad", b.problem.?.type);
         try testing.expectEqualStrings("me", b.problem.?.field);
@@ -423,7 +506,7 @@ test "a refused builder says where, and leaves nothing" {
         var b: Builder = .init(al);
         defer b.deinit();
         const e = b.addEnum("E");
-        e.addField("x", .of(u8));
+        e.addField(makeField("x", u8));
         e.addCase("a");
         try testing.expectError(error.BadDefinition, b.finalize(&r));
         try testing.expectEqualStrings("E", b.problem.?.type);
