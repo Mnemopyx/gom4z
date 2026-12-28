@@ -117,15 +117,15 @@ const fit = b.addEnum("Fit");
 fit.addCase("loose");
 fit.addCase("tight");
 const gear = b.addClass("Gear", .of(Part));
-gear.addField(gom.makeField(u32, .{ .name = "teeth", .default = 12, .was = "count" }));
-gear.addField(gom.makeField(fit.type, .{ .name = "fit" }));
-gear.addField(gom.makeField(b.addRef(gear.type), .{ .name = "next" }));
+gear.addField(gom.newField(u32, .{ .name = "teeth", .default = 12, .was = "count" }));
+gear.addField(gom.newField(fit.type, .{ .name = "fit" }));
+gear.addField(gom.newField(b.addRef(gear.type), .{ .name = "next" }));
 try b.finalize(&r);
 const t = b.getId(gear);
 ```
 
 - **Steps record** `TypeDef`s that name each other by place. The first problem, memory running out among them, is kept; `finalize` returns it, and `b.problem` names the type and field.
-- **A field is made on its own** (Mnemopyx: “Maybe addField() takes a builder as a param that returns a fieldInfo”, then “I could see makeField taking a series of name=value”, “Including the initial name”): `makeField(type, options)`. The options (`FieldOptions(T)`) are `name`, which must be given, `default`, `offset`, `alignment`, and the notes by their names in a Zig class’s `_fields`: `unsaved`, `id_of`, `index_of`, `was`. Given a Zig type, the default is a value of it, checked by the compiler; a type known only by its ID or definition takes a pointer to one.
+- **A field is made on its own** (Mnemopyx: “Maybe addField() takes a builder as a param that returns a fieldInfo”, then “I could see newField taking a series of name=value”, “Including the initial name”): `newField(type, options)`. The options (`FieldOptions(T)`) are `name`, which must be given, `default`, `offset`, `alignment`, and the notes by their names in a Zig class’s `_fields`: `unsaved`, `id_of`, `index_of`, `was`. Given a Zig type, the default is a value of it, checked by the compiler; a type known only by its ID or definition takes a pointer to one.
 - **All or nothing.** One builder’s types are checked, laid out and entered together, so they may refer to each other. Refused or abandoned, they leave the table as it was; entered, they cannot change.
 - **At compile time** the same steps (`var b: Builder = .{};`) end in `b.makeGroup()`, a constant a `Static` table lists; `S.id(parts.get("Gear"))` is a type’s ID. A problem is a compile error: “Loop.me refused: BadDefinition”.
 
