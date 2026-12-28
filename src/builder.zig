@@ -78,7 +78,7 @@ pub fn FieldOptions(comptime T: ?type) type {
         /// Its place in the struct (else after the field before it).
         offset: ?u32 = null,
         /// In bytes (else its type's).
-        alignment: ?u32 = null,
+        @"align": ?u32 = null,
         /// Never saved: made again on reading.
         unsaved: bool = false,
         /// It is the ID of an object of this class.
@@ -189,8 +189,8 @@ pub const Builder = struct {
                 .was = b.copyText(o.was),
             } };
             if (o.offset) |n| f.offset = n;
-            if (o.alignment) |n| f.alignment = n;
-            if (o.default) |v| f.default = if (@TypeOf(field).Value) |T| b.keep(T, v) else v;
+            if (o.@"align") |n| f.@"align" = n;
+            if (o.default) |v| f.default_value_ptr = if (@TypeOf(field).Value) |T| b.keep(T, v) else v;
             var d = b.getDef(t.type);
             switch (d.kind) {
                 inline .@"struct", .@"union", .class => |*k| k.fields = b.push(Field, k.fields, f),
@@ -214,7 +214,7 @@ pub const Builder = struct {
         pub fn setBackingInteger(t: Type, of: Use) void {
             var d = t.b.getDef(t.type);
             if (d.kind != .@"struct" or d.kind.@"struct".layout != .@"packed") return t.b.refuse(t.type, "");
-            d.kind.@"struct".backing = of;
+            d.kind.@"struct".backing_integer = of;
             t.b.setDef(t.type, d);
         }
 
@@ -223,7 +223,7 @@ pub const Builder = struct {
         pub fn setTagType(t: Type, tag: TypeDef.Union.Tag) void {
             var d = t.b.getDef(t.type);
             if (d.kind != .@"union") return t.b.refuse(t.type, "");
-            d.kind.@"union".tag = tag;
+            d.kind.@"union".tag_type = tag;
             t.b.setDef(t.type, d);
         }
 
@@ -309,9 +309,9 @@ pub const Builder = struct {
             var d = b.getDef(t.type);
             if (d.kind != .@"enum") return; // out of memory (`none`)
             const e = &d.kind.@"enum";
-            const v = field.value orelse if (e.values.len == 0) 0 else e.values[e.values.len - 1] +| 1;
-            e.names = b.push([]const u8, e.names, b.copyText(field.name));
-            e.values = b.push(i64, e.values, v);
+            const v = field.value orelse if (e.field_values.len == 0) 0 else e.field_values[e.field_values.len - 1] +| 1;
+            e.field_names = b.push([]const u8, e.field_names, b.copyText(field.name));
+            e.field_values = b.push(i64, e.field_values, v);
             b.setDef(t.type, d);
         }
 
@@ -319,7 +319,7 @@ pub const Builder = struct {
         pub fn setTagType(t: Enum, of: Use) void {
             var d = t.b.getDef(t.type);
             if (d.kind != .@"enum") return;
-            d.kind.@"enum".tag = of;
+            d.kind.@"enum".tag_type = of;
             t.b.setDef(t.type, d);
         }
     };
@@ -349,7 +349,7 @@ pub const Builder = struct {
     }
 
     pub fn addEnum(b: *Builder, name: []const u8) Enum {
-        return .{ .b = b, .type = b.addType(.{ .name = name, .kind = .{ .@"enum" = .{ .names = &.{} } } }).type };
+        return .{ .b = b, .type = b.addType(.{ .name = name, .kind = .{ .@"enum" = .{ .field_names = &.{} } } }).type };
     }
 
     pub fn addStruct(b: *Builder, name: []const u8) Type {
@@ -558,11 +558,11 @@ test "a field of a type known by its ID, and all a field can say" {
     const c = b.addClass("Bored", .none);
     const five: f32 = 5;
     c.addField(newField(t, .{ .name = "bore", .default = &five }));
-    c.addField(newField(u8, .{ .name = "cache", .offset = 8, .alignment = 8, .unsaved = true, .was = "memo" }));
+    c.addField(newField(u8, .{ .name = "cache", .offset = 8, .@"align" = 8, .unsaved = true, .was = "memo" }));
     try b.finalize(&r);
     const fs = r.get(r.get(b.getId(c)).?.type.class.part).?.type.@"struct".fields;
-    try testing.expectEqual(@as(f32, 5), @as(*const f32, @ptrCast(@alignCast(fs[0].default.?))).*);
-    try testing.expect(fs[1].offset == 8 and fs[1].alignment == 8 and fs[1].notes.unsaved);
+    try testing.expectEqual(@as(f32, 5), @as(*const f32, @ptrCast(@alignCast(fs[0].default_value_ptr.?))).*);
+    try testing.expect(fs[1].offset == 8 and fs[1].@"align" == 8 and fs[1].notes.unsaved);
     try testing.expectEqualStrings("memo", fs[1].notes.was);
 }
 

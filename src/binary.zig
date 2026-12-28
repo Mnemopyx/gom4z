@@ -110,7 +110,7 @@ const Kind = enum(u8) {
     class = 11,
     namespace = 12,
     @"opaque" = 13,
-    signature = 14,
+    @"fn" = 14,
     function = 15,
     /// (Never in files: nothing saved is made of one.)
     interface = 16,
@@ -227,7 +227,7 @@ fn writeTree(r: *const Registry, al: Allocator, roots: []const Obj, value: ?Valu
         for (r.chain(o.type, &cb)) |lv| {
             const c = r.get(lv).?.type.class;
             const p = o.bytes();
-            try writeValue(r, &body, seen, c.part, @ptrCast(p + c.part_offset), if (node) |n| n.kid(.{ .index = @intFromEnum(lv) }) else null);
+            try writeValue(r, &body, seen, c.part, @ptrCast(p + c.part_offset), if (node) |n| n.kid(.{ .index = @backingInt(lv) }) else null);
         }
     }
 
@@ -251,7 +251,7 @@ fn writeTree(r: *const Registry, al: Allocator, roots: []const Obj, value: ?Valu
         if (opts.identity) |ids| {
             if (ids.idOf(o)) |id| {
                 try head.int(u8, 1);
-                try head.int(u128, @intFromEnum(id));
+                try head.int(u128, @backingInt(id));
             } else try head.int(u8, 0);
         }
         if (opts.outside) |os| try head.int(u32, if (os.at.get(o)) |n| n + 1 else 0);
@@ -301,7 +301,7 @@ pub const Put = struct {
     }
 
     fn rest(p: *Put, seen: serial.Seen, kind: kept_.Kind, name: []const u8, b: *const kept_.Blob) Allocator.Error!void {
-        try p.out.int(u8, @intFromEnum(kind));
+        try p.out.int(u8, @backingInt(kind));
         try p.out.str(name);
         try p.out.int(u32, try p.typeOf(b.type));
         const from = p.out.buf.items.len + 4;
@@ -384,7 +384,7 @@ fn writeFileType(o: *Out, t: *const FType) Allocator.Error!void {
             return if (x) |v| v + 1 else 0;
         }
     }.f;
-    try o.int(u8, @intFromEnum(t.kind));
+    try o.int(u8, @backingInt(t.kind));
     try o.str(t.name);
     try o.int(u8, @intFromBool(t.writable));
     try o.int(u64, t.hash);
@@ -426,7 +426,7 @@ fn writeFileType(o: *Out, t: *const FType) Allocator.Error!void {
             try o.int(u32, t.len);
         },
         .pointer => {
-            try o.int(u8, @intFromEnum(t.size));
+            try o.int(u8, @backingInt(t.size));
             try o.int(u32, plus(t.child));
         },
         .class => {
@@ -506,7 +506,7 @@ fn plusOne(at: *const std.AutoHashMapUnmanaged(TypeId, u32), t: TypeId) u32 {
 
 fn writeDescriptor(r: *const Registry, o: *Out, at: *const std.AutoHashMapUnmanaged(TypeId, u32), t: TypeId, nb: *[256]u8) Allocator.Error!void {
     const inf = r.get(t).?;
-    try o.int(u8, @intFromEnum(kindOf(inf.type)));
+    try o.int(u8, @backingInt(kindOf(inf.type)));
     try o.str(if (inf.type == .class) r.qualifiedName(t, nb) else inf.name);
     try o.int(u8, @intFromBool(serial.writable(r, t)));
     try o.int(u64, serial.shapeHash(r, t));
@@ -516,11 +516,11 @@ fn writeDescriptor(r: *const Registry, o: *Out, at: *const std.AutoHashMapUnmana
             try o.int(u8, @intFromBool(i.signedness == .signed));
             try o.int(u16, i.bits);
         },
-        .float => |bits| try o.int(u16, bits),
+        .float => |fl| try o.int(u16, fl.bits),
         .@"enum" => |e| {
-            try o.int(u32, at.get(e.tag).?);
-            try o.int(u32, @intCast(e.names.len));
-            for (e.names, e.values) |n, v| {
+            try o.int(u32, at.get(e.tag_type).?);
+            try o.int(u32, @intCast(e.field_names.len));
+            for (e.field_names, e.field_values) |n, v| {
                 try o.str(n);
                 try o.int(i64, v);
             }
@@ -540,7 +540,7 @@ fn writeDescriptor(r: *const Registry, o: *Out, at: *const std.AutoHashMapUnmana
             }
         },
         .@"union" => |u| {
-            try o.int(u32, plusOne(at, u.tag));
+            try o.int(u32, plusOne(at, u.tag_type));
             try o.int(u32, @intCast(u.fields.len));
             for (u.fields) |f| {
                 try o.str(f.name);
@@ -553,14 +553,14 @@ fn writeDescriptor(r: *const Registry, o: *Out, at: *const std.AutoHashMapUnmana
             try o.int(u32, a.len);
         },
         .pointer => |p| {
-            try o.int(u8, @intFromEnum(p.size));
+            try o.int(u8, @backingInt(p.size));
             try o.int(u32, plusOne(at, p.child));
         },
         .ref => |target| try o.int(u32, at.get(target).?),
-        .signature => |g| {
-            try o.int(u32, @intCast(g.params.len));
-            for (g.params) |p| try o.int(u32, at.get(p).?);
-            try o.int(u32, at.get(g.ret).?);
+        .@"fn" => |g| {
+            try o.int(u32, @intCast(g.param_types.len));
+            for (g.param_types) |p| try o.int(u32, at.get(p).?);
+            try o.int(u32, at.get(g.return_type).?);
             try o.int(u8, @intFromBool(g.fallible));
         },
         .function => |g| try o.int(u32, at.get(g).?),
@@ -597,9 +597,9 @@ fn writeValue(r: *const Registry, o: *Out, seen: serial.Seen, t: TypeId, ptr: *a
     switch (inf.type) {
         .bool => try o.int(u8, @intFromBool(bytes[0] != 0)),
         .int => |i| if (inf.size <= 16) try o.low(bytes, inf.size, intBytes(i.bits)),
-        .float => |bits| try o.low(bytes, if (bits == 80) 10 else inf.size, floatBytes(bits)),
+        .float => |fl| try o.low(bytes, if (fl.bits == 80) 10 else inf.size, floatBytes(fl.bits)),
         .@"enum" => |e| {
-            const tag = r.get(e.tag).?;
+            const tag = r.get(e.tag_type).?;
             try o.low(bytes, tag.size, intBytes(tag.type.int.bits));
         },
         .@"struct" => |st| {
@@ -854,7 +854,7 @@ fn readSection(a: Allocator, in: *In, types: usize) ReadError!Section {
 
 fn readEntry(a: Allocator, in: *In, types: usize, own: usize, depth: u32) ReadError!FEntry {
     if (depth > 64) return error.BadFile;
-    var e: FEntry = .{ .at = try in.int(u32), .in = try in.int(u32), .kind = @enumFromInt(try in.int(u8)), .name = try in.str(), .type = try in.int(u32), .bytes = try in.str(), .inner = &.{} };
+    var e: FEntry = .{ .at = try in.int(u32), .in = try in.int(u32), .kind = @fromBackingInt(@intCast(try in.int(u8))), .name = try in.str(), .type = try in.int(u32), .bytes = try in.str(), .inner = &.{} };
     if (e.in >= types or e.type >= own) return error.BadFile;
     const n = try in.int(u32);
     if (n > in.b.len) return error.BadFile;
@@ -872,7 +872,7 @@ fn readDescriptors(a: Allocator, in_: *In) ReadError![]FType {
     if (nt > bytes.len) return error.BadFile;
     const types = try a.alloc(FType, nt);
     for (types) |*t| {
-        const kind: Kind = @enumFromInt(try in.int(u8));
+        const kind: Kind = @fromBackingInt(@intCast(try in.int(u8)));
         t.* = .{ .kind = kind, .name = try in.str(), .writable = (try in.int(u8)) != 0, .hash = try in.int(u64) };
         t.codec = optIndex(try in.int(u32));
         switch (kind) {
@@ -918,7 +918,7 @@ fn readDescriptors(a: Allocator, in_: *In) ReadError![]FType {
             .pointer => {
                 const sz = try in.int(u8);
                 if (sz > 3) return error.BadFile;
-                t.size = @enumFromInt(sz);
+                t.size = @fromBackingInt(@intCast(sz));
                 t.child = optIndex(try in.int(u32));
             },
             .ref => t.child = try in.int(u32),
@@ -928,7 +928,7 @@ fn readDescriptors(a: Allocator, in_: *In) ReadError![]FType {
             },
             // A function's type (never a value in files): its parameters
             // as nameless fields, its result as the child.
-            .signature => {
+            .@"fn" => {
                 const n = try in.int(u32);
                 if (n > bytes.len) return error.BadFile;
                 const fs = try a.alloc(FField, n);
@@ -1018,7 +1018,7 @@ fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opt
         const t = if (lacked.getIndex(c)) |i| defined[i] else serial.classOfName(r, h.types[c].name).?;
         out[made] = try r.create(al, t);
         made += 1;
-        if (opts.identity) |ids| if (id) |v| try ids.assign(al, out[made - 1], @enumFromInt(v));
+        if (opts.identity) |ids| if (id) |v| try ids.assign(al, out[made - 1], @fromBackingInt(@intCast(v)));
         if (h.numbers.len > 0) if (opts.later) |l| {
             l.numbered = true;
             if (h.numbers[k]) |n| try l.objects.put(opts.later_al orelse al, n, out[made - 1]);
@@ -1050,7 +1050,7 @@ fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opt
                 // From real values: a part's fields may default to
                 // `undefined` (data set after `create`).
                 initPart(r, cl, p + cl.part_offset);
-                try ctx.readAt(.{ .index = @intFromEnum(x) }, fpart, cl.part, @ptrCast(p + cl.part_offset));
+                try ctx.readAt(.{ .index = @backingInt(x) }, fpart, cl.part, @ptrCast(p + cl.part_offset));
             } else if (ctx.keep == null) {
                 try ctx.skip(fpart);
             } else try ctx.keepExtra(.level, h.types[fc].name, try ctx.blob(fpart));
@@ -1065,7 +1065,7 @@ fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opt
                 const cl = r.get(x).?.type.class;
                 const p = obj.bytes() + cl.part_offset;
                 initPart(r, cl, p);
-                try ctx.readEntryAt(e, .{ .index = @intFromEnum(x) }, cl.part, @ptrCast(p));
+                try ctx.readEntryAt(e, .{ .index = @backingInt(x) }, cl.part, @ptrCast(p));
             } else if (ctx.keep != null) try ctx.keepExtra(.level, e.name, try ctx.blobOf(e));
         }
     }
@@ -1186,10 +1186,10 @@ const Define = struct {
             .void => .void,
             .bool => .bool,
             .int => .{ .int = .{ .signedness = if (ft.signed) .signed else .unsigned, .bits = ft.bits } },
-            .float => .{ .float = ft.bits },
-            .@"enum" => .{ .@"enum" = .{ .tag = try d.use(ft.tag.?), .names = ft.names, .values = ft.values } },
+            .float => .{ .float = .{ .bits = ft.bits } },
+            .@"enum" => .{ .@"enum" = .{ .tag_type = try d.use(ft.tag.?), .field_names = ft.names, .field_values = ft.values } },
             .@"struct" => .{ .@"struct" = .{ .fields = try d.fields(ft.fields), .list = ft.list } },
-            .@"union" => .{ .@"union" = .{ .tag = .{ .type = try d.use(ft.tag.?) }, .fields = try d.fields(ft.fields) } },
+            .@"union" => .{ .@"union" = .{ .tag_type = .{ .type = try d.use(ft.tag.?) }, .fields = try d.fields(ft.fields) } },
             .optional => .{ .optional = .{ .child = try d.use(ft.child.?) } },
             .array => .{ .array = .{ .child = try d.use(ft.child.?), .len = ft.len } },
             .pointer => .{ .pointer = .{ .child = try d.use(ft.child.?), .size = ft.size } },
@@ -1479,15 +1479,15 @@ const Ctx = struct {
                 },
                 else => try c.unknown(f, t, ptr),
             },
-            .float => |bits| switch (ftype.kind) {
+            .float => |fl| switch (ftype.kind) {
                 .float => {
                     const n = floatBytes(ftype.bits);
-                    if (ftype.bits == bits) {
+                    if (ftype.bits == fl.bits) {
                         const s = try c.in.take(n);
                         if (native == .little) {
                             @memcpy(bytes[0..n], s);
                         } else for (0..n) |k| {
-                            bytes[(if (bits == 80) 10 else inf.size) - 1 - k] = s[k];
+                            bytes[(if (fl.bits == 80) 10 else inf.size) - 1 - k] = s[k];
                         }
                     } else {
                         // Another width: through f64.
@@ -1499,10 +1499,10 @@ const Ctx = struct {
                             const sz: usize = if (ftype.bits == 80) 10 else n;
                             for (0..n) |k| buf[sz - 1 - k] = s[k];
                         }
-                        serial.storeFloat(bytes, bits, serial.readFloat(&buf, ftype.bits));
+                        serial.storeFloat(bytes, fl.bits, serial.readFloat(&buf, ftype.bits));
                     }
                 },
-                .int => serial.storeFloat(bytes, bits, @floatFromInt(@as(i128, @truncate(try c.in.num(intBytes(ftype.bits), ftype.signed))))),
+                .int => serial.storeFloat(bytes, fl.bits, @floatFromInt(@as(i128, @truncate(try c.in.num(intBytes(ftype.bits), ftype.signed))))),
                 else => try c.unknown(f, t, ptr),
             },
             .@"enum" => |e| {
@@ -1510,13 +1510,13 @@ const Ctx = struct {
                 const tg = c.ft(ftype.tag.?);
                 const start = c.in.i;
                 const v = try c.in.num(intBytes(tg.bits), tg.signed);
-                const own_tag = r.get(e.tag).?;
+                const own_tag = r.get(e.tag_type).?;
                 // By name; a value with no name (an ID) as it is.
                 const name: ?[]const u8 = for (ftype.names, ftype.values) |nm, x| {
                     if (x == v) break nm;
                 } else null;
                 if (name) |nm| {
-                    for (e.names, e.values) |on, ov| if (std.mem.eql(u8, on, nm)) {
+                    for (e.field_names, e.field_values) |on, ov| if (std.mem.eql(u8, on, nm)) {
                         serial.storeInt(bytes[0..own_tag.size], ov);
                         return;
                     };
@@ -1720,7 +1720,7 @@ const Ctx = struct {
                     const ob = obj.bytes();
                     // From here on, that object's.
                     var top: kept_.Path = .{ .obj = obj };
-                    var level: kept_.Path = .{ .up = &top, .step = .{ .index = @intFromEnum(inf.type.ref) } };
+                    var level: kept_.Path = .{ .up = &top, .step = .{ .index = @backingInt(inf.type.ref) } };
                     const above = c.at;
                     c.at = &level;
                     defer c.at = above;
@@ -1797,7 +1797,7 @@ fn initValue(r: *const Registry, t: TypeId, ptr: *anyopaque) void {
                 for (st.fields) |f| initPacked(r, st, f, bytes);
                 return;
             }
-            for (st.fields) |f| if (f.default) |d| {
+            for (st.fields) |f| if (f.default_value_ptr) |d| {
                 const fs = r.get(f.type).?.size;
                 const src: [*]const u8 = @ptrCast(d);
                 @memcpy(bytes[f.offset..][0..fs], src[0..fs]);
@@ -1868,7 +1868,7 @@ pub fn initFieldOf(r: *const Registry, f: model.Field, defaults: ?*const anyopaq
     if (defaults) |d| {
         const src: [*]const u8 = @ptrCast(d);
         @memcpy(to[0..inf.size], src[f.offset..][0..inf.size]);
-    } else if (f.default) |d| {
+    } else if (f.default_value_ptr) |d| {
         const src: [*]const u8 = @ptrCast(d);
         @memcpy(to[0..inf.size], src[0..inf.size]);
     } else @memset(to[0..inf.size], 0);
@@ -2440,7 +2440,7 @@ test "a field that held an ID and is a reference now: resolved by ID" {
     const S0 = model.Static(.{Old});
     try S0.register(&r0);
     const o = try S0.create(&r0, aa, Old);
-    S0.partAs(&r0, Old, o).?.target = @enumFromInt(77);
+    S0.partAs(&r0, Old, o).?.target = @fromBackingInt(@intCast(77));
     S0.partAs(&r0, Old, o).?.maybe = 77;
     var f: std.Io.Writer.Allocating = .init(al);
     defer f.deinit();

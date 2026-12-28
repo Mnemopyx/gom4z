@@ -356,17 +356,18 @@ fn writeTypes(r: *const Registry, al: Allocator, s: *std.json.Stringify, objects
                 try s.objectField("bits");
                 try s.write(i.bits);
             },
-            .float => |bits| {
+            .float => |fl| {
+                const bits = fl.bits;
                 try s.objectField("bits");
                 try s.write(bits);
             },
             .@"enum" => |e| {
                 try s.objectField("tag");
-                try s.write(at.get(e.tag).?);
+                try s.write(at.get(e.tag_type).?);
                 try s.objectField("names");
-                try s.write(e.names);
+                try s.write(e.field_names);
                 try s.objectField("values");
-                try s.write(e.values);
+                try s.write(e.field_values);
             },
             .@"struct" => |st| {
                 if (st.list) {
@@ -392,9 +393,9 @@ fn writeTypes(r: *const Registry, al: Allocator, s: *std.json.Stringify, objects
                 try s.endArray();
             },
             .@"union" => |u| {
-                if (u.tag != .none) {
+                if (u.tag_type != .none) {
                     try s.objectField("tag");
-                    try s.write(at.get(u.tag).?);
+                    try s.write(at.get(u.tag_type).?);
                 }
                 try s.objectField("fields");
                 try s.beginArray();
@@ -471,12 +472,12 @@ pub fn collectWith(r: *const Registry, al: Allocator, t: TypeId, list: *std.Arra
     const inf = r.get(t).?;
     if (inf.codec) |cd| try collectWith(r, al, cd.file, list, at, refs);
     switch (inf.type) {
-        .@"enum" => |e| try collectWith(r, al, e.tag, list, at, refs),
+        .@"enum" => |e| try collectWith(r, al, e.tag_type, list, at, refs),
         .@"struct" => |st| for (st.fields) |f| {
             if (!f.notes.unsaved and writable(r, f.type)) try collectWith(r, al, f.type, list, at, refs);
         },
         .@"union" => |u| {
-            try collectWith(r, al, u.tag, list, at, refs);
+            try collectWith(r, al, u.tag_type, list, at, refs);
             for (u.fields) |f| try collectWith(r, al, f.type, list, at, refs);
         },
         .optional => |o| try collectWith(r, al, o.child, list, at, refs),
@@ -493,9 +494,9 @@ pub fn collectWith(r: *const Registry, al: Allocator, t: TypeId, list: *std.Arra
             };
             try collectWith(r, al, target, list, at, refs);
         },
-        .signature => |sg| {
-            for (sg.params) |p| try collectWith(r, al, p, list, at, refs);
-            try collectWith(r, al, sg.ret, list, at, refs);
+        .@"fn" => |sg| {
+            for (sg.param_types) |p| try collectWith(r, al, p, list, at, refs);
+            try collectWith(r, al, sg.return_type, list, at, refs);
         },
         .function => |sg| try collectWith(r, al, sg, list, at, refs),
         .class => |c| {
@@ -532,10 +533,10 @@ fn shapeInto(r: *const Registry, t: TypeId, h: *std.hash.Wyhash, top: bool) void
     }
     switch (inf.type) {
         .int => |i| h.update(std.mem.asBytes(&[2]u16{ @backingInt(i.signedness), i.bits })),
-        .float => |bits| h.update(std.mem.asBytes(&bits)),
+        .float => |fl| h.update(std.mem.asBytes(&fl.bits)),
         .@"enum" => |e| {
-            shapeInto(r, e.tag, h, false);
-            for (e.names, e.values) |n, v| {
+            shapeInto(r, e.tag_type, h, false);
+            for (e.field_names, e.field_values) |n, v| {
                 h.update(n);
                 h.update(std.mem.asBytes(&v));
             }
@@ -564,16 +565,16 @@ fn shapeInto(r: *const Registry, t: TypeId, h: *std.hash.Wyhash, top: bool) void
         .ref => |target| shapeInto(r, target, h, false),
         // A function's type: its parameters and result by shape (named
         // types by name), so code compiled elsewhere hashes it the same.
-        .signature => |g| {
+        .@"fn" => |g| {
             var n: [4]u8 = undefined;
-            std.mem.writeInt(u32, &n, @intCast(g.params.len), .little);
+            std.mem.writeInt(u32, &n, @intCast(g.param_types.len), .little);
             h.update(&n);
-            for (g.params) |p| shapeInto(r, p, h, false);
+            for (g.param_types) |p| shapeInto(r, p, h, false);
             // Not whether it may fail: every call through a thunk may
             // (`Fn.call` returns an error union), so a function that never
             // fails fits where one that may is expected, and the other way.
             h.update("->");
-            shapeInto(r, g.ret, h, false);
+            shapeInto(r, g.return_type, h, false);
         },
         .function => |g| shapeInto(r, g, h, false),
         .class => |c| {
@@ -596,8 +597,8 @@ pub fn reach(r: *const Registry, al: Allocator, o: Obj, order: *std.ArrayList(Ob
 /// Whether a value of `t` is written at all.
 pub fn writable(r: *const Registry, t: TypeId) bool {
     return switch (r.get(t).?.type) {
-        .void, .namespace, .@"opaque", .class, .interface, .signature, .function => false,
-        .pointer => |p| p.child != .none and (p.size == .slice or (p.size == .one and p.is_const and r.get(p.child).?.type != .class and !r.get(p.child).?.is_part)) and writable(r, p.child),
+        .void, .namespace, .@"opaque", .class, .interface, .@"fn", .function => false,
+        .pointer => |p| p.child != .none and (p.size == .slice or (p.size == .one and p.attrs.@"const" and r.get(p.child).?.type != .class and !r.get(p.child).?.is_part)) and writable(r, p.child),
         .@"union" => |u| u.reachable(),
         .optional => |o| (o.some != null or o.payload_size != 0) and writable(r, o.child),
         .array => |a| writable(r, a.child),
@@ -656,9 +657,9 @@ fn writeValue(r: *const Registry, s: *std.json.Stringify, index: Seen, t: TypeId
     switch (inf.type) {
         .bool => try s.write(bytes[0] != 0),
         .int => |i| try writeInt(s, bytes[0..inf.size], i),
-        .float => |bits| try writeFloat(s, readFloat(bytes, bits)),
+        .float => |fl| try writeFloat(s, readFloat(bytes, fl.bits)),
         .@"enum" => |e| {
-            const tag = r.get(e.tag).?;
+            const tag = r.get(e.tag_type).?;
             const v = loadInt(bytes[0..tag.size], tag.type.int);
             const name = if (std.math.cast(i64, v)) |x| e.nameOf(x) else null;
             if (name) |n| try s.write(n) else try s.print("{d}", .{v});
@@ -1042,11 +1043,11 @@ const Ctx = struct {
                 else => return error.BadFile,
             }),
             .int => if (inf.size <= 16) storeInt(bytes[0..inf.size], try intOf(v)),
-            .float => |bits| storeFloat(bytes, bits, try floatOf(v)),
+            .float => |fl| storeFloat(bytes, fl.bits, try floatOf(v)),
             .@"enum" => |e| {
-                const tag = r.get(e.tag).?;
+                const tag = r.get(e.tag_type).?;
                 const n: i129 = switch (v) {
-                    .string => |s| for (e.names, e.values) |nm, x| {
+                    .string => |s| for (e.field_names, e.field_values) |nm, x| {
                         if (std.mem.eql(u8, nm, s)) break x;
                     } else return error.BadFile,
                     else => try intOf(v),
@@ -1197,7 +1198,7 @@ pub fn initValueOf(r: *const Registry, t: TypeId, ptr: *anyopaque) void {
         }
         for (st.fields) |f| {
             const fs = r.get(f.type).?.size;
-            if (f.default) |d| {
+            if (f.default_value_ptr) |d| {
                 const src: [*]const u8 = @ptrCast(d);
                 @memcpy(bytes[f.offset..][0..fs], src[0..fs]);
             } else initValueOf(r, f.type, @ptrCast(bytes + f.offset));

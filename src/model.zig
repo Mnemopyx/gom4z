@@ -274,7 +274,7 @@ pub const Type = union(enum) {
     void,
     bool,
     int: Int,
-    float: u16,
+    float: Float,
     @"enum": Enum,
     @"struct": Struct,
     @"union": Union,
@@ -291,7 +291,7 @@ pub const Type = union(enum) {
     @"opaque",
     /// A function's type: its parameters, its result, whether it may
     /// fail (a Zig `fn` type; no size: values are `function`s).
-    signature: Signature,
+    @"fn": Signature,
     /// A function as a value (`fns.Fn(F)`): a thunk and its context,
     /// of the signature named (two pointers).
     function: TypeId,
@@ -325,22 +325,24 @@ pub const Implementation = struct {
 
 /// A function's type as the table holds it.
 pub const Signature = struct {
-    params: []const TypeId,
+    param_types: []const TypeId,
     /// The result (its payload when it may fail).
-    ret: TypeId,
+    return_type: TypeId,
     /// Whether it may return an error.
     fallible: bool,
 };
 
+pub const Float = struct { bits: u16 };
+
 pub const Int = struct { signedness: std.builtin.Signedness, bits: u16 };
 
 pub const Enum = struct {
-    tag: TypeId,
-    names: []const []const u8,
-    values: []const i64,
+    tag_type: TypeId,
+    field_names: []const []const u8,
+    field_values: []const i64,
 
     pub fn nameOf(e: Enum, v: i64) ?[]const u8 {
-        for (e.values, e.names) |x, n| if (x == v) return n;
+        for (e.field_values, e.field_names) |x, n| if (x == v) return n;
         return null;
     }
 };
@@ -353,12 +355,12 @@ pub const Field = struct {
     offset: u32,
     notes: Notes = .{},
     /// Its explicit alignment (`x: u8 align(4)`); 0: its type's.
-    alignment: u32 = 0,
+    @"align": u32 = 0,
     /// In a packed struct: its lowest bit, counted from the struct's.
     bit: u16 = 0,
     /// Its default value (`x: T = v`), if it has one: what a value read
     /// from a file starts from for this field.
-    default: ?*const anyopaque = null,
+    default_value_ptr: ?*const anyopaque = null,
 };
 
 /// What a field's type alone cannot say.
@@ -386,7 +388,7 @@ pub const Struct = struct {
     fields: []const Field,
     layout: std.builtin.Type.ContainerLayout = .auto,
     /// A packed struct's integer, whose bits its fields are.
-    backing: TypeId = .none,
+    backing_integer: TypeId = .none,
     /// Its value when every field takes its default (`T{}`), if every
     /// field has one: what a value read from a file starts from.
     defaults: ?*const anyopaque = null,
@@ -461,7 +463,7 @@ pub const Codec = struct {
 
 pub const Union = struct {
     /// The tag's type; `.none` for an untagged union (its payload unknown).
-    tag: TypeId,
+    tag_type: TypeId,
     fields: []const Field,
     layout: std.builtin.Type.ContainerLayout = .auto,
     access: ?*const UnionAccess,
@@ -562,12 +564,14 @@ pub const Optional = struct {
 };
 
 /// `len` elements; a sentinel's place after them when `sentinel`.
-pub const Array = struct { child: TypeId, len: u32, sentinel: bool = false };
+pub const Array = struct { child: TypeId, len: u32, has_sentinel: bool = false };
 
 pub const Pointer = struct {
     child: TypeId,
     size: std.builtin.Type.Pointer.Size,
-    is_const: bool,
+    attrs: Attributes = .{},
+
+    pub const Attributes = struct { @"const": bool = false };
 };
 
 /// Where a field of an object is, and its type (`Registry.fieldOf`).
@@ -993,11 +997,11 @@ pub const Registry = struct {
             const bits = r.bitSizeOf(f.type);
             const to = l.bytes[0..r.get(f.type).?.size];
             @memset(to, 0);
-            copyBits(to, 0, from[0..r.get(s.backing).?.size], f.bit, bits);
+            copyBits(to, 0, from[0..r.get(s.backing_integer).?.size], f.bit, bits);
             // A negative one fills the bytes it is held in.
             const signed = switch (r.get(f.type).?.type) {
                 .int => |i| i.signedness == .signed,
-                .@"enum" => |e| r.get(e.tag).?.type.int.signedness == .signed,
+                .@"enum" => |e| r.get(e.tag_type).?.type.int.signedness == .signed,
                 else => false,
             };
             if (signed and bits > 0 and getBit(to, bits - 1)) for (bits..to.len * 8) |k| setBit(to, k, true);
@@ -1006,7 +1010,7 @@ pub const Registry = struct {
 
         /// Writes it back as field `f` of the one at `to`.
         pub fn put(l: *const Loose, r: *const Registry, s: Struct, f: Field, to: [*]u8) void {
-            copyBits(to[0..r.get(s.backing).?.size], f.bit, l.bytes[0..r.get(f.type).?.size], 0, r.bitSizeOf(f.type));
+            copyBits(to[0..r.get(s.backing_integer).?.size], f.bit, l.bytes[0..r.get(f.type).?.size], 0, r.bitSizeOf(f.type));
         }
 
         fn copyBits(to: []u8, to_bit: usize, from: []const u8, from_bit: usize, n: usize) void {
@@ -1074,13 +1078,13 @@ pub const Registry = struct {
         const inf = r.get(t) orelse return null;
         return switch (inf.type) {
             .int => |i| @floatFromInt(readInt(ptr, i, inf.size)),
-            .float => |bits| switch (bits) {
+            .float => |x| switch (x.bits) {
                 32 => @floatCast(@as(*const f32, @ptrCast(@alignCast(ptr))).*),
                 64 => @as(*const f64, @ptrCast(@alignCast(ptr))).*,
                 else => null,
             },
             .bool => if (@as(*const bool, @ptrCast(ptr)).*) 1 else 0,
-            .@"enum" => |e| r.number(ptr, e.tag),
+            .@"enum" => |e| r.number(ptr, e.tag_type),
             else => null,
         };
     }
@@ -1097,13 +1101,13 @@ pub const Registry = struct {
                 const b: [*]u8 = @ptrCast(ptr);
                 std.mem.writeVarPackedInt(b[0..inf.size], 0, @intCast(inf.size * 8), n, @import("builtin").cpu.arch.endian());
             },
-            .float => |bits| switch (bits) {
+            .float => |x| switch (x.bits) {
                 32 => @as(*f32, @ptrCast(@alignCast(ptr))).* = @floatCast(v),
                 64 => @as(*f64, @ptrCast(@alignCast(ptr))).* = v,
                 else => return false,
             },
             .bool => @as(*bool, @ptrCast(ptr)).* = v != 0,
-            .@"enum" => |e| return r.setNumber(ptr, e.tag, v),
+            .@"enum" => |e| return r.setNumber(ptr, e.tag_type, v),
             else => return false,
         }
         return true;
@@ -1176,7 +1180,7 @@ pub const Registry = struct {
                 const n = r.get(c.part).?.size;
                 const src: [*]const u8 = @ptrCast(d);
                 @memcpy(p[c.part_offset..][0..n], src[0..n]);
-            } else for (r.get(c.part).?.type.@"struct".fields) |f| if (f.default) |d| {
+            } else for (r.get(c.part).?.type.@"struct".fields) |f| if (f.default_value_ptr) |d| {
                 const src: [*]const u8 = @ptrCast(d);
                 @memcpy(p[c.part_offset + f.offset ..][0..r.get(f.type).?.size], src);
             };
@@ -1450,13 +1454,13 @@ pub const Registry = struct {
                     if (n < 0 or n == std.math.maxInt(u32) or (inf.size == 8 and n == std.math.maxInt(u64))) try w.writeAll("@none") else try w.print("@{d}", .{n});
                 } else try w.print("{d}", .{n});
             },
-            .float => |bits| switch (bits) {
+            .float => |x| switch (x.bits) {
                 32 => try w.print("{d}", .{@as(*const f32, @ptrCast(@alignCast(v.ptr))).*}),
                 64 => try w.print("{d}", .{@as(*const f64, @ptrCast(@alignCast(v.ptr))).*}),
                 else => try w.writeAll("(float)"),
             },
             .@"enum" => |e| {
-                const tag = r.get(e.tag).?;
+                const tag = r.get(e.tag_type).?;
                 const n: i64 = @truncate(readInt(v.ptr, tag.type.int, tag.size));
                 if (e.nameOf(n)) |name| try w.print(".{s}", .{name}) else try w.print("@{d}", .{n});
             },
@@ -1935,7 +1939,7 @@ fn hashName(scope: u32, name: []const u8) u32 {
 /// } } };
 /// const to_bin: TypeDef = .{ .kind = .{ .ref = .{ .def = &bin } } };
 ///
-/// const fit: TypeDef = .{ .name = "Fit", .kind = .{ .@"enum" = .{ .names = &.{ "loose", "tight" } } } };
+/// const fit: TypeDef = .{ .name = "Fit", .kind = .{ .@"enum" = .{ .field_names = &.{ "loose", "tight" } } } };
 ///
 /// const S = Static(.{ Solid, &bin });  // in a constant table: S.id(&bin)
 /// const t = try r.define(al, &bin);    // the same type, while running
@@ -1986,14 +1990,14 @@ pub const TypeDef = struct {
         void,
         bool,
         int: Int,
-        float: u16,
+        float: Float,
         @"enum": TypeDef.Enum,
         @"struct": TypeDef.Struct,
         @"union": TypeDef.Union,
         optional: TypeDef.Optional,
-        array: struct { child: Use, len: u32, sentinel: bool = false },
+        array: struct { child: Use, len: u32, has_sentinel: bool = false },
         /// `child` `.none`: to something not described.
-        pointer: struct { child: Use, size: std.builtin.Type.Pointer.Size = .one, is_const: bool = true },
+        pointer: struct { child: Use, size: std.builtin.Type.Pointer.Size = .one, attrs: Pointer.Attributes = .{ .@"const" = true } },
         /// A reference to an object of a class; `.none`: of any.
         ref: Use,
         class: TypeDef.Class,
@@ -2002,7 +2006,7 @@ pub const TypeDef = struct {
         namespace,
         /// Known by its layout alone.
         @"opaque",
-        signature: struct { params: []const Use, ret: Use, fallible: bool = false },
+        @"fn": struct { param_types: []const Use, return_type: Use, fallible: bool = false },
         function: Use,
     };
 
@@ -2016,11 +2020,11 @@ pub const TypeDef = struct {
         offset: ?u32 = null,
         notes: TypeDef.Notes = .{},
         /// Its explicit alignment; 0: its type's.
-        alignment: u32 = 0,
+        @"align": u32 = 0,
         /// In a Zig packed struct: its lowest bit (`@bitOffsetOf`).
         bit: u16 = 0,
         /// A value of its type, which it starts as.
-        default: ?*const anyopaque = null,
+        default_value_ptr: ?*const anyopaque = null,
     };
 
     /// `model.Notes`, its types not yet in a table.
@@ -2033,22 +2037,22 @@ pub const TypeDef = struct {
     };
 
     pub const Enum = struct {
-        names: []const []const u8,
+        field_names: []const []const u8,
         /// None: 0, 1, …
-        values: []const i64 = &.{},
+        field_values: []const i64 = &.{},
         /// An integer; `.none`: the smallest unsigned one that holds them.
-        tag: Use = .none,
+        tag_type: Use = .none,
     };
 
     /// See `model.Struct`.
     pub const Struct = struct {
         fields: []const TypeDef.Field = &.{},
         /// `.@"packed"`: its fields are bits, one after another from the
-        /// lowest, in `backing`.
+        /// lowest, in `backing_integer`.
         layout: std.builtin.Type.ContainerLayout = .auto,
         /// A packed struct's integer; `.none`: the unsigned one as wide as
         /// its fields.
-        backing: Use = .none,
+        backing_integer: Use = .none,
         defaults: ?*const anyopaque = null,
         list: bool = false,
         upgrade: ?*const fn (*anyopaque, *const anyopaque) anyerror!void = null,
@@ -2067,7 +2071,7 @@ pub const TypeDef = struct {
 
     pub const Union = struct {
         fields: []const TypeDef.Field,
-        tag: Tag = .none,
+        tag_type: Tag = .none,
         layout: std.builtin.Type.ContainerLayout = .auto,
         /// What reaches its active field; null: found by its layout.
         access: ?*const UnionAccess = null,
@@ -2186,15 +2190,15 @@ fn kindDef(comptime T: type, comptime label: []const u8) TypeDef.Kind {
         .void => .void,
         .bool => .bool,
         .int => |i| .{ .int = .{ .signedness = i.signedness, .bits = i.bits } },
-        .float => |f| .{ .float = f.bits },
-        .@"enum" => |e| .{ .@"enum" = .{ .tag = .of(e.tag_type), .names = &EnumNames(T).names, .values = &EnumNames(T).values } },
+        .float => |f| .{ .float = .{ .bits = f.bits } },
+        .@"enum" => |e| .{ .@"enum" = .{ .tag_type = .of(e.tag_type), .field_names = &EnumNames(T).names, .field_values = &EnumNames(T).values } },
         .@"fn" => |f| blk: {
             var ps: [f.param_types.len]TypeDef.Use = undefined;
             for (f.param_types, 0..) |P, i| ps[i] = .of(P orelse @compileError(@typeName(T) ++ ": a generic parameter has no type in the table (instantiate it: fns.at)"));
             const final = ps;
             const R = f.return_type orelse @compileError(@typeName(T) ++ ": a generic result has no type in the table");
             const fallible = @typeInfo(R) == .error_union;
-            break :blk .{ .signature = .{ .params = &final, .ret = .of(if (fallible) @typeInfo(R).error_union.payload else R), .fallible = fallible } };
+            break :blk .{ .@"fn" = .{ .param_types = &final, .return_type = .of(if (fallible) @typeInfo(R).error_union.payload else R), .fallible = fallible } };
         },
         .@"struct" => blk: {
             if (@hasDecl(T, "gom_ref_target")) break :blk .{ .ref = .of(T.gom_ref_target) };
@@ -2203,7 +2207,7 @@ fn kindDef(comptime T: type, comptime label: []const u8) TypeDef.Kind {
             break :blk .{ .@"struct" = .{
                 .fields = fieldDefs(T, label, true),
                 .layout = @typeInfo(T).@"struct".layout,
-                .backing = if (@typeInfo(T).@"struct".layout == .@"packed") .of(@typeInfo(T).@"struct".backing_integer.?) else .none,
+                .backing_integer = if (@typeInfo(T).@"struct".layout == .@"packed") .of(@typeInfo(T).@"struct".backing_integer.?) else .none,
                 .defaults = if (allDefaults(T)) @ptrCast(&DefaultOf(T).value) else null,
                 .list = isList(T),
                 .upgrade = upgradeOf(T),
@@ -2214,7 +2218,7 @@ fn kindDef(comptime T: type, comptime label: []const u8) TypeDef.Kind {
         },
         .@"union" => |u| .{ .@"union" = .{
             .layout = u.layout,
-            .tag = if (u.tag_type) |Tag| .{ .type = .{ .def = if (isAnonymous(Tag)) &DefOf(Tag, label ++ ".tag").def else defOf(Tag) } } else .none,
+            .tag_type = if (u.tag_type) |Tag| .{ .type = .{ .def = if (isAnonymous(Tag)) &DefOf(Tag, label ++ ".tag").def else defOf(Tag) } } else .none,
             .fields = blk: {
                 var fs: [u.field_names.len]TypeDef.Field = undefined;
                 for (u.field_names, u.field_types, 0..) |n, F, i| fs[i] = .{ .name = n, .type = .{ .def = fieldDefOf(F, label ++ "." ++ n) }, .offset = 0, .notes = notesDef(T, n, F) };
@@ -2226,8 +2230,8 @@ fn kindDef(comptime T: type, comptime label: []const u8) TypeDef.Kind {
         .optional => |o| .{ .optional = .{ .child = .{ .def = fieldDefOf(o.child, label ++ ".item") }, .some = &OptionalAccessOf(T).some, .set = &OptionalAccessOf(T).set, .zero_null = rules.zeroNull(o.child) } },
         // An error set: its value, an error's number.
         .error_set => .{ .int = .{ .signedness = .unsigned, .bits = @bitSizeOf(anyerror) } },
-        .array => |a| .{ .array = .{ .child = .{ .def = fieldDefOf(a.child, label ++ ".item") }, .len = a.len, .sentinel = a.sentinel_ptr != null } },
-        .pointer => |p| .{ .pointer = .{ .child = if (hasSize(p.child)) .{ .def = fieldDefOf(p.child, label ++ ".item") } else .none, .size = p.size, .is_const = p.attrs.@"const" } },
+        .array => |a| .{ .array = .{ .child = .{ .def = fieldDefOf(a.child, label ++ ".item") }, .len = a.len, .has_sentinel = a.sentinel_ptr != null } },
+        .pointer => |p| .{ .pointer = .{ .child = if (hasSize(p.child)) .{ .def = fieldDefOf(p.child, label ++ ".item") } else .none, .size = p.size, .attrs = .{ .@"const" = p.attrs.@"const" } } },
         else => .@"opaque",
     };
 }
@@ -2239,8 +2243,8 @@ fn fieldDefs(comptime T: type, comptime label: []const u8, comptime full: bool) 
         fs[i] = .{ .name = n, .type = .{ .def = fieldDefOf(F, label ++ "." ++ n) }, .offset = @offsetOf(T, n), .notes = notesDef(T, n, F) };
         if (full) {
             if (s.layout == .@"packed") fs[i].bit = @bitOffsetOf(T, n);
-            fs[i].alignment = if (at.@"align") |x| @intCast(x) else 0;
-            fs[i].default = at.default_value_ptr;
+            fs[i].@"align" = if (at.@"align") |x| @intCast(x) else 0;
+            fs[i].default_value_ptr = at.default_value_ptr;
             if (isList(T) and std.mem.eql(u8, n, "capacity")) fs[i].notes.unsaved = true;
         }
     }
@@ -2351,21 +2355,21 @@ fn workOutLayout(in: anytype, inf: *const Info) ?Layout {
         .void => rules.zero,
         .bool => rules.bool,
         .int => |i| rules.int(i.bits),
-        .float => |bits| rules.float(bits),
-        .@"enum" => |e| in.layout(e.tag),
-        .array => |a| rules.array(in.layout(a.child) orelse return null, a.len, a.sentinel),
+        .float => |x| rules.float(x.bits),
+        .@"enum" => |e| in.layout(e.tag_type),
+        .array => |a| rules.array(in.layout(a.child) orelse return null, a.len, a.has_sentinel),
         .pointer => |p| if (p.size == .slice) rules.slice else rules.pointer,
         .optional => |o| rules.optional(in.layout(o.child) orelse return null, o.zero_null),
         .ref => rules.ref,
-        .signature, .interface => rules.zero,
+        .@"fn", .interface => rules.zero,
         .function => rules.slice,
         .@"struct" => |s| blk: {
-            if (s.layout == .@"packed") break :blk in.layout(s.backing);
+            if (s.layout == .@"packed") break :blk in.layout(s.backing_integer);
             var at: u64 = 0;
             var a: u64 = 1;
             for (s.fields) |f| {
                 const l = in.layout(f.type) orelse return null;
-                a = @max(a, f.alignment);
+                a = @max(a, f.@"align");
                 if (l.size == 0) continue;
                 at = @max(at, f.offset + l.size);
                 a = @max(a, l.alignment);
@@ -2382,7 +2386,7 @@ fn workOutLayout(in: anytype, inf: *const Info) ?Layout {
                 pa = @max(pa, l.alignment);
             }
             const one = [_]Layout{.{ .size = payload, .alignment = pa }};
-            break :blk rules.unionOf(&one, if (u.tag != .none) in.layout(u.tag) orelse return null else if (u.layout == .auto) rules.getHiddenTag(u.fields.len) else null);
+            break :blk rules.unionOf(&one, if (u.tag_type != .none) in.layout(u.tag_type) orelse return null else if (u.layout == .auto) rules.getHiddenTag(u.fields.len) else null);
         },
         .class => |c| (rules.classOf(
             .{ .size = 0, .alignment = 1 },
@@ -2400,10 +2404,10 @@ fn countBits(in: anytype, inf: *const Info) ?u16 {
         .void => 0,
         .bool => 1,
         .int => |i| i.bits,
-        .float => |bits| bits,
-        .@"enum" => |e| countBits(in, in.at(e.tag)),
+        .float => |x| x.bits,
+        .@"enum" => |e| countBits(in, in.at(e.tag_type)),
         .pointer => |p| if (p.size == .slice) null else @bitSizeOf(usize),
-        .@"struct" => |s| if (s.layout == .@"packed") countBits(in, in.at(s.backing)) else null,
+        .@"struct" => |s| if (s.layout == .@"packed") countBits(in, in.at(s.backing_integer)) else null,
         .@"union" => |u| blk: {
             if (u.layout != .@"packed") return null;
             var most: u16 = 0;
@@ -2665,27 +2669,27 @@ fn Intern(comptime To: type) type {
                     o.payload_size = @intCast(child.size);
                     o.flag_at = @intCast(child.size);
                 },
-                .@"union" => |*u| if (u.access == null and u.tag != .none) try reachUnion(to, u),
+                .@"union" => |*u| if (u.access == null and u.tag_type != .none) try reachUnion(to, u),
                 else => {},
             }
         }
 
         /// Where a union's tag and payload lie, and each field's tag value.
         fn reachUnion(to: To, u: *Union) Error!void {
-            const names = to.get(u.tag).type;
+            const names = to.get(u.tag_type).type;
             if (names != .@"enum") return error.BadDefinition;
             const values = try to.list(i64, u.fields.len);
             var size: u64 = 0;
             var alignment: u64 = 1;
             for (u.fields, values) |f, *v| {
-                v.* = for (names.@"enum".names, names.@"enum".values) |n, x| {
+                v.* = for (names.@"enum".field_names, names.@"enum".field_values) |n, x| {
                     if (std.mem.eql(u8, n, f.name)) break x;
                 } else return error.BadDefinition;
                 size = @max(size, to.get(f.type).size);
                 alignment = @max(alignment, to.get(f.type).alignment.toByteUnits());
             }
             size = std.mem.alignForward(u64, size, alignment);
-            const tag = to.get(u.tag);
+            const tag = to.get(u.tag_type);
             const tag_align = tag.alignment.toByteUnits();
             u.tag_size = @intCast(tag.size);
             u.payload_size = @intCast(size);
@@ -2707,17 +2711,17 @@ fn Intern(comptime To: type) type {
                 .float => |f| .{ .float = f },
                 .@"opaque" => .@"opaque",
                 .@"enum" => |e| blk: {
-                    if (constant) break :blk .{ .@"enum" = .{ .tag = try takeWhole(to, e.tag), .names = e.names, .values = e.values } };
-                    if (e.values.len == 0) {
-                        const made = try countEnum(to, e.names.len, e.tag);
-                        for (e.names, made.names) |n, *o| o.* = try to.text(n);
+                    if (constant) break :blk .{ .@"enum" = .{ .tag_type = try takeWhole(to, e.tag_type), .field_names = e.field_names, .field_values = e.field_values } };
+                    if (e.field_values.len == 0) {
+                        const made = try countEnum(to, e.field_names.len, e.tag_type);
+                        for (e.field_names, made.names) |n, *o| o.* = try to.text(n);
                         try to.pooled(t);
                         break :blk try checkEnum(to, made.tag, made.names, made.values);
                     }
-                    if (e.names.len != e.values.len) return error.BadDefinition;
-                    break :blk try checkEnum(to, try chooseEnumTag(to, e.tag, std.mem.max(i64, e.values)), try to.texts(e.names), try to.numbers(e.values));
+                    if (e.field_names.len != e.field_values.len) return error.BadDefinition;
+                    break :blk try checkEnum(to, try chooseEnumTag(to, e.tag_type, std.mem.max(i64, e.field_values)), try to.texts(e.field_names), try to.numbers(e.field_values));
                 },
-                .signature => |g| .{ .signature = try takeSignature(to, g.params, g.ret, g.fallible) },
+                .@"fn" => |g| .{ .@"fn" = try takeSignature(to, g.param_types, g.return_type, g.fallible) },
                 .interface => |given| blk: {
                     const out = try to.list(Interface.Function, given.len);
                     for (given, out, 0..) |f, *o, i| {
@@ -2732,28 +2736,28 @@ fn Intern(comptime To: type) type {
                 .function => |c| .{ .function = try takeWhole(to, c) },
                 .@"struct" => |s| blk: {
                     const fs = try takeFields(to, d, s.fields, true);
-                    const backing: TypeId = if (s.layout != .@"packed") .none else if (constant) try takeWhole(to, s.backing) else try packBits(to, fs, s.backing);
+                    const backing: TypeId = if (s.layout != .@"packed") .none else if (constant) try takeWhole(to, s.backing_integer) else try packBits(to, fs, s.backing_integer);
                     if (s.codec) |k| {
                         const c = try to.codec(.{ .file = try takeWhole(to, k.file), .to = k.to, .from = k.from, .from_number = k.from_number });
                         to.info(t).codec = c;
                     }
-                    break :blk .{ .@"struct" = .{ .fields = fs, .layout = s.layout, .backing = backing, .defaults = s.defaults, .list = s.list, .upgrade = s.upgrade, .saved = s.saved, .gone = if (constant) s.gone else try to.texts(s.gone) } };
+                    break :blk .{ .@"struct" = .{ .fields = fs, .layout = s.layout, .backing_integer = backing, .defaults = s.defaults, .list = s.list, .upgrade = s.upgrade, .saved = s.saved, .gone = if (constant) s.gone else try to.texts(s.gone) } };
                 },
                 .@"union" => |u| blk: {
                     const fs = try takeFields(to, d, u.fields, false);
-                    const tag: TypeId = switch (u.tag) {
+                    const tag: TypeId = switch (u.tag_type) {
                         .none => .none,
                         .type => |x| try takeWhole(to, x),
                         .auto => try makeTag(to, fs),
                     };
-                    break :blk .{ .@"union" = .{ .tag = tag, .fields = fs, .layout = u.layout, .access = u.access } };
+                    break :blk .{ .@"union" = .{ .tag_type = tag, .fields = fs, .layout = u.layout, .access = u.access } };
                 },
                 .optional => |o| blk: {
                     const child = try takeValue(to, o.child);
                     break :blk .{ .optional = .{ .child = child, .some = o.some, .set = o.set, .zero_null = o.zero_null orelse (to.get(child).type == .pointer) } };
                 },
-                .array => |a| .{ .array = .{ .child = try takeValue(to, a.child), .len = a.len, .sentinel = a.sentinel } },
-                .pointer => |p| .{ .pointer = .{ .child = try takePointee(to, p.child), .size = p.size, .is_const = p.is_const } },
+                .array => |a| .{ .array = .{ .child = try takeValue(to, a.child), .len = a.len, .has_sentinel = a.has_sentinel } },
+                .pointer => |p| .{ .pointer = .{ .child = try takePointee(to, p.child), .size = p.size, .attrs = .{ .@"const" = p.attrs.@"const" } } },
                 .class, .namespace => unreachable,
             };
         }
@@ -2765,7 +2769,7 @@ fn Intern(comptime To: type) type {
                 if (o.* == .none) return error.NoSuchType;
             }
             const given = try place(to, ret);
-            return if (given == .none) error.NoSuchType else .{ .params = out, .ret = given, .fallible = fallible };
+            return if (given == .none) error.NoSuchType else .{ .param_types = out, .return_type = given, .fallible = fallible };
         }
 
         /// The unsigned integer of `bits`: the table's, or one added.
@@ -2807,7 +2811,7 @@ fn Intern(comptime To: type) type {
                 if (used > bits) return error.BadDefinition;
                 for (names[0..i], values[0..i]) |a, b| if (b == v or std.mem.eql(u8, a, n)) return error.Duplicate;
             }
-            return .{ .@"enum" = .{ .tag = tag, .names = names, .values = values } };
+            return .{ .@"enum" = .{ .tag_type = tag, .field_names = names, .field_values = values } };
         }
 
         /// The tag of a union given none of its own: an enum of its fields.
@@ -2815,7 +2819,7 @@ fn Intern(comptime To: type) type {
             const made = try countEnum(to, fs.len, .none);
             for (fs, made.names) |f, *n| n.* = f.name;
             const int = to.get(made.tag);
-            const t = try to.add(.{ .name = "tag", .size = int.size, .alignment = int.alignment, .type = .{ .@"enum" = .{ .tag = made.tag, .names = made.names, .values = made.values } } });
+            const t = try to.add(.{ .name = "tag", .size = int.size, .alignment = int.alignment, .type = .{ .@"enum" = .{ .tag_type = made.tag, .field_names = made.names, .field_values = made.values } } });
             try to.pooled(t);
             return t;
         }
@@ -2860,16 +2864,16 @@ fn Intern(comptime To: type) type {
                         .was = if (constant) n.was else try to.text(n.was),
                         .beside = n.beside,
                     },
-                    .alignment = f.alignment,
+                    .@"align" = f.@"align",
                     .bit = f.bit,
-                    .default = if (constant) f.default else try to.value(f.default, to.get(t)),
+                    .default_value_ptr = if (constant) f.default_value_ptr else try to.value(f.default_value_ptr, to.get(t)),
                 };
                 if (constant) continue;
                 for (ds[0..i]) |b| if (std.mem.eql(u8, b.name, f.name)) return error.Duplicate;
-                if (f.alignment != 0 and !std.math.isPowerOfTwo(f.alignment)) return error.BadDefinition;
+                if (f.@"align" != 0 and !std.math.isPowerOfTwo(f.@"align")) return error.BadDefinition;
                 if (!in_turn) continue;
                 const inf = to.get(t);
-                const alignment = @max(inf.alignment.toByteUnits(), f.alignment);
+                const alignment = @max(inf.alignment.toByteUnits(), f.@"align");
                 const at = f.offset orelse std.mem.alignForward(u64, end, alignment);
                 if (at % alignment != 0) return error.BadDefinition;
                 end = at + inf.size;
@@ -2882,13 +2886,13 @@ fn Intern(comptime To: type) type {
         /// `neverSaved`, from the table.
         fn isNeverSaved(to: To, t: TypeId) bool {
             return switch (to.get(t).type) {
-                .@"opaque", .signature, .function => true,
+                .@"opaque", .@"fn", .function => true,
                 .optional => |o| isNeverSaved(to, o.child),
                 .array => |a| isNeverSaved(to, a.child),
                 .pointer => |p| switch (p.size) {
                     .slice => false,
                     .many, .c => true,
-                    .one => !p.is_const or p.child == .none or to.get(p.child).is_part or isNeverSaved(to, p.child),
+                    .one => !p.attrs.@"const" or p.child == .none or to.get(p.child).is_part or isNeverSaved(to, p.child),
                 },
                 else => false,
             };
@@ -3011,10 +3015,10 @@ fn Intern(comptime To: type) type {
                 };
                 if (d.zig == null) {
                     const s = try place(to, f.signature);
-                    if (s == .none or to.get(s).type != .signature) return error.SignatureMismatch;
-                    const g = to.get(s).type.signature;
-                    if (g.params.len != w.signature.params.len + 1 or g.params[0] != to.find(TypeDef.of(Obj)) or !isSame(to, g.ret, w.signature.ret, 0)) return error.SignatureMismatch;
-                    for (g.params[1..], w.signature.params) |a, b| if (!isSame(to, a, b, 0)) return error.SignatureMismatch;
+                    if (s == .none or to.get(s).type != .@"fn") return error.SignatureMismatch;
+                    const g = to.get(s).type.@"fn";
+                    if (g.param_types.len != w.signature.param_types.len + 1 or g.param_types[0] != to.find(TypeDef.of(Obj)) or !isSame(to, g.return_type, w.signature.return_type, 0)) return error.SignatureMismatch;
+                    for (g.param_types[1..], w.signature.param_types) |a, b| if (!isSame(to, a, b, 0)) return error.SignatureMismatch;
                 }
                 o.* = .{ .thunk = f.thunk, .ctx = f.ctx };
             }
@@ -3034,13 +3038,13 @@ fn Intern(comptime To: type) type {
             return switch (x.*) {
                 .void, .bool => true,
                 .int => |i| i.bits == y.int.bits and i.signedness == y.int.signedness,
-                .float => |f| f == y.float,
+                .float => |f| f.bits == y.float.bits,
                 .optional => |o| isSame(to, o.child, y.optional.child, deep + 1),
-                .array => |l| l.len == y.array.len and l.sentinel == y.array.sentinel and isSame(to, l.child, y.array.child, deep + 1),
-                .pointer => |p| p.size == y.pointer.size and p.is_const == y.pointer.is_const and isSame(to, p.child, y.pointer.child, deep + 1),
+                .array => |l| l.len == y.array.len and l.has_sentinel == y.array.has_sentinel and isSame(to, l.child, y.array.child, deep + 1),
+                .pointer => |p| p.size == y.pointer.size and p.attrs.@"const" == y.pointer.attrs.@"const" and isSame(to, p.child, y.pointer.child, deep + 1),
                 .ref => |c| isSame(to, c, y.ref, deep + 1),
                 .function => |f| isSame(to, f, y.function, deep + 1),
-                .signature => |g| g.params.len == y.signature.params.len and isSame(to, g.ret, y.signature.ret, deep + 1) and for (g.params, y.signature.params) |p, q| {
+                .@"fn" => |g| g.param_types.len == y.@"fn".param_types.len and isSame(to, g.return_type, y.@"fn".return_type, deep + 1) and for (g.param_types, y.@"fn".param_types) |p, q| {
                     if (!isSame(to, p, q, deep + 1)) break false;
                 } else true,
                 else => false,
@@ -3326,15 +3330,15 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
         const own_enum_names = name_pool[0..pool_names_n].*;
         for (pooled_enums[0..pooled_n]) |t| {
             const e = &infos[t.index()].type.@"enum";
-            if (e.names.len == 0) continue;
-            e.names = own_enum_names[e.names.ptr - &name_pool ..][0..e.names.len];
-            e.values = own_numbers[e.values.ptr - &number_pool ..][0..e.values.len];
+            if (e.field_names.len == 0) continue;
+            e.field_names = own_enum_names[e.field_names.ptr - &name_pool ..][0..e.field_names.len];
+            e.field_values = own_numbers[e.field_values.ptr - &number_pool ..][0..e.field_values.len];
         }
         const own_fields = field_pool[0..fields_n].*;
         const own_slots = slot_pool[0..slots_n].*;
         for (implementation_pool[0..implementations_n]) |*m| m.functions = if (m.functions.len == 0) &.{} else own_slots[m.functions.ptr - &slot_pool ..][0..m.functions.len];
         const own_implementations = implementation_pool[0..implementations_n].*;
-        for (function_pool[0..functions_n]) |*f| f.signature.params = ownIds(&own_ids, &id_pool, f.signature.params);
+        for (function_pool[0..functions_n]) |*f| f.signature.param_types = ownIds(&own_ids, &id_pool, f.signature.param_types);
         const own_functions = function_pool[0..functions_n].*;
         for (infos[0..n]) |*inf| {
             if (inf.codec) |c| inf.codec = &own_codecs[c - &codecs[0]];
@@ -3348,7 +3352,7 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
                     c.ancestors = ownIds(&own_ids, &id_pool, c.ancestors);
                     if (c.interfaces.len > 0) c.interfaces = own_implementations[c.interfaces.ptr - &implementation_pool ..][0..c.interfaces.len];
                 },
-                .signature => |*g| g.params = ownIds(&own_ids, &id_pool, g.params),
+                .@"fn" => |*g| g.param_types = ownIds(&own_ids, &id_pool, g.param_types),
                 .interface => |*i| i.functions = if (i.functions.len == 0) &.{} else own_functions[i.functions.ptr - &function_pool ..][0..i.functions.len],
                 else => {},
             }
@@ -3776,7 +3780,7 @@ test "anonymous types are named by where they are" {
     try std.testing.expectEqualStrings("Shape2.kind", r.get(kind).?.name);
     const u = r.get(kind).?.type.@"union";
     try std.testing.expectEqualStrings("Shape2.kind.bar", r.get(u.fields[1].type).?.name);
-    try std.testing.expectEqualStrings("Shape2.kind.tag", r.get(u.tag).?.name);
+    try std.testing.expectEqualStrings("Shape2.kind.tag", r.get(u.tag_type).?.name);
 }
 
 const Marks = struct {
@@ -3928,13 +3932,13 @@ test "a type that contains itself keeps the references inside it" {
 // Types put together by hand, beside Zig's own: each layer of `TypeDef`.
 const by_hand = struct {
     const Fit = enum(u2) { loose, snug, tight };
-    const fit: TypeDef = .{ .name = "Fit", .kind = .{ .@"enum" = .{ .names = &.{ "loose", "snug", "tight" } } } };
+    const fit: TypeDef = .{ .name = "Fit", .kind = .{ .@"enum" = .{ .field_names = &.{ "loose", "snug", "tight" } } } };
     const Signed = enum(i8) { below = -3, above = 4 };
-    const signed: TypeDef = .{ .name = "Signed", .kind = .{ .@"enum" = .{ .names = &.{ "below", "above" }, .values = &.{ -3, 4 }, .tag = .of(i8) } } };
+    const signed: TypeDef = .{ .name = "Signed", .kind = .{ .@"enum" = .{ .field_names = &.{ "below", "above" }, .field_values = &.{ -3, 4 }, .tag_type = .of(i8) } } };
     const Row = extern struct { a: u8, b: f64, c: [3]u16, d: ?*const u8 };
     const row: TypeDef = .{ .name = "Row", .kind = .{ .@"struct" = .{ .fields = &.{
         .{ .name = "a", .type = .{ .def = &.{ .name = "u8", .kind = .{ .int = .{ .signedness = .unsigned, .bits = 8 } } } } },
-        .{ .name = "b", .type = .{ .def = &.{ .name = "f64", .kind = .{ .float = 64 } } } },
+        .{ .name = "b", .type = .{ .def = &.{ .name = "f64", .kind = .{ .float = .{ .bits = 64 } } } } },
         .{ .name = "c", .type = .{ .def = &.{ .kind = .{ .array = .{ .child = .of(u16), .len = 3 } } } } },
         .{ .name = "d", .type = .{ .def = &.{ .kind = .{ .optional = .{ .child = .{ .def = &.{ .kind = .{ .pointer = .{ .child = .of(u8) } } } } } } } } },
     } } } };
@@ -3952,7 +3956,7 @@ const by_hand = struct {
         .{ .name = "c", .type = .of(void) },
     } } } };
     const Tagged = union(enum) { a: f64, b: u8, c };
-    const tagged: TypeDef = .{ .name = "Tagged", .kind = .{ .@"union" = .{ .tag = .auto, .fields = &.{
+    const tagged: TypeDef = .{ .name = "Tagged", .kind = .{ .@"union" = .{ .tag_type = .auto, .fields = &.{
         .{ .name = "a", .type = .of(f64) },
         .{ .name = "b", .type = .of(u8) },
         .{ .name = "c", .type = .of(void) },
@@ -3962,7 +3966,7 @@ const by_hand = struct {
     // A class and one extending it, each naming the other.
     const ns: TypeDef = .{ .name = "bins", .kind = .namespace };
     const bin: TypeDef = .{ .name = "Bin", .scope = .{ .def = &ns }, .kind = .{ .class = .{ .parent = .of(Space), .fields = &.{
-        .{ .name = "width", .type = .of(f64), .default = &@as(f64, 42) },
+        .{ .name = "width", .type = .of(f64), .default_value_ptr = &@as(f64, 42) },
         .{ .name = "lid", .type = .{ .def = &.{ .kind = .{ .ref = .{ .def = &lidded } } } } },
         .{ .name = "parts", .type = .{ .def = &.{ .kind = .{ .pointer = .{ .child = .{ .def = &node }, .size = .slice } } } } },
     } } } };
@@ -3988,9 +3992,9 @@ pub fn expectSame(a: *const Registry, t: TypeId, b: *const Registry, u: TypeId) 
     switch (x.type) {
         .int => |i| try std.testing.expectEqual(i, y.type.int),
         .@"enum" => |e| {
-            try std.testing.expectEqualSlices(i64, e.values, y.type.@"enum".values);
-            for (e.names, y.type.@"enum".names) |n, m| try std.testing.expectEqualStrings(n, m);
-            try expectSame(a, e.tag, b, y.type.@"enum".tag);
+            try std.testing.expectEqualSlices(i64, e.field_values, y.type.@"enum".field_values);
+            for (e.field_names, y.type.@"enum".field_names) |n, m| try std.testing.expectEqualStrings(n, m);
+            try expectSame(a, e.tag_type, b, y.type.@"enum".tag_type);
         },
         inline .@"struct", .@"union" => |s, k| {
             const s2 = @field(y.type, @tagName(k));
@@ -4002,8 +4006,8 @@ pub fn expectSame(a: *const Registry, t: TypeId, b: *const Registry, u: TypeId) 
                 try std.testing.expectEqual(f.notes.unsaved, g.notes.unsaved);
                 if (a.get(f.type).?.type != .pointer) try expectSame(a, f.type, b, g.type);
             }
-            if (k == .@"union" and s.tag != .none) try expectSame(a, s.tag, b, s2.tag);
-            if (k == .@"struct" and s.backing != .none) try expectSame(a, s.backing, b, s2.backing);
+            if (k == .@"union" and s.tag_type != .none) try expectSame(a, s.tag_type, b, s2.tag_type);
+            if (k == .@"struct" and s.backing_integer != .none) try expectSame(a, s.backing_integer, b, s2.backing_integer);
         },
         .optional => |o| {
             try std.testing.expectEqual(o.zero_null, y.type.optional.zero_null);
@@ -4075,8 +4079,8 @@ test "a definition that can't be is refused, and leaves nothing" {
         const above: TypeDef = .{ .name = "Above", .kind = .{ .class = .{ .parent = .{ .def = &above } } } };
         const twice: TypeDef = .{ .name = "T", .kind = .{ .@"struct" = .{ .fields = &.{ .{ .name = "a", .type = .of(u8) }, .{ .name = "a", .type = .of(u8) } } } } };
         const small: TypeDef = .{ .name = "S", .layout = .{ .size = 4, .alignment = 4 }, .kind = .{ .@"struct" = .{ .fields = &.{.{ .name = "a", .type = .of(u64) }} } } };
-        const narrow: TypeDef = .{ .name = "E", .kind = .{ .@"enum" = .{ .names = &.{"a"}, .values = &.{300}, .tag = .of(u8) } } };
-        const no_tag: TypeDef = .{ .name = "U", .kind = .{ .@"union" = .{ .tag = .{ .type = .of(by_hand.Fit) }, .fields = &.{.{ .name = "a", .type = .of(u8) }} } } };
+        const narrow: TypeDef = .{ .name = "E", .kind = .{ .@"enum" = .{ .field_names = &.{"a"}, .field_values = &.{300}, .tag_type = .of(u8) } } };
+        const no_tag: TypeDef = .{ .name = "U", .kind = .{ .@"union" = .{ .tag_type = .{ .type = .of(by_hand.Fit) }, .fields = &.{.{ .name = "a", .type = .of(u8) }} } } };
         const slice_bits: TypeDef = .{ .name = "P", .kind = .{ .@"struct" = .{ .layout = .@"packed", .fields = &.{.{ .name = "a", .type = .of([]const u8) }} } } };
         const from_int: TypeDef = .{ .name = "C", .scope = .{ .def = &by_hand.ns }, .kind = .{ .class = .{ .parent = .of(u8) } } };
     };

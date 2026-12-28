@@ -519,11 +519,11 @@ pub const Runtime = struct {
             .void => .void,
             .bool => .bool,
             .int => |i| .{ .int = .{ .signedness = i.signedness, .bits = i.bits } },
-            .float => |bits| .{ .float = .{ .bits = bits } },
-            .pointer => |p| .{ .pointer = .{ .size = p.size, .attrs = .{ .@"const" = p.is_const }, .child = p.child } },
-            .array => |a| .{ .array = .{ .len = a.len, .child = a.child, .has_sentinel = a.sentinel } },
+            .float => |x| .{ .float = .{ .bits = x.bits } },
+            .pointer => |p| .{ .pointer = .{ .size = p.size, .attrs = .{ .@"const" = p.attrs.@"const" }, .child = p.child } },
+            .array => |a| .{ .array = .{ .len = a.len, .child = a.child, .has_sentinel = a.has_sentinel } },
             .optional => |o| .{ .optional = .{ .child = o.child } },
-            .@"enum" => |e| .{ .@"enum" = .{ .tag_type = e.tag, .field_names = e.names, .field_values = e.values } },
+            .@"enum" => |e| .{ .@"enum" = .{ .tag_type = e.tag_type, .field_names = e.field_names, .field_values = e.field_values } },
             .@"union" => |u| blk: {
                 const ns = try al.alloc([]const u8, u.fields.len);
                 errdefer al.free(ns);
@@ -532,12 +532,12 @@ pub const Runtime = struct {
                     ns[i] = f.name;
                     ts[i] = f.type;
                 }
-                break :blk .{ .@"union" = .{ .tag_type = if (u.reachable()) u.tag else null, .field_names = ns, .field_types = ts } };
+                break :blk .{ .@"union" = .{ .tag_type = if (u.reachable()) u.tag_type else null, .field_names = ns, .field_types = ts } };
             },
-            .signature => |g| blk: {
-                const ps = try al.alloc(?TypeId, g.params.len);
-                for (g.params, 0..) |p, i| ps[i] = p;
-                break :blk .{ .@"fn" = .{ .param_types = ps, .return_type = g.ret, .fallible = g.fallible } };
+            .@"fn" => |g| blk: {
+                const ps = try al.alloc(?TypeId, g.param_types.len);
+                for (g.param_types, 0..) |p, i| ps[i] = p;
+                break :blk .{ .@"fn" = .{ .param_types = ps, .return_type = g.return_type, .fallible = g.fallible } };
             },
             .@"struct" => |s| try rt.flatStruct(&.{.{ .fields = s.fields, .at = 0 }}, null, false),
             .class => |c| blk: {
@@ -576,7 +576,7 @@ pub const Runtime = struct {
         for (parts) |p| for (p.fields) |f| {
             ns[i] = f.name;
             ts[i] = f.type;
-            ats[i] = .{ .@"align" = if (f.alignment != 0) f.alignment else null, .default_value_ptr = f.default, .offset = p.at + f.offset };
+            ats[i] = .{ .@"align" = if (f.@"align" != 0) f.@"align" else null, .default_value_ptr = f.default_value_ptr, .offset = p.at + f.offset };
             i += 1;
         };
         return .{ .@"struct" = .{ .field_names = ns, .field_types = ts, .field_attrs = ats, .base = base, .is_class = is_class } };
@@ -684,7 +684,7 @@ pub const Runtime = struct {
         return switch (inf.type) {
             .int => |i| readInt(v.ptr, i, inf.size),
             .@"enum" => |e| blk: {
-                const tag = rt.reg.get(e.tag).?;
+                const tag = rt.reg.get(e.tag_type).?;
                 break :blk readInt(v.ptr, tag.type.int, tag.size);
             },
             .bool => @intFromBool(@as(*const bool, @ptrCast(v.ptr)).*),

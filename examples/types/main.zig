@@ -63,7 +63,7 @@ test "a field with options" {
 
     const gear = b.addClass("Gear", .none);
     gear.addField(newField(u32, .{ .name = "teeth", .default = 12, .was = "count" }));
-    gear.addField(newField(f64, .{ .name = "pitch", .default = 2.5, .alignment = 16 }));
+    gear.addField(newField(f64, .{ .name = "pitch", .default = 2.5, .@"align" = 16 }));
     gear.addField(newField(u64, .{ .name = "drawn_at", .unsaved = true }));
     try b.finalize(&r);
 

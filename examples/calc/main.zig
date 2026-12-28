@@ -165,7 +165,7 @@ pub const Calc = struct {
     /// parameter and the result `f64`), a thunk and its context.
     fn define(c: *Calc, name: []const u8, params: []const []const u8, body: []const u8) !void {
         const ps: [8]gom.TypeDef.Use = @splat(.of(f64));
-        const sig = try c.r.define(c.al, &.{ .kind = .{ .signature = .{ .params = ps[0..params.len], .ret = .of(f64), .fallible = true } } });
+        const sig = try c.r.define(c.al, &.{ .kind = .{ .@"fn" = .{ .param_types = ps[0..params.len], .return_type = .of(f64), .fallible = true } } });
         const u = try c.al.create(UserFn);
         const names = try c.al.alloc([]const u8, params.len);
         for (names, params) |*d, s| d.* = try c.al.dupe(u8, s);
@@ -213,11 +213,11 @@ pub const Calc = struct {
     fn call(c: *Calc, n: []const u8, args: []const Val) !f64 {
         const f = c.function(n) orelse return error.UnknownFunction;
         const sig = f.signature(&c.r);
-        if (args.len != sig.params.len) return error.WrongArgumentCount;
+        if (args.len != sig.param_types.len) return error.WrongArgumentCount;
         var bufs: [8][16]u8 align(16) = undefined;
         var ptrs: [8]*const anyopaque = undefined;
         if (args.len > bufs.len) return error.WrongArgumentCount;
-        for (args, sig.params, 0..) |a, t, i| {
+        for (args, sig.param_types, 0..) |a, t, i| {
             switch (c.r.get(t).?.type) {
                 .function => |want| {
                     const g = switch (a) {
@@ -232,8 +232,8 @@ pub const Calc = struct {
             ptrs[i] = &bufs[i];
         }
         var out: [16]u8 align(16) = undefined;
-        try Functions.call(&c.r, f, sig.params, ptrs[0..args.len], &out);
-        return fromBytes(&c.r, sig.ret, &out);
+        try Functions.call(&c.r, f, sig.param_types, ptrs[0..args.len], &out);
+        return fromBytes(&c.r, sig.return_type, &out);
     }
 
     /// Every function and constant with its signature, from the type
@@ -243,8 +243,8 @@ pub const Calc = struct {
         for (c.fs.list.items) |f| {
             const sig = f.signature(&c.r);
             try w.print("{s}{s}(", .{ if (f.scope == c.user) "user." else "", f.name });
-            for (sig.params, 0..) |t, i| try w.print("{s}{s}", .{ if (i > 0) ", " else "", c.typeName(t, &b) });
-            try w.print(") {s}{s}\n", .{ if (sig.fallible) "!" else "", c.typeName(sig.ret, &b) });
+            for (sig.param_types, 0..) |t, i| try w.print("{s}{s}", .{ if (i > 0) ", " else "", c.typeName(t, &b) });
+            try w.print(") {s}{s}\n", .{ if (sig.fallible) "!" else "", c.typeName(sig.return_type, &b) });
         }
         for (c.fs.constants.items) |k| try w.print("{s}: {s} = {d}\n", .{ k.name, c.r.qualifiedName(k.type, &b), try (try c.lookup(k.name)).number() });
     }
@@ -252,12 +252,12 @@ pub const Calc = struct {
     fn typeName(c: *Calc, t: TypeId, b: []u8) []const u8 {
         return switch (c.r.get(t).?.type) {
             .function => |s| blk: {
-                const sig = c.r.get(s).?.type.signature;
+                const sig = c.r.get(s).?.type.@"fn";
                 var w: std.Io.Writer = .fixed(b);
                 w.writeAll("fn (") catch {};
                 var nb: [32]u8 = undefined;
-                for (sig.params, 0..) |p, i| w.print("{s}{s}", .{ if (i > 0) ", " else "", c.r.qualifiedName(p, &nb) }) catch {};
-                w.print(") {s}", .{c.r.qualifiedName(sig.ret, &nb)}) catch {};
+                for (sig.param_types, 0..) |p, i| w.print("{s}{s}", .{ if (i > 0) ", " else "", c.r.qualifiedName(p, &nb) }) catch {};
+                w.print(") {s}", .{c.r.qualifiedName(sig.return_type, &nb)}) catch {};
                 break :blk w.buffered();
             },
             else => c.r.qualifiedName(t, b),
@@ -269,7 +269,7 @@ const ints = .{ u8, u16, u32, u64, i8, i16, i32, i64 };
 /// `v` as a value of type `t` (a float, a whole number, or a bool).
 fn toBytes(r: *const Registry, t: TypeId, v: f64, buf: *[16]u8) !void {
     switch (r.get(t).?.type) {
-        .float => |bits| switch (bits) {
+        .float => |fl| switch (fl.bits) {
             32 => std.mem.bytesAsValue(f32, buf).* = @floatCast(v),
             64 => std.mem.bytesAsValue(f64, buf).* = v,
             else => return error.UnsupportedType,
@@ -293,7 +293,7 @@ fn toBytes(r: *const Registry, t: TypeId, v: f64, buf: *[16]u8) !void {
 /// A value of type `t` as a number.
 fn fromBytes(r: *const Registry, t: TypeId, buf: *const [16]u8) !f64 {
     switch (r.get(t).?.type) {
-        .float => |bits| return switch (bits) {
+        .float => |fl| return switch (fl.bits) {
             32 => std.mem.bytesAsValue(f32, buf).*,
             64 => std.mem.bytesAsValue(f64, buf).*,
             else => error.UnsupportedType,

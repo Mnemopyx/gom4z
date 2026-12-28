@@ -3323,8 +3323,8 @@ const LinkDef = struct {
         d.length_t = try f.r.valueType(al, Length);
         d.f64_t = try f.r.valueType(al, f64);
         d.link = try f.r.define(al, &.{ .name = "Link", .kind = .{ .class = .{ .fields = &.{
-            .{ .name = "reach", .type = .of(Length), .default = &reach },
-            .{ .name = "rim", .type = .of(Length), .default = &rim },
+            .{ .name = "reach", .type = .of(Length), .default_value_ptr = &reach },
+            .{ .name = "rim", .type = .of(Length), .default_value_ptr = &rim },
             .{ .name = "end", .type = .of(f64) },
             .{ .name = "note", .type = .of(f64) },
         } } } });

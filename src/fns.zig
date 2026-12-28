@@ -6,7 +6,7 @@
 //! calculator calling `std.math`, `examples/calc`).
 //!
 //! - **Function types are types.** A Zig `fn` type goes into the table as
-//!   a `.signature` (its parameters, its result, whether it may fail); a
+//!   a `.@"fn"` (its parameters, its result, whether it may fail); a
 //!   function as a value, `Fn(F)`, is a `.function` of that signature: a
 //!   thunk and its context, two pointers. Its hash is the signature's
 //!   shape (`serial.shapeHash`): code compiled elsewhere computes the same.
@@ -55,7 +55,7 @@ pub const Function = struct {
     name: []const u8,
     /// Where its name is: a namespace or class (`.none`: the root).
     scope: TypeId,
-    /// Its type (a `.signature`).
+    /// Its type (a `.@"fn"`).
     type: TypeId,
     /// Its signature's shape: callers compiled elsewhere check it.
     hash: u64,
@@ -65,7 +65,7 @@ pub const Function = struct {
     receiver: TypeId = .none,
 
     pub fn signature(f: *const Function, r: *const Registry) model.Signature {
-        return r.get(f.type).?.type.signature;
+        return r.get(f.type).?.type.@"fn";
     }
 };
 
@@ -177,7 +177,7 @@ pub const Functions = struct {
     /// Adds a function made at run time: signature `sig`
     /// (`Registry.signature`), called through `thunk` with `ctx`.
     pub fn define(fs: *Functions, r: *const Registry, al: Allocator, scope: TypeId, name: []const u8, sig: TypeId, thunk: Thunk, ctx: ?*anyopaque) !*const Function {
-        if (r.get(sig).?.type != .signature) return error.NotASignature;
+        if (r.get(sig).?.type != .@"fn") return error.NotASignature;
         try fs.list.append(al, .{ .name = name, .scope = scope, .type = sig, .hash = serial.shapeHash(r, sig), .thunk = thunk, .ctx = ctx });
         return &fs.list.items[fs.list.items.len - 1];
     }
@@ -204,8 +204,8 @@ pub const Functions = struct {
     /// signature).
     pub fn call(r: *const Registry, f: *const Function, arg_types: []const TypeId, args: []const *const anyopaque, ret: *anyopaque) anyerror!void {
         const sig = f.signature(r);
-        if (args.len != sig.params.len or arg_types.len != sig.params.len) return error.WrongArgumentCount;
-        for (arg_types, sig.params) |a, p| if (a != p) return error.WrongArgumentType;
+        if (args.len != sig.param_types.len or arg_types.len != sig.param_types.len) return error.WrongArgumentCount;
+        for (arg_types, sig.param_types) |a, p| if (a != p) return error.WrongArgumentType;
         return f.thunk(f.ctx, args, ret);
     }
 
@@ -215,8 +215,8 @@ pub const Functions = struct {
         if (f.receiver == .none) return error.NotAMethod;
         const part = r.part(obj, f.receiver) orelse return error.WrongReceiver;
         const sig = f.signature(r);
-        if (args.len + 1 != sig.params.len or arg_types.len != args.len) return error.WrongArgumentCount;
-        for (arg_types, sig.params[1..]) |a, p| if (a != p) return error.WrongArgumentType;
+        if (args.len + 1 != sig.param_types.len or arg_types.len != args.len) return error.WrongArgumentCount;
+        for (arg_types, sig.param_types[1..]) |a, p| if (a != p) return error.WrongArgumentType;
         var all: [16]*const anyopaque = undefined;
         if (args.len + 1 > all.len) return error.WrongArgumentCount;
         const self: *const anyopaque = @ptrCast(part.ptr);
@@ -442,7 +442,7 @@ pub fn callInterface(r: *const Registry, obj: Obj, i: TypeId, name: []const u8, 
     const m = r.getImplementation(obj.type, i) orelse return error.WrongReceiver;
     const want = r.get(i).?.type.interface;
     const k = want.indexOf(name) orelse return error.MissingFunction;
-    const params = want.functions[k].signature.params;
+    const params = want.functions[k].signature.param_types;
     if (args.len != params.len or arg_types.len != args.len) return error.WrongArgumentCount;
     for (arg_types, params) |a, p| if (a != p) return error.WrongArgumentType;
     var all: [16]*const anyopaque = undefined;
@@ -481,8 +481,8 @@ test "functions exposed from a tagged namespace, called through their thunks" {
     const f64_t = try r.zigType(al, f64);
     const sqrt = fs.find(ns, "sqrt").?;
     // Its type is a signature in the table.
-    try std.testing.expectEqualSlices(TypeId, &.{f64_t}, sqrt.signature(&r).params);
-    try std.testing.expectEqual(f64_t, sqrt.signature(&r).ret);
+    try std.testing.expectEqualSlices(TypeId, &.{f64_t}, sqrt.signature(&r).param_types);
+    try std.testing.expectEqual(f64_t, sqrt.signature(&r).return_type);
     var x: f64 = 2;
     var out: f64 = 0;
     try Functions.call(&r, sqrt, &.{f64_t}, &.{&x}, &out);
@@ -496,7 +496,7 @@ test "functions exposed from a tagged namespace, called through their thunks" {
     try std.testing.expectError(error.WrongArgumentType, Functions.call(&r, sqrt, &.{i64_t}, &.{&x}, &out));
     // Errors come back as errors.
     const div = fs.find(ns, "div").?;
-    try std.testing.expect(div.signature(&r).fallible and div.signature(&r).ret == i64_t);
+    try std.testing.expect(div.signature(&r).fallible and div.signature(&r).return_type == i64_t);
     var a: i64 = 7;
     var b: i64 = 2;
     var q: i64 = 0;
@@ -506,7 +506,7 @@ test "functions exposed from a tagged namespace, called through their thunks" {
     try std.testing.expectEqual(f64_t, pi.type);
     try std.testing.expectEqual(std.math.pi, @as(*const f64, @ptrCast(@alignCast(pi.ptr))).*);
     // A signature made at run time hashes as the Zig one does.
-    const made = try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{.{ .id = f64_t }}, .ret = .{ .id = f64_t } } } });
+    const made = try r.define(al, &.{ .kind = .{ .@"fn" = .{ .param_types = &.{.{ .id = f64_t }}, .return_type = .{ .id = f64_t } } } });
     try std.testing.expectEqual(sqrt.hash, serial.shapeHash(&r, made));
     // Typed from Zig: bound after the hashes are compared.
     const F = Fn(fn (f64) f64);
@@ -643,8 +643,8 @@ test "interfaces: a class made at run time, of a Zig interface and of one of its
     defer fs.deinit(al);
     const ns = try r.define(al, &.{ .name = "script", .kind = .namespace });
     const obj_t: model.TypeDef.Use = .of(Obj);
-    const gives = try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{obj_t}, .ret = .of(f64) } } });
-    const takes = try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{ obj_t, .of(f64) }, .ret = .of(void) } } });
+    const gives = try r.define(al, &.{ .kind = .{ .@"fn" = .{ .param_types = &.{obj_t}, .return_type = .of(f64) } } });
+    const takes = try r.define(al, &.{ .kind = .{ .@"fn" = .{ .param_types = &.{ obj_t, .of(f64) }, .return_type = .of(void) } } });
     var fixed: f64 = 7;
     const area = (try fs.define(&r, al, ns, "area", gives, Script.area, &fixed)).*;
     const scale = (try fs.define(&r, al, ns, "scale", takes, Script.scale, &fixed)).*;
@@ -707,8 +707,8 @@ test "a function value held in a struct field is a typed .function in the table"
     const ft = r.get(part.fields[0].type).?;
     try std.testing.expect(ft.type == .function);
     try std.testing.expectEqual(@as(u32, 2 * @sizeOf(usize)), ft.size);
-    const sig = r.get(ft.type.function).?.type.signature;
-    try std.testing.expectEqual(1, sig.params.len);
+    const sig = r.get(ft.type.function).?.type.@"fn";
+    try std.testing.expectEqual(1, sig.param_types.len);
     // Not saved: a function value means nothing in another process.
     try std.testing.expect(!serial.writable(&r, part.fields[0].type));
 }
