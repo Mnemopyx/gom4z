@@ -9,8 +9,8 @@
 //! var b: gom.Builder = .init(al);
 //! defer b.deinit();
 //! const gear = b.addClass("Gear", .of(Part));
-//! gear.addField(gom.makeField("teeth", u32).setDefault(12));
-//! gear.addField(gom.makeField("next", b.addRef(gear.type)));
+//! gear.addField(gom.makeField("teeth", u32, .{ .default = 12 }));
+//! gear.addField(gom.makeField("next", b.addRef(gear.type), .{}));
 //! try b.finalize(&r);
 //! const t = b.getId(gear);
 //! ```
@@ -48,84 +48,54 @@ pub const Group = struct {
     }
 };
 
-/// Begins a field, for `Builder.Type.addField`. `of` is a Zig type, one
-/// being built (`fit.type`), one the table has (its `TypeId`), or a
-/// definition (`&bin`):
+/// A field, for `Builder.Type.addField`. `of` is a Zig type, one being built
+/// (`fit.type`), one the table has (its `TypeId`), or a definition (`&bin`):
 ///
 /// ```zig
-/// gear.addField(makeField("teeth", u32).setDefault(12).setOldName("count"));
-/// gear.addField(makeField("fit", fit.type));
-/// gear.addField(makeField("bore", t).setDefault(&bytes));
+/// gear.addField(makeField("teeth", u32, .{ .default = 12, .was = "count" }));
+/// gear.addField(makeField("fit", fit.type, .{}));
+/// gear.addField(makeField("bore", t, .{ .default = &bytes }));
 /// ```
-pub fn makeField(name: []const u8, of: anytype) FieldBuilder(if (@TypeOf(of) == type) of else void) {
-    return .{ .info = .{ .name = name, .type = switch (@TypeOf(of)) {
+pub fn makeField(name: []const u8, of: anytype, options: FieldOptions(if (@TypeOf(of) == type) of else null)) FieldInfo(if (@TypeOf(of) == type) of else null) {
+    return .{ .name = name, .type = switch (@TypeOf(of)) {
         type => .of(of),
         TypeId => .{ .id = of },
         *const TypeDef => .{ .def = of },
         else => of,
-    } } };
+    }, .options = options };
 }
 
-/// A field being put together: each step gives it back with one thing more
-/// said. `T` is its Zig type, `void` if it is known by its `Use` alone.
-pub fn FieldBuilder(comptime T: type) type {
+/// What a field may be given besides its name and type; the notes
+/// among them are named as in a Zig class's `_fields`. `T` is its Zig type,
+/// null where the program knows it by its `Use`, `TypeId` or definition alone.
+pub fn FieldOptions(comptime T: ?type) type {
     return struct {
-        const Self = @This();
-        pub const Value = T;
-        info: Field,
-        default: ?T = null,
-
-        /// What it starts as: a `T`, or, for a type known by its `Use`, a
-        /// pointer to a value of it, which must last until `finalize`.
-        pub fn setDefault(f: Self, v: if (T == void) *const anyopaque else T) Self {
-            var x = f;
-            if (T == void) x.info.default = v else x.default = v;
-            return x;
-        }
+        /// What it starts as (else what its type does, or zeros, so an
+        /// optional starts null): a `T`, or, with no Zig type, a pointer to a value of
+        /// it, which must last until `finalize`.
+        default: ?(T orelse *const anyopaque) = null,
         /// Its place in the struct (else after the field before it).
-        pub fn setOffset(f: Self, bytes: u32) Self {
-            var x = f;
-            x.info.offset = bytes;
-            return x;
-        }
-        pub fn setAlignment(f: Self, bytes: u32) Self {
-            var x = f;
-            x.info.alignment = bytes;
-            return x;
-        }
+        offset: ?u32 = null,
+        /// In bytes (else its type's).
+        alignment: ?u32 = null,
         /// Never saved: made again on reading.
-        pub fn setUnsaved(f: Self) Self {
-            var x = f;
-            x.info.notes.unsaved = true;
-            return x;
-        }
+        unsaved: bool = false,
+        /// It is the ID of an object of this class.
+        id_of: Use = .none,
+        /// It is a place in the owner's list of these.
+        index_of: Use = .none,
         /// The name it had in older files.
-        pub fn setOldName(f: Self, name: []const u8) Self {
-            var x = f;
-            x.info.notes.was = name;
-            return x;
-        }
-        /// It is the ID of an object of `class`.
-        pub fn setIdOf(f: Self, class: Use) Self {
-            var x = f;
-            x.info.notes.id_of = class;
-            return x;
-        }
-        /// It is a place in the owner's list of `of`.
-        pub fn setIndexOf(f: Self, of: Use) Self {
-            var x = f;
-            x.info.notes.index_of = of;
-            return x;
-        }
+        was: []const u8 = "",
+    };
+}
 
-        /// The field as said so far.
-        pub fn getInfo(f: *const Self) Field {
-            var x = f.info;
-            if (T != void) if (f.default) |*v| {
-                x.default = v;
-            };
-            return x;
-        }
+/// A field as `makeField` gives it.
+pub fn FieldInfo(comptime T: ?type) type {
+    return struct {
+        const Value = T;
+        name: []const u8,
+        type: Use,
+        options: FieldOptions(T),
     };
 }
 
@@ -161,16 +131,19 @@ pub const Builder = struct {
             return t.b.types[t.type.in];
         }
 
-        /// The next field of a struct, a union or a class, from its own
-        /// builder (`makeField`).
+        /// The next field of a struct, a union or a class (`makeField`).
         pub fn addField(t: Type, field: anytype) void {
             const b = t.b;
-            var f: Field = field.getInfo();
-            f.name = b.copyText(f.name);
-            f.notes.was = b.copyText(f.notes.was);
-            if (@TypeOf(field).Value != void) if (field.default) |v| {
-                f.default = b.keep(@TypeOf(field).Value, v);
-            };
+            const o = field.options;
+            var f: Field = .{ .name = b.copyText(field.name), .type = field.type, .notes = .{
+                .unsaved = o.unsaved,
+                .id_of = o.id_of,
+                .index_of = o.index_of,
+                .was = b.copyText(o.was),
+            } };
+            if (o.offset) |n| f.offset = n;
+            if (o.alignment) |n| f.alignment = n;
+            if (o.default) |v| f.default = if (@TypeOf(field).Value) |T| b.keep(T, v) else v;
             var d = t.getDef();
             switch (d.kind) {
                 inline .@"struct", .@"union", .class => |*k| k.fields = b.push(Field, k.fields, f),
@@ -411,21 +384,21 @@ fn build(b: *Builder) struct { gear: Builder.Type, train: Builder.Type, fit: Bui
     fit.addCase("loose");
     fit.addCase("tight");
     const flags = b.addPackedStruct("Flags");
-    flags.addField(makeField("on", bool));
-    flags.addField(makeField("fit", fit.type));
+    flags.addField(makeField("on", bool, .{}));
+    flags.addField(makeField("fit", fit.type, .{}));
     const drive = b.addTaggedUnion("Drive");
-    drive.addField(makeField("by_hand", void));
-    drive.addField(makeField("motor", f64));
+    drive.addField(makeField("by_hand", void, .{}));
+    drive.addField(makeField("motor", f64, .{}));
     const names = b.addNamespace("gears");
     const gear = b.addClass("Gear", .of(Part));
     gear.setScope(names);
-    gear.addField(makeField("teeth", u32).setDefault(12));
-    gear.addField(makeField("flags", flags.type));
-    gear.addField(makeField("drive", drive.type));
-    gear.addField(makeField("next", b.addRef(gear.type)));
+    gear.addField(makeField("teeth", u32, .{ .default = 12 }));
+    gear.addField(makeField("flags", flags.type, .{}));
+    gear.addField(makeField("drive", drive.type, .{}));
+    gear.addField(makeField("next", b.addRef(gear.type), .{}));
     const train = b.addClass("Train", gear.type);
     train.setScope(names);
-    train.addField(makeField("gears", b.addSlice(b.addRef(gear.type))));
+    train.addField(makeField("gears", b.addSlice(b.addRef(gear.type)), .{}));
     return .{ .gear = gear, .train = train, .fit = fit };
 }
 
@@ -459,8 +432,8 @@ test "a field of a type known by its ID, and all a field can say" {
     defer b.deinit();
     const c = b.addClass("Bored", .none);
     const five: f32 = 5;
-    c.addField(makeField("bore", t).setDefault(&five));
-    c.addField(makeField("cache", u8).setOffset(8).setAlignment(8).setUnsaved().setOldName("memo"));
+    c.addField(makeField("bore", t, .{ .default = &five }));
+    c.addField(makeField("cache", u8, .{ .offset = 8, .alignment = 8, .unsaved = true, .was = "memo" }));
     try b.finalize(&r);
     const fs = r.get(r.get(b.getId(c)).?.type.class.part).?.type.@"struct".fields;
     try testing.expectEqual(@as(f32, 5), @as(*const f32, @ptrCast(@alignCast(fs[0].default.?))).*);
@@ -500,10 +473,10 @@ test "a refused builder says where, and leaves nothing" {
         var b: Builder = .init(al);
         defer b.deinit();
         const good = b.addStruct("Good");
-        good.addField(makeField("a", u8));
+        good.addField(makeField("a", u8, .{}));
         const bad = b.addStruct("Bad");
-        bad.addField(makeField("good", good.type));
-        bad.addField(makeField("me", bad.type));
+        bad.addField(makeField("good", good.type, .{}));
+        bad.addField(makeField("me", bad.type, .{}));
         try testing.expectError(error.BadDefinition, b.finalize(&r));
         try testing.expectEqualStrings("Bad", b.problem.?.type);
         try testing.expectEqualStrings("me", b.problem.?.field);
@@ -513,7 +486,7 @@ test "a refused builder says where, and leaves nothing" {
         var b: Builder = .init(al);
         defer b.deinit();
         const e = b.addEnum("E");
-        e.addField(makeField("x", u8));
+        e.addField(makeField("x", u8, .{}));
         e.addCase("a");
         try testing.expectError(error.BadDefinition, b.finalize(&r));
         try testing.expectEqualStrings("E", b.problem.?.type);
