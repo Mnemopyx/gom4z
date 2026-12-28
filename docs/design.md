@@ -47,7 +47,7 @@ The terms are the standard object-oriented ones, chosen for correctness and not 
 | object (instance) | a value of a class, its type known to whoever holds it (it carries none itself); “object” is the usual noun |
 | extends | a class’s single parent: its **base class**; the class is a **derived class** of it |
 | part | a class’s own fields, laid out after its base class’s part |
-| interface | a named set of operations (design only) |
+| interface | a named set of operations |
 | implements | a class declares, in its `_class` tag, the interfaces it provides |
 
 Conformance is **nominal** (Mnemopyx: “Zig is a nominal sort of language. We aim to reduce unclear behaviors.”). A class implements an interface only by declaring it, never by happening to match its operations.
@@ -96,15 +96,15 @@ A `TypeDef` is plain data, and the only way a type gets into a table. It is the 
 | packed struct | fields; optionally the backing integer | each field’s lowest bit, the backing integer |
 | union | fields | layout, with the hidden tag Zig gives one in safe builds |
 | tagged union | the same, with an enum or `.auto` | the tag; where tag and payload lie |
-| class (inheritance) | parent, own fields, methods (`methods.newMethod`) | its part’s place, ancestors |
-| interface | *(the next step)* | |
+| class (inheritance) | parent, own fields, methods (`methods.newMethod`), the interfaces it implements | its part’s place, ancestors, a table of functions for each interface |
+| interface | named functions with their types; optionally a scope | their signatures, the object left out |
 
 - **Where one comes from.** `TypeDef.of(T)` is Zig type `T`’s, a constant. Any other is written out in source, or filled in by an extension, a script or a file’s type table while the program runs.
 - **Naming other types** (`TypeDef.Use`): `.of(T)`, `.{ .def = &other }`, `.{ .id = t }`, one the table has, or `.{ .in = i }`, one defined together with it (a builder’s). Definitions may name each other in a circle; one that holds itself by value is refused.
 - **Where it goes.** `Static(.{ Space, &bin })` puts it in a constant table (`S.id(&bin)`); `r.define(al, &bin)` in a registry, `r.defineAll` several at once. One reader, `Intern`, does both by the same rules. What `define` is given may go when it returns; refused, it leaves the table as it was.
-- **Refusals** (`error.BadDefinition`, `Duplicate`, `NotAClass`, `NoSuchType`, `TooLarge`) are compile errors for a constant table. A layout given may be larger than the fields need, never smaller.
+- **Refusals** (`error.BadDefinition`, `MissingFunction`, `SignatureMismatch`, `Duplicate`, `NotAClass`, `NoSuchType`, `TooLarge`) are compile errors for a constant table. A layout given may be larger than the fields need, never smaller.
 - **Checked against Zig:** a test puts each layer together by hand and compares it with the Zig type of the same shape. (Zig is free to reorder an ordinary struct’s fields; a definition keeps them in order, as `extern` does.)
-- **Not yet:** vectors, error unions. A packed struct is saved field by field from the bytes each field’s bits lie in, so a last field that runs over into one more byte than its type has would lose bits.
+- **Not yet:** vectors, error unions. A walk or `fieldOf` gives a packed struct’s field as the byte it begins in, not as a value of its own; saving, reading and copying go by its bits (`Registry.Loose`, 28 Dec).
 
 ### The builder (`src/builder.zig`)
 
@@ -126,6 +126,9 @@ const t = b.getId(gear);
 
 - **Steps record** `TypeDef`s that name each other by place. The first problem, memory running out among them, is kept; `finalize` returns it, and `b.problem` names the type and field.
 - **A field is made on its own** (Mnemopyx: “Maybe addField() takes a builder as a param that returns a fieldInfo”, then “I could see newField taking a series of name=value”, “Including the initial name”): `newField(type, options)`. The options (`FieldOptions(T)`) are `name`, which must be given, `default`, `offset`, `alignment`, and the notes by their names in a Zig class’s `_fields`: `unsaved`, `id_of`, `index_of`, `was`. Given a Zig type, the default is a value of it, checked by the compiler; a type known only by its ID or definition takes a pointer to one.
+- **What a type is, is set on its handle:** `setLayout(.@"packed")` and `setBackingInteger` on a struct, `setTagType(.auto)` or `setTagType(.{ .type = fit.type })` on a union, `setTagType(u8)` on an enum. The names are Zig’s own.
+- **An interface** is made the same way: `const shape = b.addInterface("Shape"); shape.addFn(newFn(.{ .name = "scale", .param_types = .{f64}, .return_type = f64 }));` (Mnemopyx: “newFunction becomes newFn. That’s how Zig refers to them in the reflection API.”). A class has it by `disc.addInterface(shape, .{ .scale = scaleBy })`.
+- **Examples** of each kind of type, compiled and run by `zig build test`: [examples/types/main.zig](../examples/types/main.zig).
 - **All or nothing.** One builder’s types are checked, laid out and entered together, so they may refer to each other. Refused or abandoned, they leave the table as it was; entered, they cannot change.
 - **At compile time** the same steps (`var b: Builder = .{};`) end in `b.makeGroup()`, a constant a `Static` table lists; `S.id(parts.get("Gear"))` is a type’s ID. A problem is a compile error: “Loop.me refused: BadDefinition”.
 
@@ -250,14 +253,17 @@ Some things must name an object beyond its address, or beyond the run in which i
 - **As a scope ends:** releasing a stack `Instance` (in a `defer`), or destroying an allocated object, flags every live object still referring to it, at the moment it goes.
 - **Limits:** only the GOM’s own references are checked, not raw pointers. The younger-frame test assumes the stack grows downward, so it is a heuristic.
 
-## Interfaces (design)
+## Interfaces (built 2026-12-28)
 
-*Revised 21 Dec: methods on classes now follow [Methods and dispatch (plan)](#methods-and-dispatch-built-2026-12-21). Interfaces stay for capabilities shared by unrelated classes (transforms, for example), and are built as `_interface` structs, `VTable(I)` and `Dyn(I)` (see Functions).*
+*Methods on classes follow [Methods and dispatch](#methods-and-dispatch-built-2026-12-21). Interfaces are for what unrelated classes have in common (transforms, for example).*
 
-An interface is a named set of operations, and a class declares the interfaces it implements in its tag: `pub const _class = .{ .extends = Canvas, .implements = .{ Drawable } };`. Conformance is nominal: matching names never make a class implement an interface.
+An interface is a type in the table: named functions, each with its signature, the object it is called on left out. In Zig it is a struct tagged `pub const _interface = .{};` declaring `fn (Obj, …)` types; at run time, `Builder.addInterface`. A class says which it implements: `pub const _class = .{ .extends = Canvas, .implements = .{ Drawable } };`, or `addInterface` on its handle. Conformance is nominal: matching names never make a class implement an interface.
 
-- **Queries:** the GOM answers two questions, “is this object of class C?” (`isA`) and “does its class implement interface I?”.
-- **Dispatch:** each class implementing an interface gets a table of that interface’s operations, built at compile time for Zig classes and at definition for run-time ones.
+- **Checked once,** when the class enters the table: every function must be there (`MissingFunction`) with the interface’s signature (`SignatureMismatch`). For Zig classes both are compile errors. A call checks nothing.
+- **Inherited.** A class has the interfaces of the class it extends. It replaces functions by saying it implements the interface again; those it leaves out stay its parent’s.
+- **Queries:** `isA(t, C)` and `implements(t, I)`.
+- **Calls:** `Dyn(I).of(&r, obj)` is null or an object with its functions, called as `d.call(.area, .{})`. An interface Zig doesn’t know is called by name: `fns.callInterface`. A class of the program’s own and one made at run time are called alike.
+- **First use:** the filters of [links between scopes](#links-between-scopes-built-2026-12-26), with a second interface, `Statistics`, for those that count.
 - **Users:** systems that act on objects, such as a program’s commands, are users of the GOM, not part of it. Graven’s actions, for example, apply to whatever selection fits the classes and interfaces they declare.
 
 ## Extensions and scripting (design)
@@ -621,9 +627,9 @@ Calling statically compiled code from code made at run time, and back (Mnemopyx:
 - **Calling.** `Functions.call` checks the argument types against the signature, then calls the thunk. `Fn(F).bind` checks a function's hash against `F`'s and gives a typed `call(.{…})`.
 - **Methods.** A function taking `*C` or `*const C` first (`C` a class) records `C` as its receiver; `Functions.callMethod(obj, …)` checks the object is a `C` (or extends it) and passes its `C` part.
 - **Functions made at run time.** `Functions.define(scope, name, sig, thunk, ctx)`: a script's function, its closure in the context. Zig code takes it as an `Fn(F)` once the hashes agree.
-- **Interfaces.** A struct tagged `pub const _interface = .{};` declaring `fn` types that take the receiver first as an `Obj` (`pub const area = fn (Obj) f64;`). `VTable(I)` holds one `Fn` per function; `Dyn(I)` is an object and its vtable, called as `d.call("area", .{})`. `vtableOf(I, C)` fills one from a Zig class at compile time (each function reaching the object's `C` part); `vtableFrom(I, functions, scope)` fills one from functions found by name, each hash-checked.
+- **Interfaces** are types in the table: see [Interfaces](#interfaces-built-2026-12-28).
 - **The calculator** (`examples/calc`, `zig build calc`): `math.zig` is its whole Zig side (std.math exposed, plus `integrate`, `root` and `slope` taking `Fn(fn (f64) f64)`). At the prompt, `x = …` assigns a local and `f(x) = x^2 + 1` defines a function (a run-time signature, a thunk evaluating the body with its parameters bound); either kind is handed to `integrate`, which calls back through the thunk.
-- Not yet: functions in files (they are never saved), Wasm thunks (the same `Thunk` shape over WAMR calls), interfaces in the type table as a kind of their own (they are Zig types and vtables today), more than 3 parameters in `at` and interface adapters.
+- Not yet: functions in files (they are never saved), Wasm thunks (the same `Thunk` shape over WAMR calls), more than 3 parameters in `at`.
 
 ## References by place and anonymous type names (built 2026-12-21)
 
@@ -746,13 +752,14 @@ gom4z is its own repository, github.com/Mnemopyx/gom4z (MIT), and work happens o
 | Debugging reactive state | e7d828a |
 | Methods: operations on a base, same-named methods, dispatch by class; constant-time `isA` | 3c8324c (first use: zparades composites, `validate` / `placement` / `build`, zparades bea043e) |
 | The table a constant; `TypeDef`, one way to put types together, and its builder | 28 Dec |
+| Interfaces as types, said by classes and checked once; packed structs saved by their bits | 28 Dec |
 
 **Planned (not built):**
 
 - Direction (Mnemopyx, 21 Dec): eventually zparades leans into the GOM, with its OCCT Zig API built on classes and reactivity. For now, gom4z work serves Graven's march to 1.0.
 - Typed reactive access (`c.get(self, .level)`) and no allocation per recompute.
 - Wasm thunks and trampolines, handle tables, per-class field imports, and imports checked for scope and type hash at instantiation.
-- Next: interfaces in the type table as a kind of their own, and classes declaring those they implement (the last layer of `TypeDef`).
+- Interfaces in files’ own type descriptions, for classes a reader lacks.
 - Functions and interfaces saved in files.
 - A scripting language's bindings.
 - A collector.

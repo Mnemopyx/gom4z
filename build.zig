@@ -38,4 +38,14 @@ pub fn build(b: *std.Build) void {
     run_calc.stdio = .inherit;
     b.step("calc", "Run the calculator example (a REPL)").dependOn(&run_calc.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .filters = filters, .root_module = calc_mod })).step);
+
+    // Every kind of type put together with the builder (examples/types):
+    // tests only.
+    const types_mod = b.createModule(.{
+        .root_source_file = b.path("examples/types/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "gom4z", .module = mod }},
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .filters = filters, .root_module = types_mod })).step);
 }

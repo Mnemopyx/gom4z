@@ -5,10 +5,10 @@ The Graven Object Model (GOM) is an opt-in run-time type system for Zig, with si
 - **One type table.** Every type the system knows has an `Info` at its `TypeId`: primitives, enums, structs, unions, optionals, arrays, pointers and slices, typed references and classes. Size and alignment are recorded per type, never per instance.
 - **Classes, single inheritance.** A class is a Zig struct (its *part*) and, optionally, the class it extends. An object is one block: each class's part from the root down, each laid out exactly as the compiler lays out its Zig struct, and no header. Objects carry no type: whoever holds one knows it (a typed sequence, a union's tag, or a fat reference `Ref(C)`: the address and the exact type).
 - **Opt-in from Zig.** A struct joins by declaring `pub const _class = .{ .name = "Canvas", .extends = Space };`. Everything else stays plain Zig and pays nothing.
-- **One way to put types together.** A `Builder` records types step by step, the opposite of `@typeInfo` (enums, structs, packed structs, unions, tagged unions, classes extending Zig ones), and `finalize` enters all of them or none; at compile time the same steps make a constant for a `Static` table. Underneath is plain data, a `TypeDef`.
+- **One way to put types together.** A `Builder` records types step by step, the opposite of `@typeInfo` (enums, structs, packed structs, unions, tagged unions, classes extending Zig ones, interfaces), and `finalize` enters all of them or none; at compile time the same steps make a constant for a `Static` table. Underneath is plain data, a `TypeDef`.
 - **References and walks.** `Ref(C)` is a typed reference; each type knows whether it holds references, so `walk` and `eachRef` skip what cannot.
 
-The design, including what is planned (interfaces, extensions and scripting, the identity layer), is in [docs/design.md](docs/design.md).
+The design, including what is planned (extensions and scripting), is in [docs/design.md](docs/design.md).
 
 ## Use
 
@@ -38,9 +38,11 @@ The history up to the move comes from Graven's `lib/core/typed` (Graven `ui-dev`
 
 ## Example: a calculator calling std.math at run time
 
+`examples/types/main.zig` puts together one of each kind of type with the builder, each in a test.
+
 `examples/calc` is a REPL (`zig build calc`) that knows no function at compile time. `examples/calc/math.zig` is its whole Zig side: a namespace tagged `pub const _fns = .all;` holding one-liners over `std.math` (generic ones instantiated with `fns.at(std.math.sqrt, .{f64})`) and constants. `Functions.expose` reflects over it at compile time, puts each signature in the type table and generates a thunk per function with one uniform signature; the REPL looks names up at run time, converts its numbers to each parameter's type as the table says (a float, a whole number, a bool), and calls through the thunk. Errors a function returns come back as errors.
 
-Functions typed at the prompt are functions too: `f(x) = x^2 + 1` makes a signature in the type table at run time and a thunk with a context, and Zig functions taking a function (`integrate(f: Fn(fn (f64) f64), a, b)`) are handed either kind, the signatures compared by hash. Methods (a class's functions, the receiver an object checked by class) and interfaces (`VTable(I)`, `Dyn(I)`, filled by a Zig class at compile time or by functions made at run time) are in `src/fns.zig`.
+Functions typed at the prompt are functions too: `f(x) = x^2 + 1` makes a signature in the type table at run time and a thunk with a context, and Zig functions taking a function (`integrate(f: Fn(fn (f64) f64), a, b)`) are handed either kind, the signatures compared by hash. Methods (a class's functions, the receiver an object checked by class) and interfaces (types in the table, implemented by Zig classes and by classes made at run time, called through `Dyn(I)`) are in `src/fns.zig`.
 
 ```
 > r = 3
