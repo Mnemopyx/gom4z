@@ -42,6 +42,7 @@
 const std = @import("std");
 const model = @import("model.zig");
 const Registry = model.Registry;
+const TypeDef = model.TypeDef;
 const Obj = model.Obj;
 const TypeId = model.TypeId;
 const Allocator = std.mem.Allocator;
@@ -179,19 +180,20 @@ fn thunkOf(comptime C: type, comptime G: type) G.Ptr {
     }.call;
 }
 
-/// Enters, for Zig class `C` (just placed as `t`), each operation its
-/// chain lists that `C` itself implements. `Registry.class` calls it.
-pub fn enterOwn(r: *Registry, al: Allocator, comptime C: type, t: TypeId) Allocator.Error!void {
-    inline for (comptime chainOf(C)) |A| {
-        if (comptime !@hasField(@TypeOf(A._class), "generics")) continue;
-        inline for (A._class.generics) |gname| {
-            if (comptime implements(C, gname)) {
+/// What class `C` implements of the operations its chain lists: entered
+/// with it in the type table.
+pub fn ownOf(comptime C: type) []const TypeDef.Method {
+    var out: []const TypeDef.Method = &.{};
+    for (chainOf(C)) |A| {
+        if (!@hasField(@TypeOf(A._class), "generics")) continue;
+        for (A._class.generics) |gname| {
+            if (implements(C, gname)) {
                 const G = Generic(A, gname);
-                const base_id = if (A == C) t else r.idOf(A).?;
-                try r.methods.put(al, .{ .type = t, .op = .{ .base = base_id, .name = nameHash(gname) } }, @ptrCast(thunkOf(C, G)));
+                out = out ++ &[_]TypeDef.Method{.{ .base = .of(A), .name = nameHash(gname), .impl = @ptrCast(thunkOf(C, G)) }};
             }
         }
     }
+    return out;
 }
 
 /// The implementation of operation `G` for class `t`: its own, else the
@@ -201,7 +203,7 @@ pub fn find(r: *const Registry, t: TypeId, comptime G: type) ?G.Ptr {
     const op: Op = .{ .base = base_id, .name = nameHash(G.op_name) };
     var at = t;
     while (at != .none) {
-        if (r.methods.get(.{ .type = at, .op = op })) |f| return @ptrCast(@alignCast(f));
+        if (r.method(.{ .type = at, .op = op })) |f| return @ptrCast(@alignCast(f));
         const inf = r.get(at) orelse return null;
         at = switch (inf.type) {
             .class => |c| c.parent,
@@ -227,6 +229,13 @@ pub fn callOn(r: *const Registry, obj: Obj, comptime B: type, comptime name: @En
     if (!r.isA(obj.type, b)) return error.NotApplicable;
     const f = find(r, obj.type, G) orelse return error.NoMethod;
     return f(obj, args);
+}
+
+/// Operation `name` of `B` implemented by `f`, which takes the whole
+/// object: one of a definition's methods (`TypeDef.Class.methods`).
+pub fn makeMethod(comptime B: type, comptime name: @EnumLiteral(), comptime f: Generic(baseOrError(B, @tagName(name)), @tagName(name)).Ptr) TypeDef.Method {
+    const D = comptime baseOrError(B, @tagName(name));
+    return .{ .base = .of(D), .name = nameHash(@tagName(name)), .impl = @ptrCast(f) };
 }
 
 /// A class defined at run time (or any class) implements operation
@@ -391,8 +400,7 @@ test "a class defined at run time implements an operation" {
     var r: Registry = .{};
     defer r.deinit(al);
     const shape_t = try r.class(al, Shape);
-    const f64_t = try r.zigType(al, f64);
-    const circle_t = try r.defineClass(al, "Circle", .none, shape_t, &.{.{ .name = "radius", .type = f64_t, .offset = 0 }}, 8, .@"8");
+    const circle_t = try r.define(al, &.{ .name = "Circle", .kind = .{ .class = .{ .parent = .{ .id = shape_t }, .fields = &.{.{ .name = "radius", .type = .of(f64) }} } } });
     try testing.expect(!respondsTo(&r, circle_t, Shape, .area));
     try implement(&r, al, circle_t, Shape, .area, &CircleArea.area);
     CircleArea.reg = &r;

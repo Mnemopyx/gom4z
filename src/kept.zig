@@ -451,7 +451,7 @@ const Set = struct {
 
     fn init(s: *Set, comptime S: type) !void {
         s.* = .{ .arena = .init(testing.allocator) };
-        try S.register(&s.r, testing.allocator);
+        try S.register(&s.r);
     }
     fn deinit(s: *Set) void {
         s.r.deinit(testing.allocator);

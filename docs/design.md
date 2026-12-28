@@ -67,28 +67,75 @@ A `Registry` (the type table) holds one `Info` per `TypeId`; a `TypeId` is an in
 | int | signedness, bits |
 | float | bits |
 | enum | tag type, names and values |
-| struct | fields |
-| union | tag type (none: untagged), fields, and comptime-made functions reaching the active field |
+| struct | fields; layout (auto, extern, packed); a packed struct’s backing integer |
+| union | tag type (none: untagged), layout, fields, and comptime-made functions reaching the active field |
 | optional | child type, and a function reaching the payload |
 | array | child type, length |
 | pointer | child type, size (one, many, slice), const |
-| ref | the class a typed reference (`Ref(C)`) points to: `C` or a class derived from it |
+| ref | the class a typed reference (`Ref(C)`) points to: `C` or a class derived from it; none: any |
 | class | base class, depth, its part’s struct type, the part’s offset |
 | namespace | nothing: a scope for names (an extension’s) |
 | opaque | size only (a function pointer, an opaque type) |
 | signature | a function's type: parameter types, result type, whether it may fail (see Functions) |
 | function | a function as a value (`Fn(F)`): a thunk and its context, of the signature named |
 
-**Fields** record a name, a type, an offset (from `@offsetOf`), an explicit alignment, a default value and notes. Notes record what the type alone can’t say: `unsaved` (never saved, rebuilt on reading; a raw pointer or a function is noted so without a tag, since a file can hold neither: Mnemopyx, 2026-12-26), `id_of` (a stable ID naming an object of some class; the identity layer's, under References), `index_of` (an int naming a place in a list of values) and `was` (the name the field had in older files).
+**Fields** record a name, a type, an offset (from `@offsetOf`), an explicit alignment, a default value, its lowest bit (in a packed struct) and notes. Notes record what the type alone can’t say: `unsaved` (never saved, rebuilt on reading; a raw pointer or a function is noted so without a tag, since a file can hold neither: Mnemopyx, 2026-12-26), `id_of` (a stable ID naming an object of some class; the identity layer's, under References), `index_of` (an int naming a place in a list of values) and `was` (the name the field had in older files).
+
+## Putting types together: `TypeDef` (built 2026-12-28)
+
+Mnemopyx, 28 Dec: “formalize the type definition API such that it may be used to create both constant and runtime type information”; then: “The comptime reflection API pulls types apart. We need a single API to put types together. Starting at the lowest level of primitive types. Then enum, struct, packed struct, union, tagged union. Then expanding into new areas: inheritance, interface.”
+
+A `TypeDef` is plain data, and the only way a type gets into a table. It is the opposite of `@typeInfo`, with its names, each layer made of the ones above it here:
+
+| Layer | Given | Worked out |
+| --- | --- | --- |
+| void, bool, int, float | bits, signedness | size, alignment |
+| pointer (one, slice, many), optional, array, ref | the type they hold | layout, how null is stored |
+| enum | names; optionally values, tag type | 0, 1, …; the smallest unsigned tag that holds them |
+| struct | fields; optionally offsets, alignments, defaults | offsets (each after the one before), size |
+| packed struct | fields; optionally the backing integer | each field’s lowest bit, the backing integer |
+| union | fields | layout, with the hidden tag Zig gives one in safe builds |
+| tagged union | the same, with an enum or `.auto` | the tag; where tag and payload lie |
+| class (inheritance) | parent, own fields, methods (`methods.makeMethod`) | its part’s place, ancestors |
+| interface | *(the next step)* | |
+
+- **Where one comes from.** `TypeDef.of(T)` is Zig type `T`’s, a constant. Any other is written out in source, or filled in by an extension, a script or a file’s type table while the program runs.
+- **Naming other types** (`TypeDef.Use`): `.of(T)`, `.{ .def = &other }`, `.{ .id = t }`, one the table has, or `.{ .in = i }`, one defined together with it (a builder’s). Definitions may name each other in a circle; one that holds itself by value is refused.
+- **Where it goes.** `Static(.{ Space, &bin })` puts it in a constant table (`S.id(&bin)`); `r.define(al, &bin)` in a registry, `r.defineAll` several at once. One reader, `Intern`, does both by the same rules. What `define` is given may go when it returns; refused, it leaves the table as it was.
+- **Refusals** (`error.BadDefinition`, `Duplicate`, `NotAClass`, `NoSuchType`, `TooLarge`) are compile errors for a constant table. A layout given may be larger than the fields need, never smaller.
+- **Checked against Zig:** a test puts each layer together by hand and compares it with the Zig type of the same shape. (Zig is free to reorder an ordinary struct’s fields; a definition keeps them in order, as `extern` does.)
+- **Not yet:** vectors, error unions. A packed struct is saved field by field from the bytes each field’s bits lie in, so a last field that runs over into one more byte than its type has would lose bits.
+
+### The builder (`src/builder.zig`)
+
+Mnemopyx, 28 Dec: “Builder interface. Each type built and finalized in transactional style.” And, of `try` on each step: “What’s going to fail there?” So only the end can fail. “fn start with verbs. addField() is clearer than field().”
+
+```zig
+var b: gom.Builder = .init(al);
+defer b.deinit();
+const fit = b.addEnum("Fit");
+fit.addCase("loose");
+fit.addCase("tight");
+const gear = b.addClass("Gear", .of(Part));
+gear.addFieldWithDefault("teeth", u32, 12);
+gear.addField("fit", fit.type);
+gear.addField("next", b.addRef(gear.type));
+try b.finalize(&r);
+const t = b.getId(gear);
+```
+
+- **Steps record** `TypeDef`s that name each other by place. The first problem, memory running out among them, is kept; `finalize` returns it, and `b.problem` names the type and field.
+- **All or nothing.** One builder’s types are checked, laid out and entered together, so they may refer to each other. Refused or abandoned, they leave the table as it was; entered, they cannot change.
+- **At compile time** the same steps (`var b: Builder = .{};`) end in `b.makeGroup()`, a constant a `Static` table lists; `S.id(parts.get("Gear"))` is a type’s ID. A problem is a compile error: “Loop.me refused: BadDefinition”.
 
 ## Layout: run-time sizeOf, checked against Zig
 
 Mnemopyx, 19 Dec: “With Zig `@sizeOf` a builtin, we can have a runtime `sizeOf()` and compare the two for native Zig types.” Built in gom4z 6066bb2.
 
-- **The rules** (`src/layout.zig`). A type’s size and alignment are worked out from what it is made of, the way the Zig compiler lays it out. This covers integers, floats, enums, arrays (sentinels included), pointers and slices, optionals (a pointer or slice uses the null address; anything else gets a flag byte), structs from their field offsets, tagged unions (the tag goes before the payload when it is at least as aligned, after it otherwise), and classes (each part at its own alignment, no header); a reference is an address and a type ID. Only the target’s constants come from the compiler: pointer size, the alignment of 64-bit and wider integers and floats, and the sizes of `f80` and `f128`.
+- **The rules** (`src/layout.zig`). A type’s size and alignment are worked out from what it is made of, the way the Zig compiler lays it out. This covers integers, floats, enums, arrays (sentinels included), pointers and slices, optionals (a pointer or slice uses the null address; anything else gets a flag byte), structs from their field offsets, packed structs and unions (as the integer of their bits), unions (a tag, or in safe builds the hidden one of an untagged union, goes before the payload when it is at least as aligned, after it otherwise), and classes (each part at its own alignment, no header); a reference is an address and a type ID. Only the target’s constants come from the compiler: pointer size, the alignment of 64-bit and wider integers and floats, and the sizes of `f80` and `f128`.
 - **At compile time.** Every native type the registry takes in passes `layout.check(T)`, which refuses to compile if the rules and `@sizeOf` / `@alignOf` disagree. A new target or a new Zig therefore shows up as a compile error, not as wrong offsets at run time. The checks pass on x86-64, aarch64, 32-bit x86 (where `u64` and `f64` align to 4), 32-bit ARM, RISC-V, PowerPC, Windows and wasm32.
 - **At run time.** `Registry.sizeOf(t)`, `alignOf(t)` and `offsetOf(t, name)` work these out from the type table alone. `offsetOf` on a class counts from the object’s start, including its part’s offset. Types defined at run time have nothing else to go on. Debug builds compare each Zig type and class with `@sizeOf`, `@alignOf` and `layoutOf(C)` as it is taken in, and panic on any difference. `checkLayouts()` compares the whole table and counts the differences. The tests compare `sizeOf`, `alignOf` and `offsetOf` with the builtins for every kind of type.
-- **Where the rules can’t say,** the size the type was given is kept: packed structs and unions (sized in bits), untagged unions in safe builds (they carry a hidden safety tag), opaque types and namespaces.
+- **Where the rules can’t say,** the size the type was given is kept: opaque types.
 
 ## Objects and memory
 
@@ -125,9 +172,10 @@ pub const WorkArea = struct {
 - `class(T)` describes the struct and every type it is made of, at compile time. Repeated types are described once.
 - The `_fields` declaration adds field notes. Both tags begin with an underscore to mark them as the object system’s own, so they never clash with a struct’s own `class` or `fields` (Mnemopyx, 19 Dec).
 - **Build failures:** a base class that isn’t tagged, or an unknown note, fails the build. Planned: a reference to an untagged class, or a cycle in `extends`.
-- **Static type table** (built, gom4z e34bfb5): `const S = Static(.{ Frame, Sketch, … })` lists a program’s tagged classes; it adds every class they extend, base classes first, and gives each a `TypeId` fixed at compile time (0, 1, … in `S.types` order). `S.register(&r, al)` puts them in an empty registry at those IDs; types defined later, at run time or from Zig, get the IDs after them. `S.id(T)` is a compile-time constant. `S.partAs(&r, T, obj)` reaches a part at its compile-time offset after one `isA` (a walk up the chain by index), with no hashing; it works the same on run-time classes extending a static one. `S.create(&r, al, T)` makes one. `Registry.partAs` (no static table) still does one hash lookup.
+- **Static type table** (built; a constant since 2026-12-28): `const S = Static(.{ Frame, Sketch, … })` lists a program’s tagged classes; it adds every class they extend, base classes first, and gives each a `TypeId` fixed at compile time (0, 1, … in `S.types` order). `StaticWith(classes, more)` adds other Zig types after them (a document’s struct, the values a program saves), each with every type it is made of. The table (`S.table`, a `Table`) is made at compile time and read in place: every `Info`, and what finds one by Zig type, by scope and name, and a method by class and operation. Mnemopyx, 28 Dec: “The code generated at comptime should be used to generate data queried at runtime. Then the comptime code becomes unreferenced and discarded.” `S.registry()` is a registry of it with nothing to make; `S.register(&r)` gives it to an empty one. Types defined later, at run time or from Zig, are kept in the registry (`added`) and get the IDs after the table’s. `S.id(T)` and `S.find(T)` (any type in the table, null for one that is not) are compile-time constants. `S.partAs(&r, T, obj)` reaches a part at its compile-time offset after one `isA` (a walk up the chain by index), with no hashing; it works the same on run-time classes extending a static one. `S.create(&r, al, T)` makes one. `Registry.partAs` (no static table) still does one hash lookup.
+- **How a type is taken in.** A Zig type’s definition is a constant (`TypeDef.of`); `Intern` turns definitions into table entries. It runs at compile time for a static table, and the definitions are then not in the program; `Registry.zigType` runs the same code for a type the table lacks, and the program then carries that type’s definition and those of everything it is made of. So name what a program describes in its `StaticWith`. Whether a type can hold a reference is marked once all of a group are in, so a type that contains itself (a node with a list of nodes) is marked rightly.
 
-**At run time.** `defineClass` adds a class (an extension’s) from a field list, a part size and an alignment. It can derive from a Zig class or from another run-time class. A run-time class is listed, walked and saved the same way as a Zig class.
+**At run time.** `Registry.define` adds a class (an extension’s) from a `TypeDef`. It can derive from a Zig class or from another run-time class. A run-time class is listed, walked and saved the same way as a Zig class.
 
 **Scoped names.** Classes and namespaces are named within a scope:
 
@@ -139,7 +187,7 @@ pub const WorkArea = struct {
 
 Base and primitive types may be extensible at compile time, before their layout is fixed. A type that is already compiled can’t be extended in place, because its size is fixed and compiled code depends on it (Mnemopyx, 19 Dec).
 
-- **At run time, only classes are open.** A run-time extension can add a derived class, whose part goes after its base class’s. It can’t change an existing type or part. `defineClass` refuses a base that isn’t a class.
+- **At run time, only classes are open.** A run-time extension can add a derived class, whose part goes after its base class’s. It can’t change an existing type or part. `define` refuses a base that isn’t a class.
 - **At compile time, base value types can be extended too (design, not built):**
   - *Extension points:* a base type the program owns (a point, a length, a colour, an ID) is declared as one, either as a field list or as a primitive.
   - *Extensions:* modules built into the same program add fields to it, each in its own module.
@@ -252,7 +300,7 @@ This is design only; none of it is built. It serves the [purpose](#purpose) abov
 - **Reflection:** every type by name or ID, with its scope, Type, parts, fields, notes, signatures, vtable, interfaces and type hash.
 - **Objects:** walking from any root at a safepoint, reading any field by name, and following references. Where the identity layer is in use, a script can also find an object by its stable ID.
 - **Calls:** a script calls an operation by name. The name is resolved once through the type table to a slot, and the call then uses the same tables as Zig, so it reaches native, Wasm and script implementations alike.
-- **Definitions:** a script can define classes and implement interfaces at run time (`defineClass`). Its implementations fill the tables with interpreter trampolines, so Zig can call script objects through `Dyn(I)` as well.
+- **Definitions:** a script can define classes and implement interfaces at run time (`Registry.define`). Its implementations fill the tables with interpreter trampolines, so Zig can call script objects through `Dyn(I)` as well.
 - Inspection covers the whole model, as Mnemopyx asked. Changes and calls out go through the same permission scopes as extensions. In Graven, changes go through actions, so that undo and saving see them.
 
 **Safepoints and crossings.** A crossing into an extension or a script runs to completion before the model can be inspected or moved. Objects move only at safepoints, so handles and `Dyn` pointers held during a crossing stay valid. An extension or script that holds an object between calls keeps a handle, never an address. If the hold must outlast the session, it keeps an ID from the identity layer.
@@ -567,7 +615,7 @@ Stage 0 as decided above: `Obj` (`ptr`, `type`) replaced `*Header` everywhere; `
 
 Calling statically compiled code from code made at run time, and back (Mnemopyx: “The canonical GOM example would be a calculator REPL that allows local assignment and calls into std.math functions using a very minimal Zig wrapper.”, then “Proceed with the functions track.”). Opt-in, needing the source tagged, as classes are (Mnemopyx: “For now, the GOM is entirely opt-in and requires the ability to modify source code to tag structs and functions for comptime generation of runtime objects.”). `src/fns.zig`:
 
-- **Function types are types.** A Zig `fn` type is a `.signature` in the table (parameter types, result type, whether it may fail; no size). A function as a value, `Fn(F)`, is a `.function` of that signature: a thunk and its context, two pointers, never saved. `Registry.signature(params, ret, fallible)` makes one at run time. The signature's hash is its shape (`serial.shapeHash`: parameters and result by shape, named types by name, counts little-endian), so code compiled elsewhere computes the same; whether it may fail is not hashed, since every call through a thunk may fail.
+- **Function types are types.** A Zig `fn` type is a `.signature` in the table (parameter types, result type, whether it may fail; no size). A function as a value, `Fn(F)`, is a `.function` of that signature: a thunk and its context, two pointers, never saved. `Registry.define` makes one at run time from a `TypeDef`. The signature's hash is its shape (`serial.shapeHash`: parameters and result by shape, named types by name, counts little-endian), so code compiled elsewhere computes the same; whether it may fail is not hashed, since every call through a thunk may fail.
 - **Exposing.** A namespace or class declares `pub const _fns = .all;` (every public non-generic function and constant) or a list of names. `Functions.expose` reflects over it at compile time and generates, per function, a thunk with one uniform signature, `fn (ctx, args: []const *const anyopaque, ret: *anyopaque) anyerror!void`, that unpacks the arguments by their static types and calls the function directly. Generic functions (most of std.math) are instantiated first: `fns.at(std.math.sqrt, .{f64})`. Reflection reaches any imported namespace's public declarations (std.math has 121 public functions, 116 generic), so foreign code is exposed by a wrapper listing instances, without editing it.
 - **Calling.** `Functions.call` checks the argument types against the signature, then calls the thunk. `Fn(F).bind` checks a function's hash against `F`'s and gives a typed `call(.{…})`.
 - **Methods.** A function taking `*C` or `*const C` first (`C` a class) records `C` as its receiver; `Functions.callMethod(obj, …)` checks the object is a `C` (or extends it) and passes its `C` part.
@@ -696,13 +744,15 @@ gom4z is its own repository, github.com/Mnemopyx/gom4z (MIT), and work happens o
 | Reflection shaped like `@typeInfo` | 3d2114d |
 | Debugging reactive state | e7d828a |
 | Methods: operations on a base, same-named methods, dispatch by class; constant-time `isA` | 3c8324c (first use: zparades composites, `validate` / `placement` / `build`, zparades bea043e) |
+| The table a constant; `TypeDef`, one way to put types together, and its builder | 28 Dec |
 
 **Planned (not built):**
 
 - Direction (Mnemopyx, 21 Dec): eventually zparades leans into the GOM, with its OCCT Zig API built on classes and reactivity. For now, gom4z work serves Graven's march to 1.0.
 - Typed reactive access (`c.get(self, .level)`) and no allocation per recompute.
 - Wasm thunks and trampolines, handle tables, per-class field imports, and imports checked for scope and type hash at instantiation.
-- Functions and interfaces saved in files. Interfaces in the type table as a kind of their own.
+- Next: interfaces in the type table as a kind of their own, and classes declaring those they implement (the last layer of `TypeDef`).
+- Functions and interfaces saved in files.
 - A scripting language's bindings.
 - A collector.
 

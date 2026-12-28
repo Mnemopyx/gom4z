@@ -91,8 +91,8 @@ pub const Calc = struct {
     defined: std.ArrayList(*UserFn) = .empty,
 
     pub fn init(c: *Calc) !void {
-        c.math = try c.r.namespace(c.al, .none, "math");
-        c.user = try c.r.namespace(c.al, .none, "user");
+        c.math = try c.r.define(c.al, &.{ .name = "math", .kind = .namespace });
+        c.user = try c.r.define(c.al, &.{ .name = "user", .kind = .namespace });
         try c.fs.expose(&c.r, c.al, c.math, @import("math.zig"));
     }
 
@@ -164,10 +164,8 @@ pub const Calc = struct {
     /// Defines `name(params) = body`: a signature made at run time (every
     /// parameter and the result `f64`), a thunk and its context.
     fn define(c: *Calc, name: []const u8, params: []const []const u8, body: []const u8) !void {
-        const f64_t = try c.r.zigType(c.al, f64);
-        var ps: [8]TypeId = undefined;
-        for (ps[0..params.len]) |*t| t.* = f64_t;
-        const sig = try c.r.signature(c.al, ps[0..params.len], f64_t, true);
+        const ps: [8]gom.TypeDef.Use = @splat(.of(f64));
+        const sig = try c.r.define(c.al, &.{ .kind = .{ .signature = .{ .params = ps[0..params.len], .ret = .of(f64), .fallible = true } } });
         const u = try c.al.create(UserFn);
         const names = try c.al.alloc([]const u8, params.len);
         for (names, params) |*d, s| d.* = try c.al.dupe(u8, s);

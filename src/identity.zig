@@ -198,7 +198,7 @@ test "IDs beside the objects: given, found, kept through a save, resolved in ID 
     const S = model.Static(.{ Sketch, Note });
     var r: Registry = .{};
     defer r.deinit(al);
-    try S.register(&r, al);
+    try S.register(&r);
     var ids: Identity = .{};
     defer ids.deinit(al);
 
@@ -239,7 +239,7 @@ test "IDs beside the objects: given, found, kept through a save, resolved in ID 
     try serial.writeWith(&r, al, &.{ a, b, n }, &buf.writer, .{ .identity = &ids });
     var r2: Registry = .{};
     defer r2.deinit(al);
-    try S.register(&r2, al);
+    try S.register(&r2);
     var ids2: Identity = .{};
     defer ids2.deinit(al);
     var data: std.heap.ArenaAllocator = .init(al);

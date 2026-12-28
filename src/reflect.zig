@@ -501,7 +501,7 @@ pub const Runtime = struct {
 
     /// Describes the types added to the registry since the last call.
     pub fn sync(rt: *Runtime) Allocator.Error!void {
-        const n = rt.reg.infos.items.len;
+        const n = rt.reg.count();
         try rt.infos.ensureTotalCapacity(rt.al, n);
         while (rt.infos.items.len < n) {
             const t: TypeId = @enumFromInt(rt.infos.items.len);
@@ -954,11 +954,10 @@ test "a class defined at run time reflects like a Zig one" {
     var r: Registry = .{};
     defer r.deinit(al);
     const base = try r.class(al, Base);
-    const f64_t = try r.zigType(al, f64);
-    const bin = try r.defineClass(al, "Bin", .none, base, &.{
-        .{ .name = "depth", .type = f64_t, .offset = 0 },
-        .{ .name = "slots", .type = try r.zigType(al, u8), .offset = 8 },
-    }, 16, .@"8");
+    const bin = try r.define(al, &.{ .name = "Bin", .kind = .{ .class = .{ .parent = .{ .id = base }, .fields = &.{
+        .{ .name = "depth", .type = .of(f64) },
+        .{ .name = "slots", .type = .of(u8) },
+    } } } });
     var rt = try Runtime.init(al, &r);
     defer rt.deinit();
 

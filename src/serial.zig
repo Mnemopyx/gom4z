@@ -893,7 +893,8 @@ pub fn byQualifiedName(r: *const Registry, name: []const u8) ?TypeId {
 /// (`Class.was`).
 pub fn classOfName(r: *const Registry, name: []const u8) ?TypeId {
     if (byQualifiedName(r, name)) |t| return t;
-    for (r.infos.items, 0..) |inf, i| {
+    for (0..r.count()) |i| {
+        const inf = r.get(@enumFromInt(i)).?;
         if (inf.type != .class or inf.type.class.was.len == 0) continue;
         if (std.mem.eql(u8, inf.type.class.was, name)) return @enumFromInt(i);
     }
@@ -1225,7 +1226,7 @@ test "a tree written and read again through the field tables" {
     const S = model.Static(.{ Frame, Sketch });
     var r: Registry = .{};
     defer r.deinit(al);
-    try S.register(&r, al);
+    try S.register(&r);
 
     const a = try S.create(&r, al, Frame);
     defer r.destroy(al, a);
@@ -1250,7 +1251,7 @@ test "a tree written and read again through the field tables" {
     // Read into a registry of its own, as another run would.
     var r2: Registry = .{};
     defer r2.deinit(al);
-    try S.register(&r2, al);
+    try S.register(&r2);
     var data: std.heap.ArenaAllocator = .init(al);
     defer data.deinit();
     const tree = try read(&r2, al, data.allocator(), text);

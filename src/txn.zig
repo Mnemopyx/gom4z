@@ -375,7 +375,7 @@ test "transactions: structure only inside one, writes logged, the reverse index 
     const S = model.Static(.{Frame});
     var r: Registry = .{};
     defer r.deinit(al);
-    try S.register(&r, al);
+    try S.register(&r);
     var u: uses_mod.Uses = .{};
     defer u.deinit(al);
     r.structure_guard = true;
@@ -425,7 +425,7 @@ test "transactions: follow-up jobs run after, each in its own; one that never se
     const S = model.Static(.{Space});
     var r: Registry = .{};
     defer r.deinit(al);
-    try S.register(&r, al);
+    try S.register(&r);
     r.structure_guard = true;
     var t: Txns = .{ .r = &r, .al = al, .rules = &.{ .max_repeats = 3 } };
     defer t.deinit();
@@ -468,7 +468,7 @@ test "transactions: a follow-up loop going round is caught when it repeats a sta
     const S = model.Static(.{Space});
     var r: Registry = .{};
     defer r.deinit(al);
-    try S.register(&r, al);
+    try S.register(&r);
     r.structure_guard = true;
     var t: Txns = .{ .r = &r, .al = al };
     defer t.deinit();

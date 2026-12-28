@@ -498,7 +498,7 @@ test "in files and in the type table: axes and lengths by name" {
     const S = model.Static(.{Holder});
     var r: model.Registry = .{};
     defer r.deinit(al);
-    try S.register(&r, al);
+    try S.register(&r);
     const h = try S.create(&r, al, Holder);
     defer r.destroy(al, h);
     S.partAs(&r, Holder, h).?.* = .{
@@ -511,7 +511,7 @@ test "in files and in the type table: axes and lengths by name" {
 
     var r2: model.Registry = .{};
     defer r2.deinit(al);
-    try S.register(&r2, al);
+    try S.register(&r2);
     var data: std.heap.ArenaAllocator = .init(al);
     defer data.deinit();
     const tree = try serial.read(&r2, al, data.allocator(), buf.written());

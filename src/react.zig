@@ -23,7 +23,7 @@
 //!   in the tag: a `$state` field meant to be set from outside (a command
 //!   line, a property sheet), with limits `set` keeps to
 //!   (`error.OutOfRange`). `params` lists a class's.
-//! - **Run-time classes** (`Registry.defineClass`: an extension's, a
+//! - **Run-time classes** (`Registry.define`: an extension's, a
 //!   script's) give the same as data: `registerClass`, `addStep`, their
 //!   functions a `Call`. Fields are then read and written by name with
 //!   their types from the type table (`read`, `write`, on `Ctx` too).
@@ -716,7 +716,7 @@ pub const React = struct {
     };
 
     /// What a Zig class's `_react` tag says, as data, for class `class`
-    /// (`Registry.defineClass`): fields of its own part, and values derived
+    /// (`Registry.define`): fields of its own part, and values derived
     /// from its objects. The names and limits are kept as given, not
     /// copied, as the type table keeps names. Nothing is taken in if
     /// something is refused.
@@ -2569,7 +2569,7 @@ const Fixture = struct {
 
     fn init(f: *Fixture, comptime classes: anytype) !void {
         const al = testing.allocator;
-        try model.Static(classes).register(&f.r, al);
+        try model.Static(classes).register(&f.r);
         f.r.structure_guard = true;
         f.rt = .{ .r = &f.r, .al = al };
         f.cx = .init(&f.rt, al);
@@ -3322,12 +3322,12 @@ const LinkDef = struct {
         const al = testing.allocator;
         d.length_t = try f.r.valueType(al, Length);
         d.f64_t = try f.r.valueType(al, f64);
-        d.link = try f.r.defineClass(al, "Link", .none, .none, &.{
-            .{ .name = "reach", .type = d.length_t, .offset = 0, .default = &reach },
-            .{ .name = "rim", .type = d.length_t, .offset = @sizeOf(Length), .default = &rim },
-            .{ .name = "end", .type = d.f64_t, .offset = 2 * @sizeOf(Length) },
-            .{ .name = "note", .type = d.f64_t, .offset = 2 * @sizeOf(Length) + 8 },
-        }, 2 * @sizeOf(Length) + 16, .of(Length));
+        d.link = try f.r.define(al, &.{ .name = "Link", .kind = .{ .class = .{ .fields = &.{
+            .{ .name = "reach", .type = .of(Length), .default = &reach },
+            .{ .name = "rim", .type = .of(Length), .default = &rim },
+            .{ .name = "end", .type = .of(f64) },
+            .{ .name = "note", .type = .of(f64) },
+        } } } });
         try f.rt.registerClass(d.link, &.{
             .{ .name = "reach", .param = .{ .min = std.mem.asBytes(&min), .max = std.mem.asBytes(&max), .at_most = atMost(Length) } },
             .{ .name = "rim" },
@@ -3427,7 +3427,7 @@ test "react: a class made at run time: state, limits, derived values, a step" {
 
     // Registered whole or not at all.
     const cells = rt.cells.items.len;
-    const other = try f.r.defineClass(testing.allocator, "Other", .none, .none, &.{.{ .name = "a", .type = d.f64_t, .offset = 0 }}, 8, .of(f64));
+    const other = try f.r.define(testing.allocator, &.{ .name = "Other", .kind = .{ .class = .{ .fields = &.{.{ .name = "a", .type = .of(f64) }} } } });
     try testing.expectError(error.NoSuchField, rt.registerClass(other, &.{ .{ .name = "a" }, .{ .name = "b" } }, &.{}));
     try testing.expectEqual(cells, rt.cells.items.len);
     try rt.registerClass(other, &.{.{ .name = "a" }}, &.{});
@@ -3464,12 +3464,12 @@ test "react: a run-time class over a Zig one, and read through references" {
         }
     };
     var n: usize = 0;
-    const sub = try f.r.defineClass(al, "SubCellar", .none, f.r.idOf(Cellar).?, &.{}, 0, .@"1");
+    const sub = try f.r.define(al, &.{ .name = "SubCellar", .kind = .{ .class = .{ .parent = .of(Cellar) } } });
     try rt.registerClass(sub, &.{}, &.{.{ .name = "triple", .type = i64_t, .call = .{ .ctx = &n, .run = Fns.triple } }});
-    const taker = try f.r.defineClass(al, "Taker", .none, .none, &.{
-        .{ .name = "from", .type = slot_t, .offset = 0 },
-        .{ .name = "got", .type = i64_t, .offset = @sizeOf(RefSlot) },
-    }, @sizeOf(RefSlot) + 8, .of(RefSlot));
+    const taker = try f.r.define(al, &.{ .name = "Taker", .kind = .{ .class = .{ .fields = &.{
+        .{ .name = "from", .type = .{ .id = slot_t } },
+        .{ .name = "got", .type = .of(i64) },
+    } } } });
     try rt.registerClass(taker, &.{.{ .name = "got" }}, &.{});
     _ = try rt.addStep(.{ .name = "copy", .on = taker, .via = &.{.{ .field = "from", .target = f.r.idOf(Cellar).?, .name = "a" }}, .writes = &.{"got"}, .call = .{ .run = Fns.copy } });
 
@@ -3608,7 +3608,7 @@ fn oneOfSeveral(rt: *React, seed: i64, ok: *bool) void {
 test "react: contexts on several threads share one set of definitions and one settler" {
     var r: Registry = .{ .track = false, .structure_guard = true };
     defer r.deinit(testing.allocator);
-    try model.Static(.{Sheet}).register(&r, testing.allocator);
+    try model.Static(.{Sheet}).register(&r);
     var rt: React = .{ .r = &r, .al = testing.allocator };
     defer rt.deinit();
     try rt.register(Sheet);

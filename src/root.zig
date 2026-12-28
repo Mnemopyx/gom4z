@@ -17,6 +17,14 @@ pub const JsonRefs = model.JsonRefs;
 pub const isClass = model.isClass;
 pub const Instance = model.Instance;
 pub const Static = model.Static;
+pub const StaticWith = model.StaticWith;
+/// A type's definition: what puts one together, for a constant table or a
+/// registry (`Registry.define`).
+pub const TypeDef = model.TypeDef;
+pub const Problem = model.Problem;
+/// Types put together step by step, then entered all or none.
+pub const builder = @import("builder.zig");
+pub const Builder = builder.Builder;
 /// Object-tree serialization through the field tables.
 pub const serial = @import("serial.zig");
 /// Objects copied whole, as a file written and read would give them.
@@ -75,6 +83,7 @@ test {
     _ = fns;
     _ = reflect;
     _ = methods;
+    _ = builder;
 }
 /// Functions exposed to run-time callers: reflected at compile time,
 /// called through generated thunks.

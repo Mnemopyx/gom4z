@@ -209,7 +209,7 @@ test "typed references and the reverse index: who uses this, kept at safepoints,
     const S = model.Static(.{ Frame, Sketch });
     var r: Registry = .{};
     defer r.deinit(al);
-    try S.register(&r, al);
+    try S.register(&r);
 
     const f = try S.create(&r, al, Frame);
     defer r.destroy(al, f);

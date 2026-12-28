@@ -93,7 +93,7 @@ pub const Copier = struct {
         // (A copy is short; types are added while it runs, if at all, by
         // another type's own form.)
         if (i >= c.plain.len) {
-            const more = try c.scratch.allocator().alloc(Plain, c.r.infos.items.len);
+            const more = try c.scratch.allocator().alloc(Plain, c.r.count());
             @memset(more, .unknown);
             @memcpy(more[0..c.plain.len], c.plain);
             c.plain = more;
@@ -277,7 +277,7 @@ test "a copy: what a file would hold, nothing shared, references to the copies, 
     const S = model.Static(.{Canvas});
     var r: Registry = .{ .track = false };
     defer r.deinit(al);
-    try S.register(&r, al);
+    try S.register(&r);
     var first: std.heap.ArenaAllocator = .init(al);
     defer first.deinit();
     const aa = first.allocator();

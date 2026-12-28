@@ -122,6 +122,16 @@ pub fn classOf(start: Layout, base: ?Layout, part: Layout) struct { part_offset:
     return .{ .part_offset = offset, .layout = .{ .size = std.mem.alignForward(u64, offset + part.size, a), .alignment = a } };
 }
 
+/// Whether this build gives an untagged union a hidden tag, to catch a
+/// read of a field that is not the active one.
+pub const hidden_tags = @sizeOf(union { a: u8, b: u8 }) > 1;
+
+/// The hidden tag of an untagged union of `n` fields, if it has one.
+pub fn getHiddenTag(n: usize) ?Layout {
+    if (!hidden_tags) return null;
+    return int(if (n > 1) @intCast(std.math.log2_int_ceil(usize, n)) else 0);
+}
+
 /// Whether `?T`'s null is `T`'s zero value (no flag byte): a pointer that
 /// cannot be zero, an error set.
 pub fn zeroNull(comptime T: type) bool {
@@ -132,14 +142,10 @@ pub fn zeroNull(comptime T: type) bool {
     };
 }
 
-/// Whether the rules can say: not for packed structs and unions (bits, not
-/// bytes), untagged unions in safe builds (a hidden safety tag), opaque
-/// types and functions.
+/// Whether the rules can say: not for opaque types and functions.
 pub fn knows(comptime T: type) bool {
     return switch (@typeInfo(T)) {
-        .void, .bool, .int, .float, .@"enum", .array, .pointer, .optional => true,
-        .@"struct" => |s| s.layout != .@"packed",
-        .@"union" => |u| u.layout != .@"packed" and (u.tag_type != null or !std.debug.runtime_safety),
+        .void, .bool, .int, .float, .@"enum", .array, .pointer, .optional, .@"struct", .@"union" => true,
         else => false,
     };
 }
@@ -167,6 +173,7 @@ fn nativeOf(comptime T: type) ?Layout {
             .pointer => |p| if (p.size == .slice) slice else pointer,
             .optional => |o| optional(zig(o.child), zeroNull(o.child)),
             .@"struct" => |s| blk: {
+                if (s.layout == .@"packed") break :blk int(@bitSizeOf(T));
                 var offsets: [s.field_names.len]u64 = undefined;
                 var fields: [s.field_names.len]Layout = undefined;
                 for (s.field_names, s.field_types, s.field_attrs, 0..) |n, t, at, i| {
@@ -178,9 +185,10 @@ fn nativeOf(comptime T: type) ?Layout {
                 break :blk structOf(&offsets, &fields);
             },
             .@"union" => |u| blk: {
+                if (u.layout == .@"packed") break :blk int(@bitSizeOf(T));
                 var payloads: [u.field_types.len]Layout = undefined;
                 for (u.field_types, 0..) |t, i| payloads[i] = zig(t);
-                break :blk unionOf(&payloads, if (u.tag_type) |Tag| zig(Tag) else null);
+                break :blk unionOf(&payloads, if (u.tag_type) |Tag| zig(Tag) else if (u.layout == .auto) getHiddenTag(u.field_types.len) else null);
             },
             else => null,
         };
@@ -205,7 +213,13 @@ test "the rules agree with Zig" {
     const P = struct { a: u64, b: [144]u8 };
     const Q = struct { a: u128 };
     const Un = union(enum) { p: P, q: Q };
+    const Bits = packed struct { a: bool, b: u3, c: E, d: u20 };
+    const Bare = union { a: u8, b: u64, c: void };
+    const Bare16 = union { a: u16, b: [3]u16 };
+    const Shared = extern union { a: u8, b: u32 };
+    const Over = packed union { a: u7, b: packed struct(u7) { x: u3, y: u4 } };
     inline for (.{
+        Bits, Bare, Bare16, Shared, Over, union { a: u32 },
         void,             bool,            u0,          u1,           u7,             u8,             u24,       i33,   u64,  u65,  u128, u200,
         f16,              f32,             f64,         f80,          f128,           E,              S,         U,     W,    [5]u16,
         [4:0]u8,          [0]u64,          *u8,         []const u8,   [*]u32,         ?*u8,           ?[]u8,     ?u8,   ?u64, ?S,

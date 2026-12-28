@@ -21,7 +21,7 @@
 //!   (`C` a class) takes its receiver as an object: `Functions.callMethod`
 //!   checks the object is a `C` (or extends it) and passes its `C` part.
 //! - **Functions made at run time.** `Functions.define` adds one from a
-//!   signature (`Registry.signature`), a thunk and a context: a script's
+//!   signature (`TypeDef`, `Registry.define`), a thunk and a context: a script's
 //!   function. Zig code holding an `Fn(F)` calls it, typed, after `bind`
 //!   has checked the hashes agree.
 //! - **Interfaces.** `VTable(I)`: one `Fn` per function of interface `I`
@@ -418,7 +418,7 @@ test "functions exposed from a tagged namespace, called through their thunks" {
             return x;
         }
     };
-    const ns = try r.namespace(al, .none, "math");
+    const ns = try r.define(al, &.{ .name = "math", .kind = .namespace });
     try fs.expose(&r, al, ns, Math);
     // The generic one is passed over; the rest are there.
     try std.testing.expect(fs.find(ns, "generic") == null);
@@ -450,7 +450,7 @@ test "functions exposed from a tagged namespace, called through their thunks" {
     try std.testing.expectEqual(f64_t, pi.type);
     try std.testing.expectEqual(std.math.pi, @as(*const f64, @ptrCast(@alignCast(pi.ptr))).*);
     // A signature made at run time hashes as the Zig one does.
-    const made = try r.signature(al, &.{f64_t}, f64_t, false);
+    const made = try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{.{ .id = f64_t }}, .ret = .{ .id = f64_t } } } });
     try std.testing.expectEqual(sqrt.hash, serial.shapeHash(&r, made));
     // Typed from Zig: bound after the hashes are compared.
     const F = Fn(fn (f64) f64);
@@ -550,12 +550,12 @@ test "interfaces: a Zig class's vtable, and one made at run time, called alike" 
         fn scale(_: ?*anyopaque, _: []const *const anyopaque, _: *anyopaque) anyerror!void {}
     };
     var fixed: f64 = 7;
-    const ns = try r.namespace(al, .none, "script");
-    _ = try fs.define(&r, al, ns, "area", try r.signature(al, &.{obj_t}, f64_t, false), Script.area, &fixed);
+    const ns = try r.define(al, &.{ .name = "script", .kind = .namespace });
+    _ = try fs.define(&r, al, ns, "area", try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{.{ .id = obj_t }}, .ret = .{ .id = f64_t } } } }), Script.area, &fixed);
     // A wrong signature is caught when the vtable is filled.
-    _ = try fs.define(&r, al, ns, "scale", try r.signature(al, &.{obj_t}, void_t, false), Script.scale, null);
+    _ = try fs.define(&r, al, ns, "scale", try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{.{ .id = obj_t }}, .ret = .{ .id = void_t } } } }), Script.scale, null);
     try std.testing.expectError(error.SignatureMismatch, vtableFrom(Shape, &r, al, &fs, ns));
-    _ = try fs.define(&r, al, ns, "scale", try r.signature(al, &.{ obj_t, f64_t }, void_t, false), Script.scale, null);
+    _ = try fs.define(&r, al, ns, "scale", try r.define(al, &.{ .kind = .{ .signature = .{ .params = &.{ .{ .id = obj_t }, .{ .id = f64_t } }, .ret = .{ .id = void_t } } } }), Script.scale, null);
     const vt = try vtableFrom(Shape, &r, al, &fs, ns);
     const d2: Dyn(Shape) = .{ .obj = sq, .vtable = &vt };
     try std.testing.expectEqual(7, try d2.call("area", .{}));
