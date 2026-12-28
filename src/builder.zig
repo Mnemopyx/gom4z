@@ -122,16 +122,13 @@ pub const Builder = struct {
 
     // -------------------------------------------------------- types begun
 
-    /// A type being put together. `type` names it in others, and in itself.
+    /// A struct, a union or a class being put together. `type` names it in
+    /// others, and in itself.
     pub const Type = struct {
         b: *Builder,
         type: Use,
 
-        fn getDef(t: Type) TypeDef {
-            return t.b.types[t.type.in];
-        }
-
-        /// The next field of a struct, a union or a class (`newField`).
+        /// The next field (`newField`).
         pub fn addField(t: Type, field: anytype) void {
             const b = t.b;
             const o = field.options;
@@ -144,102 +141,122 @@ pub const Builder = struct {
             if (o.offset) |n| f.offset = n;
             if (o.alignment) |n| f.alignment = n;
             if (o.default) |v| f.default = if (@TypeOf(field).Value) |T| b.keep(T, v) else v;
-            var d = t.getDef();
+            var d = b.getDef(t.type);
             switch (d.kind) {
                 inline .@"struct", .@"union", .class => |*k| k.fields = b.push(Field, k.fields, f),
-                else => return t.refuse(f.name),
+                else => return b.refuse(t.type, f.name),
             }
-            t.set(d);
+            b.setDef(t.type, d);
         }
 
-        /// An enum's next name. Its value is one more than the last's.
-        pub fn addCase(t: Type, name: []const u8) void {
-            const d = t.getDef();
-            if (d.kind != .@"enum") return t.refuse(name);
-            const vs = d.kind.@"enum".values;
-            t.addCaseWithValue(name, if (vs.len == 0) 0 else vs[vs.len - 1] +| 1);
-        }
-
-        pub fn addCaseWithValue(t: Type, name: []const u8, v: i64) void {
-            var d = t.getDef();
+        /// A struct's or a union's: `.@"packed"`, its fields are bits, a
+        /// struct's one after another from the lowest.
+        pub fn setLayout(t: Type, layout: std.builtin.Type.ContainerLayout) void {
+            var d = t.b.getDef(t.type);
             switch (d.kind) {
-                .@"enum" => |*e| {
-                    e.names = t.b.push([]const u8, e.names, t.b.copyText(name));
-                    e.values = t.b.push(i64, e.values, v);
-                },
-                else => return t.refuse(name),
+                inline .@"struct", .@"union" => |*k| k.layout = layout,
+                else => return t.b.refuse(t.type, ""),
             }
-            t.set(d);
+            t.b.setDef(t.type, d);
         }
 
-        /// An enum's integer, a tagged union's enum, a packed struct's
-        /// backing integer: worked out if not given.
-        pub fn setTag(t: Type, of: Use) void {
-            var d = t.getDef();
-            switch (d.kind) {
-                .@"enum" => |*e| e.tag = of,
-                .@"union" => |*u| u.tag = .{ .type = of },
-                .@"struct" => |*s| if (s.layout == .@"packed") {
-                    s.backing = of;
-                } else return t.refuse(""),
-                else => return t.refuse(""),
-            }
-            t.set(d);
+        /// A packed struct's: worked out if not given.
+        pub fn setBackingInteger(t: Type, of: Use) void {
+            var d = t.b.getDef(t.type);
+            if (d.kind != .@"struct" or d.kind.@"struct".layout != .@"packed") return t.b.refuse(t.type, "");
+            d.kind.@"struct".backing = of;
+            t.b.setDef(t.type, d);
         }
 
-        /// A class's implementation of an operation (`methods.makeMethod`).
+        /// Makes a union a tagged one, by `.auto`, an enum of its fields,
+        /// or by `.{ .type = fit.type }`, one that names them all.
+        pub fn setTagType(t: Type, tag: TypeDef.Union.Tag) void {
+            var d = t.b.getDef(t.type);
+            if (d.kind != .@"union") return t.b.refuse(t.type, "");
+            d.kind.@"union".tag = tag;
+            t.b.setDef(t.type, d);
+        }
+
+        /// A class's implementation of an operation (`methods.newMethod`).
         pub fn addMethod(t: Type, m: TypeDef.Method) void {
-            var d = t.getDef();
-            switch (d.kind) {
-                .class => |*c| c.methods = t.b.push(TypeDef.Method, c.methods, m),
-                else => return t.refuse(""),
-            }
-            t.set(d);
+            var d = t.b.getDef(t.type);
+            if (d.kind != .class) return t.b.refuse(t.type, "");
+            d.kind.class.methods = t.b.push(TypeDef.Method, d.kind.class.methods, m);
+            t.b.setDef(t.type, d);
         }
 
         /// The namespace or class a class is named in.
         pub fn setScope(t: Type, scope: Use) void {
-            var d = t.getDef();
-            d.scope = scope;
-            t.set(d);
-        }
-
-        /// A step this kind of type does not take.
-        fn refuse(t: Type, name: []const u8) void {
-            t.b.fail(error.BadDefinition, t.getDef().name, t.b.copyText(name));
-        }
-
-        fn set(t: Type, d: TypeDef) void {
-            const b = t.b;
-            if (@inComptime()) {
-                var all = b.types[0..b.types.len].*;
-                all[t.type.in] = d;
-                const done = all;
-                b.types = &done;
-            } else if (b.types.len > 0) @constCast(b.types)[t.type.in] = d;
+            t.b.setScopeOf(t.type, scope);
         }
     };
 
-    pub fn addEnum(b: *Builder, name: []const u8) Type {
-        return b.addType(.{ .name = name, .kind = .{ .@"enum" = .{ .names = &.{} } } });
+    /// An enum being put together.
+    pub const Enum = struct {
+        b: *Builder,
+        type: Use,
+
+        pub const EnumField = struct {
+            name: []const u8,
+            /// Else one more than the last's, from 0.
+            value: ?i64 = null,
+        };
+
+        pub fn addField(t: Enum, field: EnumField) void {
+            const b = t.b;
+            var d = b.getDef(t.type);
+            if (d.kind != .@"enum") return; // out of memory (`none`)
+            const e = &d.kind.@"enum";
+            const v = field.value orelse if (e.values.len == 0) 0 else e.values[e.values.len - 1] +| 1;
+            e.names = b.push([]const u8, e.names, b.copyText(field.name));
+            e.values = b.push(i64, e.values, v);
+            b.setDef(t.type, d);
+        }
+
+        /// Its integer: the smallest that holds its values if not given.
+        pub fn setTagType(t: Enum, of: Use) void {
+            var d = t.b.getDef(t.type);
+            if (d.kind != .@"enum") return;
+            d.kind.@"enum".tag = of;
+            t.b.setDef(t.type, d);
+        }
+    };
+
+    fn getDef(b: *const Builder, t: Use) TypeDef {
+        return b.types[t.in];
+    }
+
+    fn setDef(b: *Builder, t: Use, d: TypeDef) void {
+        if (@inComptime()) {
+            var all = b.types[0..b.types.len].*;
+            all[t.in] = d;
+            const done = all;
+            b.types = &done;
+        } else if (b.types.ptr != &none) @constCast(b.types)[t.in] = d;
+    }
+
+    fn setScopeOf(b: *Builder, t: Use, scope: Use) void {
+        var d = b.getDef(t);
+        d.scope = scope;
+        b.setDef(t, d);
+    }
+
+    /// A step this kind of type does not take.
+    fn refuse(b: *Builder, t: Use, name: []const u8) void {
+        b.fail(error.BadDefinition, b.getDef(t).name, b.copyText(name));
+    }
+
+    pub fn addEnum(b: *Builder, name: []const u8) Enum {
+        return .{ .b = b, .type = b.addType(.{ .name = name, .kind = .{ .@"enum" = .{ .names = &.{} } } }).type };
     }
 
     pub fn addStruct(b: *Builder, name: []const u8) Type {
         return b.addType(.{ .name = name, .kind = .{ .@"struct" = .{} } });
     }
 
-    /// Its fields are bits, the first the lowest.
-    pub fn addPackedStruct(b: *Builder, name: []const u8) Type {
-        return b.addType(.{ .name = name, .kind = .{ .@"struct" = .{ .layout = .@"packed" } } });
-    }
-
+    /// Untagged, unless `setTagType` says otherwise.
     pub fn addUnion(b: *Builder, name: []const u8) Type {
         return b.addType(.{ .name = name, .kind = .{ .@"union" = .{ .fields = &.{} } } });
-    }
-
-    /// A tagged union: its tag an enum of its fields, unless given one.
-    pub fn addTaggedUnion(b: *Builder, name: []const u8) Type {
-        return b.addType(.{ .name = name, .kind = .{ .@"union" = .{ .fields = &.{}, .tag = .auto } } });
     }
 
     /// A class extending `parent` (`.none`: a root).
@@ -260,7 +277,7 @@ pub const Builder = struct {
         return .{ .b = b, .type = .{ .in = @intCast(@min(n, b.types.len - 1)) } };
     }
     /// What steps are written on when there is no memory for a type: never
-    /// changed (`Type.set`), never entered.
+    /// changed (`setDef`), never entered.
     var none = [_]TypeDef{.{ .kind = .void }};
 
     // ------------------------------------------- what is made of one type
@@ -309,7 +326,7 @@ pub const Builder = struct {
     }
 
     /// The ID of a type `finalize` has entered.
-    pub fn getId(b: *const Builder, t: Type) TypeId {
+    pub fn getId(b: *const Builder, t: anytype) TypeId {
         return b.ids[t.type.in];
     }
 
@@ -379,14 +396,16 @@ const Part = struct {
 };
 
 /// The same steps at compile time and at run time.
-fn build(b: *Builder) struct { gear: Builder.Type, train: Builder.Type, fit: Builder.Type } {
+fn build(b: *Builder) struct { gear: Builder.Type, train: Builder.Type, fit: Builder.Enum } {
     const fit = b.addEnum("Fit");
-    fit.addCase("loose");
-    fit.addCase("tight");
-    const flags = b.addPackedStruct("Flags");
+    fit.addField(.{ .name = "loose" });
+    fit.addField(.{ .name = "tight" });
+    const flags = b.addStruct("Flags");
+    flags.setLayout(.@"packed");
     flags.addField(newField(bool, .{ .name = "on" }));
     flags.addField(newField(fit.type, .{ .name = "fit" }));
-    const drive = b.addTaggedUnion("Drive");
+    const drive = b.addUnion("Drive");
+    drive.setTagType(.auto);
     drive.addField(newField(void, .{ .name = "by_hand" }));
     drive.addField(newField(f64, .{ .name = "motor" }));
     const names = b.addNamespace("gears");
@@ -485,12 +504,12 @@ test "a refused builder says where, and leaves nothing" {
         // A step its kind does not take: kept, and said at the end.
         var b: Builder = .init(al);
         defer b.deinit();
-        const e = b.addEnum("E");
-        e.addField(newField(u8, .{ .name = "x" }));
-        e.addCase("a");
+        const e = b.addNamespace("E");
+        b.addStruct("S").setTagType(.auto);
+        (Builder.Type{ .b = &b, .type = e }).addField(newField(u8, .{ .name = "x" }));
         try testing.expectError(error.BadDefinition, b.finalize(&r));
-        try testing.expectEqualStrings("E", b.problem.?.type);
-        try testing.expectEqualStrings("x", b.problem.?.field);
+        // The first.
+        try testing.expectEqualStrings("S", b.problem.?.type);
     }
     try testing.expectEqual(@as(usize, 0), r.count());
 }

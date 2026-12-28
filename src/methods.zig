@@ -233,7 +233,7 @@ pub fn callOn(r: *const Registry, obj: Obj, comptime B: type, comptime name: @En
 
 /// Operation `name` of `B` implemented by `f`, which takes the whole
 /// object: one of a definition's methods (`TypeDef.Class.methods`).
-pub fn makeMethod(comptime B: type, comptime name: @EnumLiteral(), comptime f: Generic(baseOrError(B, @tagName(name)), @tagName(name)).Ptr) TypeDef.Method {
+pub fn newMethod(comptime B: type, comptime name: @EnumLiteral(), comptime f: Generic(baseOrError(B, @tagName(name)), @tagName(name)).Ptr) TypeDef.Method {
     const D = comptime baseOrError(B, @tagName(name));
     return .{ .base = .of(D), .name = nameHash(@tagName(name)), .impl = @ptrCast(f) };
 }

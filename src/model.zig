@@ -1987,7 +1987,7 @@ pub const TypeDef = struct {
         identified: bool = false,
         /// Its own part's value to start as; null: each field's default.
         defaults: ?*const anyopaque = null,
-        /// Its implementations of operations (`methods.makeMethod`).
+        /// Its implementations of operations (`methods.newMethod`).
         methods: []const Method = &.{},
     };
 

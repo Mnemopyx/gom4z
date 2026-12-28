@@ -96,7 +96,7 @@ A `TypeDef` is plain data, and the only way a type gets into a table. It is the 
 | packed struct | fields; optionally the backing integer | each field’s lowest bit, the backing integer |
 | union | fields | layout, with the hidden tag Zig gives one in safe builds |
 | tagged union | the same, with an enum or `.auto` | the tag; where tag and payload lie |
-| class (inheritance) | parent, own fields, methods (`methods.makeMethod`) | its part’s place, ancestors |
+| class (inheritance) | parent, own fields, methods (`methods.newMethod`) | its part’s place, ancestors |
 | interface | *(the next step)* | |
 
 - **Where one comes from.** `TypeDef.of(T)` is Zig type `T`’s, a constant. Any other is written out in source, or filled in by an extension, a script or a file’s type table while the program runs.
@@ -114,8 +114,8 @@ Mnemopyx, 28 Dec: “Builder interface. Each type built and finalized in transac
 var b: gom.Builder = .init(al);
 defer b.deinit();
 const fit = b.addEnum("Fit");
-fit.addCase("loose");
-fit.addCase("tight");
+fit.addField(.{ .name = "loose" });
+fit.addField(.{ .name = "tight" });
 const gear = b.addClass("Gear", .of(Part));
 gear.addField(gom.newField(u32, .{ .name = "teeth", .default = 12, .was = "count" }));
 gear.addField(gom.newField(fit.type, .{ .name = "fit" }));
