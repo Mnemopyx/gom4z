@@ -630,7 +630,7 @@ Calling statically compiled code from code made at run time, and back (Mnemopyx:
 - **Functions made at run time.** `Functions.define(scope, name, sig, thunk, ctx)`: a script's function, its closure in the context. Zig code takes it as an `Fn(F)` once the hashes agree.
 - **Interfaces** are types in the table: see [Interfaces](#interfaces-built-2026-12-28).
 - **The calculator** (`examples/calc`, `zig build calc`): `math.zig` is its whole Zig side (std.math exposed, plus `integrate`, `root` and `slope` taking `Fn(fn (f64) f64)`). At the prompt, `x = …` assigns a local and `f(x) = x^2 + 1` defines a function (a run-time signature, a thunk evaluating the body with its parameters bound); either kind is handed to `integrate`, which calls back through the thunk.
-- Not yet: functions in files (they are never saved), Wasm thunks (the same `Thunk` shape over WAMR calls), more than 3 parameters in `at`.
+- Not yet: functions in files (they are never saved), Wasm thunks (the same `Thunk` shape over calls into Wasm), more than 3 parameters in `at`.
 
 ## References by place and anonymous type names (built 2026-12-21)
 
