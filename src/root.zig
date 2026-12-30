@@ -57,6 +57,8 @@ pub const layoutOf = model.layoutOf;
 /// Layout rules (sizes and alignments as Zig lays types out), checked
 /// against `@sizeOf` / `@alignOf` / `@offsetOf`.
 pub const layout = @import("layout.zig");
+/// The type table as bytes that scripts read in place.
+pub const typeinfo = @import("typeinfo.zig");
 /// Units: unit types, interfaces over dimension exponents, quantities.
 pub const units = @import("units.zig");
 /// Points, directions and transformation matrices, in 2D and 3D.
@@ -87,6 +89,7 @@ test {
     _ = reflect;
     _ = methods;
     _ = builder;
+    _ = typeinfo;
 }
 /// Functions exposed to run-time callers: reflected at compile time,
 /// called through generated thunks.

@@ -815,3 +815,12 @@ Mnemopyx, 2026-12-27: "I'd like to bring transformation matrices into the GOM as
 - **A transform is a result.** Where an object was turned by a typed angle, keep the angle and make the matrix from it: a second turn then adds to the angle, and nothing drifts.
 
 General matrices are not here.
+
+## Type information that scripts read (built 2026-12-30)
+
+Mnemopyx, 2026-12-29: "What we'd want is a typeInfo arena that may be shared between Zig and the Wasm runtime." `src/typeinfo.zig` writes the type table into one block of bytes with no pointers in it: a type is its `TypeId`'s number, text and lists are offsets from the start, so each reader may have the block at another address.
+
+- **`Arena.sync`** adds what the registry has got since: Zig's types first, then those added at run time. An entry never changes and keeps its number. New ones are written first and counted last, so a reader on another thread never sees half of one. All of them are added, or, with no room, none.
+- **`Told`** is what the registry can't say of a script's class: which fields lie in the script's memory and where, their units, and which are `$state`, `$prop` or `$derived` (for Zig's classes those come from the reactive layer).
+- **What only Zig can use** (functions, default values, codecs) stays in the registry, by the same numbers.
+- How the pages are shared, and kept from being written, is the host's: Castle does it for scripts.
