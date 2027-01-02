@@ -29,6 +29,11 @@
 //! No revert, no undo log and no action names (Mnemopyx, 2026-12-19: not
 //! comfortable using revert as undo yet). Undo and named actions are the
 //! application's: an application action is "begin, do the work, end".
+//! For an undo kept there (atk4z's, 2027-01-02) there is what only this
+//! layer can do: an object taken out without being freed, so that it can be
+//! put back at the same address (`takeOut`, `putBack`, `free`), and the
+//! open transaction's log cut back to a `mark`, so that no hook hears of
+//! what was undone before the end (`cutBack`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -115,6 +120,10 @@ pub const Loop = struct {
 pub const Hook = struct {
     begin: ?*const fn (t: *Txns) void = null,
     end: *const fn (t: *Txns, rec: *const Record) anyerror!void,
+    /// Called by `cutBack` with what is being cut (its values put back, its
+    /// objects not yet freed): for a hook that works from values read while
+    /// the transaction is open.
+    cut: ?*const fn (t: *Txns, rec: *const Record) void = null,
 };
 
 /// What is the same for every `Txns` of a kind: code, and limits.
@@ -140,6 +149,9 @@ pub const Txns = struct {
     writes: std.ArrayList(Write) = .empty,
     changes: std.ArrayList(Change) = .empty,
     queue: std.ArrayList(Job) = .empty,
+    /// Objects taken out and not freed: whoever took them out may put them
+    /// back. `deinit` frees those still here.
+    out: std.AutoHashMapUnmanaged(Obj, void) = .empty,
     draining: bool = false,
     /// Follow-up jobs dropped as loops.
     stopped: usize = 0,
@@ -150,6 +162,11 @@ pub const Txns = struct {
 
     pub fn deinit(t: *Txns) void {
         for (t.queue.items) |j| if (j.free) |f| f(j.ctx);
+        var it = t.out.keyIterator();
+        while (it.next()) |o| t.leave(o.*);
+        it = t.out.keyIterator();
+        while (it.next()) |o| t.freeNow(o.*);
+        t.out.deinit(t.al);
         t.writes.deinit(t.al);
         t.changes.deinit(t.al);
         t.queue.deinit(t.al);
@@ -198,6 +215,79 @@ pub const Txns = struct {
     pub fn destroy(t: *Txns, obj: Obj) Allocator.Error!void {
         t.requireOpen();
         try t.changes.append(t.al, .{ .destroyed = obj });
+    }
+
+    /// `obj` destroyed as far as any hook can tell, but not freed: it is
+    /// kept as it is, for `putBack` or `free`.
+    pub fn takeOut(t: *Txns, obj: Obj) Allocator.Error!void {
+        t.requireOpen();
+        try t.changes.ensureUnusedCapacity(t.al, 1);
+        try t.out.ensureUnusedCapacity(t.al, 1);
+        std.debug.assert(!t.out.contains(obj));
+        t.changes.appendAssumeCapacity(.{ .destroyed = obj });
+        t.out.putAssumeCapacity(obj, {});
+    }
+
+    /// An object taken out is there again, at the address it had; hooks see
+    /// it created. Not in the transaction that took it out: `cutBack` that.
+    pub fn putBack(t: *Txns, obj: Obj) Allocator.Error!void {
+        t.requireOpen();
+        try t.changes.append(t.al, .{ .created = obj });
+        std.debug.assert(t.out.remove(obj));
+    }
+
+    /// Frees objects taken out, which may refer to each other: they will
+    /// not be put back. No hook hears of it, having heard them go.
+    pub fn free(t: *Txns, objs: []const Obj) void {
+        for (objs) |o| {
+            std.debug.assert(t.out.remove(o));
+            t.leave(o);
+        }
+        for (objs) |o| t.freeNow(o);
+    }
+
+    /// Checked builds look for references to an object that is freed; those
+    /// from objects freed with it do not count.
+    fn leave(t: *Txns, obj: Obj) void {
+        if (model.checks) _ = t.r.live.remove(obj);
+    }
+
+    fn freeNow(t: *Txns, obj: Obj) void {
+        model.in_transaction_call = true;
+        defer model.in_transaction_call = false;
+        t.r.destroy(t.al, obj);
+    }
+
+    /// How much the open transaction has logged so far.
+    pub const Mark = struct { writes: usize, changes: usize, queue: usize };
+
+    pub fn mark(t: *const Txns) Mark {
+        t.requireOpen();
+        return .{ .writes = t.writes.items.len, .changes = t.changes.items.len, .queue = t.queue.items.len };
+    }
+
+    /// The open transaction's log as it was at `m`, so that no hook's `end`
+    /// hears of anything since. Objects created since are freed, those destroyed
+    /// or taken out since stay, and jobs asked for since are dropped. What
+    /// was written since the caller has put back: old values are not kept
+    /// here.
+    pub fn cutBack(t: *Txns, m: Mark) void {
+        t.requireOpen();
+        const rec: Record = .{ .serial = t.serial, .cause = t.cause, .writes = t.writes.items[m.writes..], .changes = t.changes.items[m.changes..] };
+        for (t.rules.hooks) |h| if (h.cut) |f| f(t, &rec);
+        for (t.changes.items[m.changes..]) |c| switch (c) {
+            .destroyed => |o| _ = t.out.remove(o),
+            .created => |o| t.leave(o),
+            else => {},
+        };
+        for (t.changes.items[m.changes..]) |c| switch (c) {
+            .created => |o| t.freeNow(o),
+            else => {},
+        };
+        for (t.queue.items[m.queue..]) |j| if (j.free) |f| f(j.ctx);
+        t.queue.shrinkRetainingCapacity(m.queue);
+        t.changes.shrinkRetainingCapacity(m.changes);
+        t.writes.shrinkRetainingCapacity(m.writes);
     }
 
     /// A reference slot of `holder` set to `new`.
@@ -270,7 +360,7 @@ pub const Txns = struct {
         for (t.changes.items) |c| switch (c) {
             .destroyed => |o| {
                 if (t.uses) |u| u.forget(t.al, o);
-                t.r.destroy(t.al, o);
+                if (!t.out.contains(o)) t.r.destroy(t.al, o);
             },
             else => {},
         };
@@ -498,5 +588,82 @@ test "transactions: a follow-up loop going round is caught when it repeats a sta
     try std.testing.expectEqual(@as(usize, 0), t.queue.items.len);
     t.begin();
     try t.destroy(a);
+    t.end();
+}
+
+test "transactions: an object taken out comes back where it was, and a log cut back is not heard of" {
+    const al = std.testing.allocator;
+    const S = model.Static(.{Frame});
+    var r: Registry = .{};
+    defer r.deinit(al);
+    try S.register(&r);
+    r.structure_guard = true;
+    var u: uses_mod.Uses = .{};
+    defer u.deinit(al);
+    const Heard = struct {
+        t: Txns,
+        writes: usize = 0,
+        created: usize = 0,
+        destroyed: usize = 0,
+        fn end(tx: *Txns, rec: *const Record) anyerror!void {
+            const s: *@This() = @alignCast(@fieldParentPtr("t", tx));
+            s.writes = rec.writes.len;
+            s.created = 0;
+            s.destroyed = 0;
+            for (rec.changes) |c| switch (c) {
+                .created => s.created += 1,
+                .destroyed => s.destroyed += 1,
+                else => {},
+            };
+        }
+    };
+    var heard: Heard = .{ .t = .{ .r = &r, .al = al, .uses = &u, .rules = &.{ .hooks = &.{.{ .end = Heard.end }} } } };
+    const t = &heard.t;
+    defer t.deinit();
+
+    t.begin();
+    const a = try t.createAs(Space);
+    const f = try t.createAs(Frame);
+    try t.set(a, Space, "size", 3);
+    try t.setRef(f, r.partAs(Frame, f).?.shown_in.slot(), a);
+    t.end();
+
+    // Out: the hooks hear it destroyed, what it held no longer counts, and
+    // what it was is kept.
+    t.begin();
+    try t.takeOut(f);
+    t.end();
+    try std.testing.expectEqual(@as(usize, 1), heard.destroyed);
+    try std.testing.expect(!u.isUsed(a));
+    t.begin();
+    try t.putBack(f);
+    t.end();
+    try std.testing.expectEqual(@as(usize, 1), heard.created);
+    try std.testing.expectEqual(@as(usize, 1), u.usersOf(a).len);
+    try std.testing.expect(r.partAs(Frame, f).?.shown_in.obj().?.eql(a));
+
+    // Cut back: only what came before the mark is heard of; the object made
+    // since is freed, and the one taken out since is not out.
+    t.begin();
+    try t.set(a, Space, "size", 4);
+    const m = t.mark();
+    try t.set(a, Space, "size", 5);
+    _ = try t.createAs(Space);
+    try t.takeOut(f);
+    r.partAs(Space, a).?.size = 4;
+    t.cutBack(m);
+    t.end();
+    try std.testing.expectEqual(@as(usize, 1), heard.writes);
+    try std.testing.expectEqual(@as(usize, 0), heard.created);
+    try std.testing.expectEqual(@as(usize, 0), heard.destroyed);
+    try std.testing.expectEqual(@as(usize, 1), u.usersOf(a).len);
+
+    // Freed on request, or with the rest (the test's allocator checks).
+    t.begin();
+    try t.takeOut(f);
+    t.end();
+    t.free(&.{f});
+    t.begin();
+    try t.takeOut(a);
     t.end();
 }

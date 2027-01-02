@@ -1171,6 +1171,7 @@ pub const Registry = struct {
         if (checks and r.structure_guard and !in_transaction_call) @panic("gom4z: object created outside a transaction (use Txns.create)");
         // At least one byte: every object has an address of its own.
         const size = @max(1, inf.size);
+        if (checks and r.track) try r.live.ensureUnusedCapacity(al, 1);
         const p = al.rawAlloc(size, inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
         @memset(p[0..size], 0);
         var at = t;
@@ -1187,7 +1188,7 @@ pub const Registry = struct {
             at = c.parent;
         }
         const o: Obj = .{ .ptr = p, .type = t };
-        if (checks and r.track) try r.live.put(al, o, .heap);
+        if (checks and r.track) r.live.putAssumeCapacity(o, .heap);
         return o;
     }
 

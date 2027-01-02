@@ -15,8 +15,8 @@ pub const Work = struct {
     data: *anyopaque,
 
     pub const Kind = enum {
-        /// A deferred step's computation, which may be long. Nobody waits
-        /// for it, so a host may accept it now and run it later.
+        /// A deferred step's computation, which may be long. An update does
+        /// not wait for it, so a host may accept it now and run it later.
         deferred,
         /// A share of a propagation: short, and the thread that asked waits
         /// for it. A host with no thread free at once says null.
@@ -30,10 +30,12 @@ pub const Taken = opaque {};
 pub const Threads = struct {
     ctx: ?*anyopaque = null,
     /// Takes a thread and has it run `work`. Null: there is none, and the
-    /// caller runs the work itself.
+    /// caller runs the work itself. Called on the thread that owns the
+    /// context and, for deferred steps, on those taken for a propagation,
+    /// perhaps at once.
     take: *const fn (ctx: ?*anyopaque, work: Work) ?*Taken,
     /// Gives it back, once for each `take` that gave one, on the thread
-    /// that took it. Returns when its work is done.
+    /// that owns the context. Returns when its work is done.
     release: *const fn (ctx: ?*anyopaque, thread: *Taken) void,
 
     /// No threads: all work runs on the thread asking for it.

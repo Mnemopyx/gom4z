@@ -1149,7 +1149,7 @@ pub const Context = struct {
 
     /// The layer's hook into transactions, and rules with it alone. A host
     /// with hooks of its own, or other limits, gives rules holding it.
-    pub const hook: txn.Hook = .{ .begin = beginHook, .end = endHook };
+    pub const hook: txn.Hook = .{ .begin = beginHook, .end = endHook, .cut = cutHook };
     pub const rules: txn.Rules = .{ .hooks = &.{hook} };
 
     /// Stands for "no object" in the keys of effects on the whole model.
@@ -1193,6 +1193,23 @@ pub const Context = struct {
     fn endHook(t: *Txns, rec: *const txn.Record) anyerror!void {
         const cx: *Context = @alignCast(@fieldParentPtr("txns", t));
         try cx.safepoint(rec);
+    }
+
+    /// Part of the transaction is undone before its end: what was worked
+    /// out from it meanwhile is worked out again when next read, and comes
+    /// to what it was, so nobody observing it is told.
+    fn cutHook(t: *Txns, rec: *const txn.Record) void {
+        const cx: *Context = @alignCast(@fieldParentPtr("txns", t));
+        for (rec.writes) |w| {
+            const c = cx.rt.offsets.get(.{ w.class, w.offset }) orelse continue;
+            const n = cx.nodes.get(.{ .obj = w.obj, .cell = c }) orelse continue;
+            n.marked -|= 1;
+            cx.changed(n.key, null);
+        }
+        for (rec.changes) |c| switch (c) {
+            .created => |o| cx.untrack(o),
+            else => {},
+        };
     }
 
     /// Takes in what was defined, and lets go the effects removed, since
@@ -1262,18 +1279,17 @@ pub const Context = struct {
 
     fn nodeOf(cx: *Context, key: Key) Allocator.Error!*Node {
         if (cx.nodes.get(key)) |n| return n;
-        const n = try cx.txns.al.create(Node);
-        errdefer cx.txns.al.destroy(n);
+        const al = cx.txns.al;
+        try cx.nodes.ensureUnusedCapacity(al, 1);
+        const g = try cx.objects.getOrPut(al, key.obj);
+        if (!g.found_existing) g.value_ptr.* = .{ .seq = cx.next_seq + 1 };
+        try g.value_ptr.keys.ensureUnusedCapacity(al, 1);
+        const n = try al.create(Node);
         const kind = cx.rt.cells.items[key.cell].kind;
         n.* = .{ .key = key, .seq = cx.next_seq, .dirty = kind != .state or cx.rt.cells.items[key.cell].writer != null };
-        cx.next_seq += 1;
-        try cx.nodes.put(cx.txns.al, key, n);
-        const g = try cx.objects.getOrPut(cx.txns.al, key.obj);
-        if (!g.found_existing) {
-            g.value_ptr.* = .{ .seq = cx.next_seq };
-            cx.next_seq += 1;
-        }
-        try g.value_ptr.keys.append(cx.txns.al, key.cell);
+        cx.next_seq += if (g.found_existing) 1 else 2;
+        cx.nodes.putAssumeCapacity(key, n);
+        g.value_ptr.keys.appendAssumeCapacity(key.cell);
         return n;
     }
 
@@ -1786,14 +1802,28 @@ pub const Context = struct {
         try cx.wroteNow(obj, c);
     }
 
-    /// Logs a write, and marks what is downstream at once, so that a read
-    /// later in the same transaction sees it.
-    fn wroteNow(cx: *Context, obj: Obj, c: Cell) Error!void {
-        try cx.txns.wrote(obj, c.class, c.offset, c.size);
-        const key: Key = .{ .obj = obj, .cell = cx.rt.offsets.get(.{ c.class, c.offset }) orelse return };
+    /// Whether an action may write `value` at `offset` of class `class`'s
+    /// part: no for what a step writes, and for a parameter past its limits.
+    /// What is no `$state` may be written.
+    pub fn mayWrite(cx: *const Context, class: TypeId, offset: u32, value: []const u8) error{ WrittenByStep, OutOfRange }!void {
+        const c = cx.rt.cells.items[cx.rt.offsets.get(.{ class, offset }) orelse return];
+        if (c.writer != null) return error.WrittenByStep;
+        if (c.param) |p| if (!p.allows(value)) return error.OutOfRange;
+    }
+
+    /// `Txns.wrote` for a host that writes fields itself (an undo log's):
+    /// a read later in the same transaction sees what was written.
+    pub fn wrote(cx: *Context, obj: Obj, class: TypeId, offset: u32, size: u32) Allocator.Error!void {
+        try cx.txns.wrote(obj, class, offset, size);
+        const key: Key = .{ .obj = obj, .cell = cx.rt.offsets.get(.{ class, offset }) orelse return };
         const n = cx.nodes.get(key) orelse return;
         n.marked += 1;
         cx.changed(key, null);
+    }
+
+    /// Logs a write, and marks what is downstream at once.
+    fn wroteNow(cx: *Context, obj: Obj, c: Cell) Error!void {
+        try cx.wrote(obj, c.class, c.offset, c.size);
     }
 
     /// `subscribe` by name; a step's name keeps the step itself run.
@@ -3946,4 +3976,55 @@ test "react: what an update did is counted and timed, one thread or several" {
         for (s) |x| try cx.txns.destroy(x);
         cx.txns.end();
     }
+}
+
+test "react: what is undone before a transaction's end is not heard of, nor left in derived values" {
+    const al = testing.allocator;
+    const Box = struct {
+        pub const _class = .{};
+        pub const _react = .{ .state = .{ "width", "height" }, .derived = .{ .area = area } };
+        width: i64 = 0,
+        height: i64 = 0,
+        fn area(c: *Ctx, _: *@This()) anyerror!i64 {
+            return try c.get(c.self(), @This(), "width") * try c.get(c.self(), @This(), "height");
+        }
+    };
+    var r: Registry = .{};
+    defer r.deinit(al);
+    try model.Static(.{Box}).register(&r);
+    var rt: React = .{ .r = &r, .al = al };
+    defer rt.deinit();
+    try rt.register(Box);
+    var cx: Context = .init(&rt, al);
+    defer cx.deinit();
+    const t = &cx.txns;
+
+    t.begin();
+    const box = try t.createAs(Box);
+    try cx.set(box, Box, "width", 3);
+    try cx.set(box, Box, "height", 4);
+    t.end();
+    const id = r.idOf(Box).?;
+    try testing.expectEqual(@as(i64, 12), try cx.get(box, Box, "area"));
+
+    t.begin();
+    const m = t.mark();
+    r.partAs(Box, box).?.width = 5;
+    try cx.wrote(box, id, @offsetOf(Box, "width"), 8);
+    try testing.expectEqual(@as(i64, 20), try cx.get(box, Box, "area"));
+    const gone = try t.createAs(Box);
+    try cx.set(gone, Box, "width", 2);
+    try testing.expectEqual(@as(i64, 0), try cx.get(gone, Box, "area"));
+    r.partAs(Box, box).?.width = 3;
+    t.cutBack(m);
+    try testing.expectEqual(@as(usize, 0), t.writes.items.len);
+    try testing.expectEqual(@as(i64, 12), try cx.get(box, Box, "area"));
+    // A write after the cut is heard as any other.
+    try t.set(box, Box, "width", 6);
+    t.end();
+    try testing.expectEqual(@as(i64, 24), try cx.get(box, Box, "area"));
+
+    t.begin();
+    try t.destroy(box);
+    t.end();
 }
