@@ -509,10 +509,13 @@ An action used to play four roles at once: a transaction over the object graph, 
 - `end` closes it. That is the safepoint: push marks downstream dirty, observed paths are pulled, the rendezvous waits for them, and post-update effects run.
 - Because structure changes only inside a transaction, the dependency graph is never rebuilt mid-propagation.
 - **No revert and no generic undo.** Mnemopyx is not comfortable using transaction revert as a general undo mechanism yet. The log keeps no before-images. Revert may be tried later as an experiment, perhaps first only to abandon a failed or cancelled transaction.
+- **What an undo kept elsewhere needs (built 2027-01-02, for atk4z’s actions kit).** Still no before-images here. `takeOut` destroys an object as far as any hook can tell but does not free it, `putBack` has it there again at the same address, and `free` lets it go for good. `cutBack(mark)` drops what the open transaction logged since `mark`, once the caller has put the values back: `end` hooks hear nothing of it, and a hook’s `cut` lets the reactive layer forget what it worked out meanwhile. A host that writes fields itself asks `Context.mayWrite` and tells `Context.wrote`.
 
 **Undo stays in Graven, as now:** replay, plus the inverses sheet edits have. Step writes and derived values are never recorded for undo; after an undo they recompute downstream.
 
 **Named actions stay in Graven (agreed by Mnemopyx).** An action is Graven’s unit of user intent: its name, keys, menus and icons, permission scopes, the classes and interfaces it applies to, and its entry in the saved action program. None of that is generic, so the registry is Graven’s, a user of the GOM. The link is one rule: running an action opens a gom4z transaction, the action writes and restructures inside it, and closing it triggers propagation.
+
+On 2027-01-02 Mnemopyx decided that the machinery for actions and undo is copied into atk4z and worked on there, and that Graven moves to it later. It is a user of gom4z there as it was in Graven.
 
 **Effects queue Graven actions (agreed).** Effects cannot write state. `ctx.dispatch(payload)` hands the payload to a queue the host gives `react`; Graven’s turns it into a named action. Each queued action runs as its own transaction and is its own entry in Graven’s undo history, linked to the action that caused it. Without a host, gom4z runs a dispatched closure in a new transaction.
 
