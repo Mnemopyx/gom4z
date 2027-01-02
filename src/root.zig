@@ -50,6 +50,13 @@ pub const react = @import("react.zig");
 /// document's objects.
 pub const React = react.React;
 pub const Context = react.Context;
+/// Where the reactive layer's threads come from: taken and released.
+pub const threads = @import("threads.zig");
+pub const Threads = threads.Threads;
+/// What the reactive layer records of its work, chosen in the program's root
+/// file (`pub const gom4z_options`).
+pub const measure = @import("measure.zig");
+pub const Options = measure.Options;
 /// Signals from one scope to another: links, and the filters that say when.
 pub const links = @import("links.zig");
 pub const Segment = model.Segment;
@@ -82,6 +89,7 @@ test {
     _ = uses;
     _ = txn;
     _ = react;
+    _ = threads;
     _ = links;
     _ = units;
     _ = transform;
