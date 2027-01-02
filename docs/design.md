@@ -442,6 +442,19 @@ The reference dependency tree must be explicit and well understood (Mnemopyx, 20
 - **In the inspector:** for the chosen object, what it reads and what reads it, by field and step, with each node’s version, stale mark, last run time and the thread that ran it. A trace per safepoint answers “why did this change?”: the action’s writes, then each step run, its writes and the cutoffs that stopped the spread.
 - **Checked:** in debug builds `react.check()` compares the object graph with a fresh walk of the pointer maps, as `Uses.check` does.
 
+### What is recorded of it
+
+Mnemopyx, 2027-01-02: low-cost instrumentation, as a compile-time decision. The program’s root file chooses, as for `std_options`: `pub const gom4z_options: gom.Options = .{ .measure = .timed, .clock = now };` (`src/measure.zig`). What is not chosen is not compiled; off is the default, and tests have everything.
+
+| `measure` | Records |
+| --- | --- |
+| `.off` | nothing |
+| `.counts` | computations run, independent groups, computations in the largest, what threads left to be done serially, threads that took part |
+| `.timed` | also the time of each stage (marking, effects before, working out the groups, updating, effects after), of the slowest group, and of waiting for other threads |
+| `.traced` | also `Context.trace`, every node’s part in the last update |
+
+`Context.takeCounts()` gives all since it was last asked, with the last update and the worst one; a host asks after each frame. The clock is the host’s, as a page has none of its own. The groups are worked out with one thread too, so that the figures say whether more threads would pay: `updating` cannot get shorter than `slowest`.
+
 ### Concurrent propagation
 
 Block updates to independent parts of the model propagate on separate threads; each waits at a rendezvous for the dependents downstream of it to deliver before it proceeds (Mnemopyx, 2026-12-19).
@@ -451,6 +464,8 @@ Block updates to independent parts of the model propagate on separate threads; e
 - **Rendezvous.** The action that made the block update is the origin: it fans out to its partitions and waits at a rendezvous until every observed path in them has delivered, so the action’s safepoint ends only when all propagation inside it has. Joins inside a partition are smaller rendezvous of the same kind: a step on a sheet that reads two other sheets runs once both have delivered.
 - **What a thread may touch.** A node writes only fields of the object it runs on, and only fields its step declares; each field has one writing step (two steps declaring the same field are refused at registration), so writes never overlap. It reads its own object, upstream nodes’ outputs (finished, ordered by the join) and fields not dirty in this safepoint (stable until it ends). A dynamic read of a dirty object not yet delivered waits for it, adding a join at run time; a wait that would close a loop is the run-time cycle and is flagged. Steps do not create or destroy objects or change references: structure changes are actions, so the graph does not change while propagation runs. Scratch memory is per thread.
 - **Safepoints and moves.** Propagation runs inside the safepoint window: no action runs, objects are not moved or compacted, and `Uses` is only read. Moves, compaction and the reverse index’s updates happen before propagation starts or after it ends. Readers (a frame being drawn, an export) see the state before the action or the state after all of it, never a partition half done.
+- **As built.** Each partition runs whole on one thread, paths that meet again included, and the largest one is how long it takes (Mnemopyx, 2027-01-02); nothing counts inputs across threads.
+- **Where the threads come from** (Mnemopyx, 2027-01-02: “an interface: take and release”). `React.lender` is a `Threads` (`src/threads.zig`): `take(ctx, work) ?*Taken` takes a thread and has it run the work, `release(ctx, thread)` returns once that is done and gives the thread back. Null from `take` means there is none, and the work is run on the calling thread. The work says what it is: `.propagation`, a share the caller waits for, or `.deferred`, a deferred step’s computation, which the host may accept and run later. `Threads.started` (the default) starts a thread for each; `Threads.none`, and any build with one thread, has none. There is no pool yet: that is for when measurements ask for one. The idle settler still has a thread of its own, if a host starts it.
 - **Determinism.** The result does not depend on thread timing: a node runs only when all its inputs are final, and writes are disjoint, so the values equal those of running the graph in order on one thread. Traces, problem flags and error lists are merged at the rendezvous in graph order (step order, then object index), so two runs give the same trace. A single-threaded build or target runs the same graph in that order.
 - **Costly steps.** A step marked `.cost = .deferred` (the sketch solver, OCCT solids) is not waited for. At the safepoint it is given its inputs’ versions and runs on a background thread; its output fields are marked pending, and readers see the previous value marked pending. When it finishes, its writes are committed at the next safepoint if the inputs’ versions still match, and propagate on from there like any write; if an input changed meanwhile, the result is dropped and the step runs again with the newer inputs. Inline steps (the default) are waited for at the rendezvous.
 
@@ -576,7 +591,7 @@ A derived value's result is kept by the layer, never in the object: `Context.nod
 - Should only actions change structure (create or destroy objects, change references), as proposed, or may a step create objects that are published at its join?
 - While an inline propagation runs long, does a frame wait for it (proposed), or draw the state before it, which needs that state kept?
 - A deferred step’s result that is stale on arrival: dropped and rerun (proposed), or committed, then rerun?
-- Does the propagation pool share threads with Graven’s other jobs (3D mesh jobs, glyph fields), or have its own?
+- Does the propagation pool share threads with Graven’s other jobs (3D mesh jobs, glyph fields), or have its own? The host decides, as it lends the threads (`React.lender`, 2027-01-02).
 - Should post effects run before the safepoint closes (proposed: yes, so `react.settled()` covers them) or after, overlapping the next action?
 
 ## Classes a reader lacks (built 2026-12-20)

@@ -38,8 +38,9 @@
 //!   marks them undefined for Valgrind until pulled, so a plain field read
 //!   of a stale value shows at once.
 //! - **Introspection.** The graph is data: `depsOf`, `subsOf`, `dump`
-//!   (text) and `dumpDot` (Graphviz); `trace` lists what the last
-//!   safepoint did.
+//!   (text) and `dumpDot` (Graphviz); `counts` is how much was done and how
+//!   long it took, `trace` what the last safepoint did, where the program
+//!   asks for them (`measure.zig`).
 //!
 //! Dependencies: a step's are declared (`reads`, and through references
 //! `via`) and known before it runs; a derived value's, and any extra read
@@ -54,6 +55,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
 const txn = @import("txn.zig");
+const Threads = @import("threads.zig").Threads;
+const Taken = @import("threads.zig").Taken;
+const measure = @import("measure.zig");
+pub const Counts = measure.Counts;
+pub const Update = measure.Update;
 const Registry = model.Registry;
 const Obj = model.Obj;
 const RefSlot = model.RefSlot;
@@ -265,16 +271,18 @@ pub const Node = struct {
 const no_comp = std.math.maxInt(u32);
 
 /// A deferred step's work: its inputs prepared on the calling thread, the
-/// computation on a thread of its own, committed later if still current.
+/// computation on a thread taken for it, committed later if still current.
 pub const DeferredJob = struct {
     data: *anyopaque,
-    thread: ?std.Thread = null,
+    /// Null: there was none, and it was computed on the calling thread.
+    thread: ?*Taken = null,
     done: std.atomic.Value(bool) = .init(false),
     /// The clock when its inputs were taken.
     prepared_at: u64,
     compute: *const fn (data: *anyopaque) void,
 
-    fn main(j: *DeferredJob) void {
+    fn main(data: *anyopaque) void {
+        const j: *DeferredJob = @ptrCast(@alignCast(data));
         j.compute(j.data);
         j.done.store(true, .release);
     }
@@ -291,9 +299,14 @@ const DeferredOps = struct {
 /// apply after the rendezvous.
 pub const Worker = struct {
     cx: *Context,
+    /// What all of them share, each taking the next part until none is left.
+    parts: []const std.ArrayList(*Node) = &.{},
+    next: *std.atomic.Value(usize),
     /// The place in order of the node being run.
     at: u32 = 0,
     runs: u64 = 0,
+    /// The longest any of its parts took.
+    slowest: u64 = 0,
     retry: std.ArrayList(*Node) = .empty,
     deps: std.ArrayList(struct { n: *Node, deps: std.ArrayList(Key) }) = .empty,
     rewire: std.ArrayList(*Node) = .empty,
@@ -596,6 +609,11 @@ pub const React = struct {
     /// threads; the transaction's end waits for all of them (the
     /// rendezvous). A context's allocator must then be thread-safe.
     threads: u16 = 1,
+    /// Where those threads, and the ones for deferred steps, come from; the
+    /// host may lend its own. Work given no thread runs on the calling one.
+    /// (The settler has a thread of its own, if it is started.) Not changed
+    /// while a context has a deferred step pending.
+    lender: Threads = .started,
     /// Idle settling's worker.
     settler: Settler = .{},
 
@@ -1087,18 +1105,6 @@ pub const Settler = struct {
     }
 };
 
-/// How much was done, for tests and profiling.
-pub const Counts = struct {
-    /// Computations (derived values, steps, effects) run.
-    runs: u64 = 0,
-    /// Parts run on separate threads at the last safepoint.
-    parts: usize = 0,
-    /// Nodes settled in the background.
-    settled: u64 = 0,
-    /// Fields found written outside a transaction.
-    outside_writes: usize = 0,
-};
-
 /// What the layer keeps of one set of objects (a document's, a
 /// background job's copy's): its transactions, which cell reads which,
 /// what is dirty and what is observed. The functions here are the engine's,
@@ -1136,7 +1142,10 @@ pub const Context = struct {
     /// are staged, not applied.
     settling: bool = false,
 
+    /// What was done since `takeCounts`, and in the update under way, as
+    /// far as the program has chosen to have it recorded (`measure.zig`).
     counts: Counts = .{},
+    update: Update = .{},
 
     /// The layer's hook into transactions, and rules with it alone. A host
     /// with hooks of its own, or other limits, gives rules holding it.
@@ -1463,11 +1472,25 @@ pub const Context = struct {
         cx.noteIn(w, if (err == error.Cycle) .cycle else .failed, key);
     }
 
+    /// What was done since this was last asked (a host asks after each
+    /// frame); nothing where the program does not have it recorded.
+    pub fn takeCounts(cx: *Context) Counts {
+        cx.quiet();
+        defer cx.counts = .{};
+        return cx.counts;
+    }
+
+    fn ranOne(cx: *Context, w: ?*Worker) void {
+        if (!measure.counting) return;
+        if (w) |wk| wk.runs += 1 else cx.counts.runs += 1;
+    }
+
     fn note(cx: *Context, ev: Event, key: Key) void {
         cx.noteIn(null, ev, key);
     }
 
     fn noteIn(cx: *Context, w: ?*Worker, ev: Event, key: Key) void {
+        if (!measure.tracing) return;
         if (w) |wk| {
             wk.trace.append(cx.txns.al, .{ .order = wk.at, .e = .{ .event = ev, .key = key } }) catch {};
         } else cx.trace.append(cx.txns.al, .{ .event = ev, .key = key }) catch {};
@@ -1596,7 +1619,7 @@ pub const Context = struct {
             cx.txns.al.free(buf);
             return false;
         };
-        if (w) |wk| wk.runs += 1 else cx.counts.runs += 1;
+        cx.ranOne(w);
         if (w) |wk| {
             wk.deps.append(cx.txns.al, .{ .n = n, .deps = deps }) catch cx.problemIn(w, n.key, error.OutOfMemory);
             deps = .empty;
@@ -1645,7 +1668,7 @@ pub const Context = struct {
         var ctx: Ctx = .{ .cx = cx, .key = n.key, .deps = &dyn, .staged = &staged, .allowed = cell.writes, .worker = w };
         const res = if (cell.call) |f| f.run(f.ctx, &ctx, n.key.obj, &.{}) else cell.run.?(&ctx, n.key.obj);
         if (w != null or cx.settling) if (res) |_| {} else |e| if (e == error.Conflict) return false;
-        if (w) |wk| wk.runs += 1 else cx.counts.runs += 1;
+        cx.ranOne(w);
         cx.recordDyn(n, dyn.items, w);
         n.dirty = false;
         n.ran = true;
@@ -1843,6 +1866,13 @@ pub const Context = struct {
 
     /// The transaction's end: structure, then push, then observed pulls.
     fn safepoint(cx: *Context, rec: *const txn.Record) !void {
+        const began = measure.now();
+        const ran = cx.counts.runs;
+        if (measure.counting) cx.update = .{};
+        defer if (measure.counting) {
+            cx.update.runs = cx.counts.runs - ran;
+            cx.counts.add(cx.update);
+        };
         try cx.refresh();
         cx.trace.clearRetainingCapacity();
         cx.problems.clearRetainingCapacity();
@@ -1863,9 +1893,18 @@ pub const Context = struct {
             const n = cx.nodes.get(key).?;
             if (n.marked > 0) n.marked -= 1 else cx.changed(key, null);
         }
+        const marked = measure.now();
         try cx.runEffects(.pre);
+        const readied = measure.now();
         try cx.pullObserved();
+        const pulled = measure.now();
         try cx.runEffects(.post);
+        if (measure.timing) {
+            cx.update.marking = marked -| began;
+            cx.update.before = readied -| marked;
+            cx.update.updating = (pulled -| readied) -| cx.update.planning;
+            cx.update.after = measure.now() -| pulled;
+        }
         if (cx.rt.check_writes) try cx.takeShadows();
         if (cx.rt.poison_dirty and cx.rt.settler.thread == null) try cx.poisonDirty();
     }
@@ -1961,7 +2000,7 @@ pub const Context = struct {
             if (n.shadow.len == 0 or logged.contains(n.key) or destroyed.contains(n.key.obj)) continue;
             const f = cx.fieldOf(n) orelse continue;
             if (std.mem.eql(u8, f, n.shadow)) continue;
-            cx.counts.outside_writes += 1;
+            if (measure.counting) cx.counts.outside_writes += 1;
             cx.problem(n.key, error.WrittenOutsideTransaction);
             var b: [160]u8 = undefined;
             std.log.scoped(.gom).warn("$state {s} changed outside a transaction (not propagated): write it with Txns.set", .{cx.cellName(n.key, &b)});
@@ -2004,7 +2043,7 @@ pub const Context = struct {
             n.teardown = null;
             t.run(t.ctx);
         }
-        cx.counts.runs += 1;
+        cx.ranOne(null);
         var dyn: std.ArrayList(Key) = .empty;
         defer dyn.deinit(cx.txns.al);
         var ctx: Ctx = .{ .cx = cx, .key = n.key, .deps = &dyn, .no_pull = pre, .is_effect = true };
@@ -2071,10 +2110,62 @@ pub const Context = struct {
             } else if (n.subscribers > 0) try want.append(cx.txns.al, n);
         }
         std.mem.sort(*Node, want.items, {}, lessSeq);
-        cx.counts.parts = 0;
-        if (threaded and cx.rt.threads > 1 and want.items.len > 1) try cx.concurrent(want.items);
-        for (want.items) |n| cx.ensure(n.key);
+        const concurrently = threaded and cx.rt.threads > 1 and want.items.len > 1;
+        if (!concurrently and (!measure.counting or want.items.len == 0)) {
+            for (want.items) |n| cx.ensure(n.key);
+            return;
+        }
+        const began = measure.now();
+        var plan: Plan = .{};
+        defer plan.deinit(cx.txns.al);
+        cx.makePlan(&plan, want.items) catch |e| {
+            // (Only to count: no memory for that is no reason to stop.)
+            if (concurrently) return e;
+            for (want.items) |n| cx.ensure(n.key);
+            return;
+        };
+        if (measure.counting) {
+            cx.update.groups = @intCast(plan.parts.items.len);
+            for (plan.parts.items) |part| {
+                var steps: u32 = 0;
+                for (part.items) |n| steps += @intFromBool(cx.rt.cells.items[n.key.cell].kind != .state);
+                cx.update.largest = @max(cx.update.largest, steps);
+            }
+            cx.update.planning = measure.now() -| began;
+        }
+        if (concurrently and plan.parts.items.len > 1) {
+            try cx.concurrent(&plan);
+            for (want.items) |n| cx.ensure(n.key);
+            return;
+        }
+        // One at a time: a part's time is that of all in it somebody wants.
+        for (want.items) |n| {
+            const from = measure.now();
+            cx.ensure(n.key);
+            if (measure.timing and n.comp != no_comp) {
+                const took = &plan.times.items[n.comp];
+                took.* += measure.now() -| from;
+                cx.update.slowest = @max(cx.update.slowest, took.*);
+            }
+        }
     }
+
+    /// What an update has to work out: everything dirty upstream of what is
+    /// wanted, upstream first, and its parts, which share no node.
+    const Plan = struct {
+        order: std.ArrayList(*Node) = .empty,
+        parts: std.ArrayList(std.ArrayList(*Node)) = .empty,
+        /// How long each part took (kept only where it is timed).
+        times: std.ArrayList(u64) = .empty,
+
+        fn deinit(p: *Plan, al: Allocator) void {
+            for (p.order.items) |n| n.comp = no_comp;
+            for (p.parts.items) |*x| x.deinit(al);
+            p.parts.deinit(al);
+            p.order.deinit(al);
+            p.times.deinit(al);
+        }
+    };
 
     fn visit(cx: *Context, n: *Node, seen: *std.AutoHashMapUnmanaged(*Node, u8), order: *std.ArrayList(*Node)) Allocator.Error!void {
         if (!n.dirty or cx.rt.cells.items[n.key.cell].kind == .effect) return;
@@ -2096,65 +2187,62 @@ pub const Context = struct {
         return x;
     }
 
-    /// Plans what `roots` need (everything dirty upstream, upstream first),
-    /// splits it into parts sharing no node, runs the parts on worker
-    /// threads, and waits for all of them (the rendezvous). What a worker
-    /// could not run (it read something of another part, or not yet up to
-    /// date) is left dirty for the serial pass.
-    fn concurrent(cx: *Context, roots: []const *Node) Allocator.Error!void {
+    fn makePlan(cx: *Context, plan: *Plan, roots: []const *Node) Allocator.Error!void {
+        const al = cx.txns.al;
         var seen: std.AutoHashMapUnmanaged(*Node, u8) = .empty;
-        defer seen.deinit(cx.txns.al);
-        var order: std.ArrayList(*Node) = .empty;
-        defer order.deinit(cx.txns.al);
-        for (roots) |n| try cx.visit(n, &seen, &order);
-        const len: u32 = @intCast(order.items.len);
-        if (len < 2) return;
-        const parent = try cx.txns.al.alloc(u32, len);
-        defer cx.txns.al.free(parent);
+        defer seen.deinit(al);
+        for (roots) |n| try cx.visit(n, &seen, &plan.order);
+        const order = plan.order.items;
+        const parent = try al.alloc(u32, order.len);
+        defer al.free(parent);
         for (parent, 0..) |*p, i| p.* = @intCast(i);
-        for (order.items, 0..) |n, i| for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| if ((seen.get(dn) orelse 0) == 2) {
+        for (order, 0..) |n, i| for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| if ((seen.get(dn) orelse 0) == 2) {
             const a = find(parent, @intCast(i));
             const b = find(parent, dn.order);
             if (a != b) parent[@max(a, b)] = @min(a, b);
         };
         // Parts, numbered by their first node in order.
-        var parts: std.ArrayList(std.ArrayList(*Node)) = .empty;
-        defer {
-            for (parts.items) |*p| p.deinit(cx.txns.al);
-            parts.deinit(cx.txns.al);
-        }
-        var index = try cx.txns.al.alloc(u32, len);
-        defer cx.txns.al.free(index);
+        const index = try al.alloc(u32, order.len);
+        defer al.free(index);
         @memset(index, no_comp);
-        for (order.items, 0..) |n, i| {
+        for (order, 0..) |n, i| {
             const root = find(parent, @intCast(i));
             if (index[root] == no_comp) {
-                index[root] = @intCast(parts.items.len);
-                try parts.append(cx.txns.al, .empty);
+                index[root] = @intCast(plan.parts.items.len);
+                try plan.parts.append(al, .empty);
+                if (measure.timing) try plan.times.append(al, 0);
             }
             n.comp = index[root];
-            try parts.items[index[root]].append(cx.txns.al, n);
+            try plan.parts.items[index[root]].append(al, n);
         }
-        defer for (order.items) |n| {
-            n.comp = no_comp;
-        };
-        if (parts.items.len < 2) return;
-        cx.counts.parts = parts.items.len;
+    }
 
-        const nw = @min(cx.rt.threads, parts.items.len);
+    /// Runs the parts of a plan on several threads, and waits for all of
+    /// them (the rendezvous). What a worker could not run (it read something
+    /// of another part, or not yet up to date) is then run serially.
+    fn concurrent(cx: *Context, plan: *const Plan) Allocator.Error!void {
+        const parts = plan.parts.items;
+        const nw = @min(cx.rt.threads, parts.len);
+        var next: std.atomic.Value(usize) = .init(0);
         const workers = try cx.txns.al.alloc(Worker, nw);
         defer {
             for (workers) |*w| w.deinit(cx.txns.al);
             cx.txns.al.free(workers);
         }
-        for (workers) |*w| w.* = .{ .cx = cx };
-        var next: std.atomic.Value(usize) = .init(0);
-        const threads = try cx.txns.al.alloc(?std.Thread, nw);
+        for (workers) |*w| w.* = .{ .cx = cx, .parts = parts, .next = &next };
+        const threads = try cx.txns.al.alloc(?*Taken, nw);
         defer cx.txns.al.free(threads);
         @memset(threads, null);
-        for (threads[1..], workers[1..]) |*t, *w| t.* = std.Thread.spawn(.{}, work, .{ w, parts.items, &next }) catch null;
-        work(&workers[0], parts.items, &next);
-        for (threads) |t| if (t) |th| th.join(); // the rendezvous
+        const lender = cx.rt.lender;
+        for (threads[1..], workers[1..]) |*t, *w| {
+            t.* = lender.take(lender.ctx, .{ .kind = .propagation, .run = work, .data = w });
+            if (t.* == null) break; // the others share its part
+            if (measure.counting) cx.update.threads += 1;
+        }
+        work(&workers[0]);
+        const done = measure.now();
+        for (threads) |t| if (t) |th| lender.release(lender.ctx, th); // the rendezvous
+        if (measure.timing) cx.update.waiting = measure.now() -| done;
 
         // Applied in order, on this thread: recorded dependencies, the
         // trace and problems, then what must run serially.
@@ -2165,7 +2253,11 @@ pub const Context = struct {
         var probs: std.ArrayList(struct { order: u32, p: Problem }) = .empty;
         defer probs.deinit(cx.txns.al);
         for (workers) |*w| {
-            cx.counts.runs += w.runs;
+            if (measure.counting) {
+                cx.counts.runs += w.runs;
+                cx.update.redone += @intCast(w.retry.items.len);
+                cx.update.slowest = @max(cx.update.slowest, w.slowest);
+            }
             for (w.deps.items) |*d| cx.setDeps(d.n, &d.deps) catch {};
             for (w.rewire.items) |n| cx.wireStep(n) catch {};
             try retry.appendSlice(cx.txns.al, w.retry.items);
@@ -2194,12 +2286,17 @@ pub const Context = struct {
         for (retry.items) |n| cx.ensure(n.key);
     }
 
-    fn work(w: *Worker, parts: []const std.ArrayList(*Node), next: *std.atomic.Value(usize)) void {
+    fn work(data: *anyopaque) void {
+        const w: *Worker = @ptrCast(@alignCast(data));
         const cx = w.cx;
         while (true) {
-            const i = next.fetchAdd(1, .acq_rel);
-            if (i >= parts.len) return;
-            nodes: for (parts[i].items) |n| {
+            const i = w.next.fetchAdd(1, .acq_rel);
+            if (i >= w.parts.len) return;
+            const began = measure.now();
+            defer if (measure.timing) {
+                w.slowest = @max(w.slowest, measure.now() -| began);
+            };
+            nodes: for (w.parts[i].items) |n| {
                 w.at = n.order;
                 if (!n.dirty) continue;
                 var any = !n.ran;
@@ -2250,7 +2347,7 @@ pub const Context = struct {
             cx.problemIn(w, n.key, e);
             return true;
         };
-        if (w) |wk| wk.runs += 1 else cx.counts.runs += 1;
+        cx.ranOne(w);
         cx.recordDyn(n, dyn.items, w);
         n.dirty = false;
         n.ran = true;
@@ -2261,16 +2358,23 @@ pub const Context = struct {
             return true;
         };
         job.* = .{ .data = data, .prepared_at = at, .compute = cell.deferred.?.compute };
-        if (threaded) job.thread = std.Thread.spawn(.{}, DeferredJob.main, .{job}) catch null;
+        const lender = cx.rt.lender;
+        if (threaded) job.thread = lender.take(lender.ctx, .{ .kind = .deferred, .run = DeferredJob.main, .data = job });
         if (job.thread == null) DeferredJob.main(job); // no thread: computed here
         n.job = job;
         cx.noteIn(w, .ran, n.key);
         return true;
     }
 
+    fn releaseThread(cx: *Context, job: *DeferredJob) void {
+        const t = job.thread orelse return;
+        job.thread = null;
+        cx.rt.lender.release(cx.rt.lender.ctx, t);
+    }
+
     fn dropJob(cx: *Context, n: *Node) void {
         const job = n.job orelse return;
-        if (threaded) if (job.thread) |t| t.join();
+        cx.releaseThread(job);
         cx.rt.cells.items[n.key.cell].deferred.?.free(cx.txns.al, job.data);
         cx.txns.al.destroy(job);
         n.job = null;
@@ -2302,8 +2406,7 @@ pub const Context = struct {
         cx.txns.begin();
         for (ready.items) |n| {
             const job = n.job.?;
-            if (threaded) if (job.thread) |t| t.join();
-            job.thread = null;
+            cx.releaseThread(job);
             var stale = false;
             for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| if (dn.changed_at > job.prepared_at) {
                 stale = true;
@@ -2578,7 +2681,9 @@ pub const Context = struct {
         cx.settling = false;
         if (n.dirty) {
             cx.settle_skip.put(cx.txns.al, n, {}) catch return false;
-        } else cx.counts.settled += 1;
+        } else if (measure.counting) {
+            cx.counts.settled += 1;
+        }
         return true;
     }
 };
@@ -2935,7 +3040,7 @@ test "react: independent parts propagate on separate threads, the end waits for 
     f.cx.txns.begin();
     for (0..chains) |i| for (0..3) |j| try cx.set(objs[i][j], Sheet, "input", @intCast(i * 100 + j));
     f.cx.txns.end();
-    try testing.expectEqual(@as(usize, chains), cx.counts.parts);
+    try testing.expectEqual(@as(u32, chains), cx.counts.last.groups);
     for (0..chains) |i| {
         const base: i64 = @intCast(i * 100);
         try testing.expectEqual(3 * base + 3, f.r.partAs(Sheet, objs[i][2]).?.values);
@@ -3597,7 +3702,7 @@ test "react: a script's functions run only on the calling thread" {
     f.cx.txns.begin();
     for (os, 0..) |o, i| try d.setLength(cx, o, "reach", @floatFromInt(30 + i), LinkDef.units.mm);
     f.cx.txns.end();
-    try testing.expect(cx.counts.parts > 1);
+    try testing.expect(cx.counts.last.groups > 1);
     try testing.expectEqual(@as(usize, 32), d.holds);
     try testing.expectEqual(@as(usize, 0), Where.elsewhere.load(.monotonic));
     for (os, 0..) |o, i| try testing.expectEqual(@as(f64, @floatFromInt(48 + i)) / 2, cx.rt.r.number(cx.rt.r.fieldOf(o, "end").?.ptr, d.f64_t).?);
@@ -3755,6 +3860,122 @@ test "react: settled without a thread, a few nodes at a time" {
     try cx.txns.destroy(c);
     try cx.txns.destroy(a);
     cx.txns.end();
+}
+
+/// A host with so many threads to lend, for the tests: it counts them.
+const Lending = struct {
+    free: u32,
+    taken: [2]u32 = @splat(0),
+    refused: u32 = 0,
+    out: u32 = 0,
+
+    fn threads(l: *Lending) Threads {
+        return .{ .ctx = l, .take = take, .release = release };
+    }
+    fn take(ctx: ?*anyopaque, w: @import("threads.zig").Work) ?*Taken {
+        const l: *Lending = @ptrCast(@alignCast(ctx));
+        const t = if (l.out < l.free) Threads.started.take(null, w) else null;
+        if (t == null) {
+            l.refused += 1;
+            return null;
+        }
+        l.out += 1;
+        l.taken[@backingInt(w.kind)] += 1;
+        return t;
+    }
+    fn release(ctx: ?*anyopaque, t: *Taken) void {
+        const l: *Lending = @ptrCast(@alignCast(ctx));
+        Threads.started.release(null, t);
+        l.out -= 1;
+    }
+};
+
+test "react: threads are the host's to lend; what gets none is done by the calling thread" {
+    for ([_]u32{ 0, 1, 3 }) |free| {
+        var f: Fixture = .{};
+        try f.init(.{ Sheet, Part });
+        defer f.deinit();
+        try f.rt.register(Sheet);
+        try f.rt.register(Part);
+        const cx = &f.cx;
+        var host: Lending = .{ .free = free };
+        f.rt.threads = 4;
+        f.rt.lender = host.threads();
+        _ = try f.rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
+        _ = try f.rt.step(.{ .name = "part.solve", .on = Part, .reads = .{"size"}, .writes = .{"solid"}, .deferred = .{ .prepare = Solve.prepare, .compute = Solve.compute, .commit = Solve.commit } });
+        var sheets: [6]Obj = undefined;
+        cx.txns.begin();
+        for (&sheets) |*s| s.* = try cx.txns.createAs(Sheet);
+        const part = try cx.txns.createAs(Part);
+        cx.txns.end();
+        for (sheets) |s| _ = try cx.subscribe(s, Sheet, "values");
+
+        cx.txns.begin();
+        for (sheets, 1..) |s, i| try cx.set(s, Sheet, "input", @intCast(i));
+        cx.txns.end();
+        const u = cx.counts.last;
+        for (sheets, 1..) |s, i| try testing.expectEqual(@as(i64, @intCast(i)), f.r.partAs(Sheet, s).?.values);
+        try testing.expectEqual(@as(u32, 6), u.groups);
+        try testing.expectEqual(@as(u32, if (threaded) 1 + free else 1), u.threads);
+        try testing.expectEqual(@as(u32, 0), host.out);
+
+        _ = try cx.subscribe(part, Part, "solid");
+        cx.txns.begin();
+        try cx.set(part, Part, "size", 6);
+        cx.txns.end();
+        cx.settled();
+        try testing.expectEqual(@as(i64, 12), f.r.partAs(Part, part).?.solid);
+        try testing.expectEqual(free > 0 and threaded, host.taken[0] > 0);
+        try testing.expectEqual(@as(u32, 0), host.out);
+        cx.txns.begin();
+        for (sheets) |s| try cx.txns.destroy(s);
+        try cx.txns.destroy(part);
+        cx.txns.end();
+    }
+}
+
+test "react: what an update did is counted and timed, one thread or several" {
+    for ([_]u16{ 1, 4 }) |threads| {
+        var f: Fixture = .{};
+        try f.init(.{Sheet});
+        defer f.deinit();
+        try f.rt.register(Sheet);
+        f.rt.threads = threads;
+        const cx = &f.cx;
+        _ = try f.rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
+        // Three that stand alone, and a total of two others.
+        var s: [6]Obj = undefined;
+        var refs: [2]model.Ref(Sheet) = undefined;
+        cx.txns.begin();
+        for (&s) |*x| x.* = try cx.txns.createAs(Sheet);
+        refs = .{ .of(s[3]), .of(s[4]) };
+        f.r.partAs(Sheet, s[5]).?.sources = &refs;
+        cx.txns.end();
+        for (s) |x| _ = try cx.subscribe(x, Sheet, "values");
+        _ = cx.takeCounts();
+
+        cx.txns.begin();
+        for (s) |x| try cx.set(x, Sheet, "input", 1);
+        cx.txns.end();
+        cx.txns.begin();
+        try cx.set(s[0], Sheet, "input", 2);
+        cx.txns.end();
+        const c = cx.takeCounts();
+        try testing.expectEqual(@as(u64, 2), c.updates);
+        try testing.expectEqual(@as(u64, 7), c.runs);
+        try testing.expectEqual(@as(u64, 1), c.last.runs);
+        try testing.expectEqual(@as(u32, 1), c.last.groups);
+        try testing.expectEqual(@as(u64, 6), c.worst.runs);
+        try testing.expectEqual(@as(u32, 4), c.worst.groups);
+        try testing.expectEqual(@as(u32, 3), c.worst.largest);
+        try testing.expectEqual(@as(u32, 0), c.worst.redone);
+        try testing.expect(c.worst.slowest > 0 and c.worst.slowest <= c.worst.updating);
+        try testing.expectEqual(c.time, c.worst.time() + c.last.time());
+        try testing.expectEqual(@as(u64, 0), cx.takeCounts().updates);
+        cx.txns.begin();
+        for (s) |x| try cx.txns.destroy(x);
+        cx.txns.end();
+    }
 }
 
 test "react: what is undone before a transaction's end is not heard of, nor left in derived values" {
