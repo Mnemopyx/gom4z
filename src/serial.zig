@@ -55,7 +55,16 @@ const Identity = identity.Identity;
 /// 2: the file carries its type descriptors (`"types"`).
 pub const version = 2;
 
-pub const WriteError = std.Io.Writer.Error || Allocator.Error;
+pub const WriteError = std.Io.Writer.Error || Allocator.Error || error{
+    /// An object whose class is stored as another: what is written is what
+    /// `copy.Copier` makes of it (`.way = .store`).
+    NotStored,
+};
+
+/// That nothing in `order` is to be stored as something else.
+pub fn allStored(r: *const Registry, order: []const Obj) error{NotStored}!void {
+    for (order) |o| if (r.get(o.type).?.type.class.stored != null) return error.NotStored;
+}
 
 /// Objects saved in other files of one set (an archive's entries), each
 /// by its number in the set. A file written with it holds a reference to
@@ -322,6 +331,7 @@ pub fn writeJsonWith(r: *const Registry, al: Allocator, roots: []const Obj, w: *
         try s.endObject();
     }
     try s.endArray();
+    try allStored(r, order.items);
     // Every type the objects' values are made of, described (Mnemopyx,
     // 2026-12-20: "The new type descriptors should be serialized into the
     // file"): the file says what shape it was written in.
@@ -483,8 +493,9 @@ pub fn collectWith(r: *const Registry, al: Allocator, t: TypeId, list: *std.Arra
         .optional => |o| try collectWith(r, al, o.child, list, at, refs),
         .array => |a| try collectWith(r, al, a.child, list, at, refs),
         .pointer => |p| try collectWith(r, al, p.child, list, at, refs),
-        .ref => |target| {
-            if (refs) |x| if (x.shallow) |sh| if (sh(x.ctx, target)) {
+        .ref => |to| {
+            const target = r.storedOf(to);
+            if (refs) |x| if (x.shallow) |sh| if (sh(x.ctx, to)) {
                 const tg = try at.getOrPut(al, target);
                 if (!tg.found_existing) {
                     tg.value_ptr.* = @intCast(list.items.len);
@@ -562,7 +573,7 @@ fn shapeInto(r: *const Registry, t: TypeId, h: *std.hash.Wyhash, top: bool) void
             h.update(@tagName(p.size));
             shapeInto(r, p.child, h, false);
         },
-        .ref => |target| shapeInto(r, target, h, false),
+        .ref => |target| shapeInto(r, r.storedOf(target), h, false),
         // A function's type: its parameters and result by shape (named
         // types by name), so code compiled elsewhere hashes it the same.
         .@"fn" => |g| {

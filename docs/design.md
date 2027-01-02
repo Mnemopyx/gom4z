@@ -773,6 +773,7 @@ gom4z is its own repository, github.com/Mnemopyx/gom4z (MIT), and work happens o
 | Methods: operations on a base, same-named methods, dispatch by class; constant-time `isA` | 3c8324c (first use: zparades composites, `validate` / `placement` / `build`, zparades bea043e) |
 | The table a constant; `TypeDef`, one way to put types together, and its builder | 28 Dec |
 | Interfaces as types, said by classes and checked once; packed structs saved by their bits | 28 Dec |
+| Classes stored as others; what an object holds given back when it is destroyed | 2 Jan |
 
 **Planned (not built):**
 
@@ -806,6 +807,27 @@ One value with the objects it reaches, for what is saved outside an object tree 
 `Copier` (`src/copy.zig`) copies objects whole from one place in memory to another: `object(o)` for each wanted, `value(t, from, to)` for a value held in none, then `finish`. A copy is what writing the originals and reading them back would give, without the file: nothing shared with the originals (slices, lists and values held out of line are made again), references to the copies of what they referred to, `.unsaved` fields and those a file cannot hold at their defaults, `_saved` applied, a type with a form of its own put through it. It is for giving a thread objects of its own (Mnemopyx, 23 Dec: the event thread never shares with work that takes longer than a frame).
 
 A value with nothing outside itself and nothing left out is its bytes, copied with the object it is in; which types those are is worked out from the type table once a copier, so only slices, references and the like are visited. Copying only reads the originals, so several threads may copy the same ones while none changes them.
+
+## Stored objects (built 2027-01-02)
+
+Mnemopyx, 2027-01-02: “Let's discuss allowing serialized objects to be the canonical storage version of runtime objects. They may be very similar, or there may be a transformation required. A fixed size array may be a terrible way to store elements that are undergoing edit.” Then: “I'm fine with the runtime class containing code to return the serializable object. It doesn't do the serialization. It just produces the object to be stored”; “the canonical storage representation is still a type in gom4z”; “the runtime version may call a helper provided by gom4z to fill in the pointer fields in the storage object.”
+
+A class names the class it is stored as, `_class = .{ .stored = WireStored }`, and has two functions. Each makes its own class's part, as `src/copy.zig` shows:
+
+- **`stored(self, to: *Storing) !WireStored`.** `to.ref(x)` and `to.refs(list)` are the references to what the objects are stored as. Text and lists the object holds may be given as they are; what has to be made is made in `to.al`.
+- **`fromStored(s, from: *Loading) !Wire`.** `from.ref(Net, x)` is the reference to the `Net` stored as what `x` refers to. Lists are made in `from.al`, text in `from.data`.
+
+A class without them is stored as it is.
+
+- **References** have their address at once, and the object there is filled in later. So objects may refer to each other, and `fromStored` does not look into what it refers to.
+- **The stored class** is in the type table like any other, with its own `_upgrade`, `.was` and the rest. Files name only stored classes, so a runtime class may change freely, and a program without it reads what is stored.
+- **Inheritance** is kept: a class that extends one with a stored class has one too, which extends that. The compiler, or `Registry.define`, sees to it.
+- **To save,** `Copier` with `.way = .store`, then write the copies. To load, read, then `.way = .load` (`.tracked` if they are a document's from then on). A copy with `.way = .same` is stored and loaded in memory. To write an object that is to be stored as another is `error.NotStored`.
+- **What is not copied:** `Copier.about` is asked of each object referred to. It may be left as it is (one in another file, or written by its ID), or the reference be to nothing (an object that is gone).
+- **IDs and what was kept of a newer file** go along with `Identity.copyFrom` and `Kept.copyFrom`.
+- **`_deinit(self, al)`** of any class gives back what its part holds when an object is destroyed. Its growable lists are therefore made with the allocator its objects are. Text is not given back, and belongs in an arena (`Copier.data`).
+
+A class of a newer program that extends a stored class, which the reader lacks, stays as it was stored when it is loaded.
 
 ## Links between scopes (built 2026-12-26)
 

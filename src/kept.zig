@@ -282,8 +282,11 @@ pub const Kept = struct {
             var it = from.objects.iterator();
             while (it.next()) |e| {
                 const to = c.copies.get(e.key_ptr.*) orelse continue;
-                if (to.type != e.value_ptr.type or k.objects.contains(to.ptr)) continue;
-                try k.objects.put(al, to.ptr, .{ .type = to.type, .node = try f.node(e.value_ptr.node) });
+                if (to.type != try c.formOf(e.value_ptr.type) or k.objects.contains(to.ptr)) continue;
+                const n = try f.node(e.value_ptr.node);
+                // The first step from an object is to one of its classes.
+                for (n.kids.items) |*x| x.step.index = @backingInt(try c.formOf(@fromBackingInt(@intCast(x.step.index))));
+                try k.objects.put(al, to.ptr, .{ .type = to.type, .node = n });
                 more = true;
             }
         }
@@ -311,7 +314,7 @@ const Copying = struct {
             o.* = .{ .at = x.at, .listed = x.listed };
             if (x.slot.get()) |to| {
                 // One listed is copied by now, or no longer listed.
-                if (x.listed) o.slot.set(f.c.copies.get(to.ptr)) else o.slot.set(try f.c.object(to));
+                if (x.listed) o.slot.set(f.c.copies.get(to.ptr)) else o.slot.set(try f.c.follow(to));
             }
         }
         const inner = try f.al.alloc(Inner, b.inner.len);

@@ -1205,6 +1205,9 @@ pub const Context = struct {
             const n = cx.nodes.get(.{ .obj = w.obj, .cell = c }) orelse continue;
             n.marked -|= 1;
             cx.changed(n.key, null);
+            // The value is as it was; its bytes need not be (a growable
+            // list that got more room).
+            if (cx.fieldOf(n)) |f| if (n.shadow.len == f.len) @memcpy(n.shadow, f);
         }
         for (rec.changes) |c| switch (c) {
             .created => |o| cx.untrack(o),

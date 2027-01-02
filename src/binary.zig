@@ -231,6 +231,8 @@ fn writeTree(r: *const Registry, al: Allocator, roots: []const Obj, value: ?Valu
         }
     }
 
+    try serial.allStored(r, order.items);
+
     var own: TypeTable = .{};
     defer own.deinit(al);
     const table = opts.types orelse &own;
@@ -556,7 +558,7 @@ fn writeDescriptor(r: *const Registry, o: *Out, at: *const std.AutoHashMapUnmana
             try o.int(u8, @backingInt(p.size));
             try o.int(u32, plusOne(at, p.child));
         },
-        .ref => |target| try o.int(u32, at.get(target).?),
+        .ref => |target| try o.int(u32, at.get(r.storedOf(target)).?),
         .@"fn" => |g| {
             try o.int(u32, @intCast(g.param_types.len));
             for (g.param_types) |p| try o.int(u32, at.get(p).?);
@@ -1004,7 +1006,8 @@ fn readTree(r: *Registry, al: Allocator, data: Allocator, bytes: []const u8, opt
     const out = try al.alloc(Obj, h.classes.len);
     var made: usize = 0;
     errdefer {
-        for (out[0..made]) |o| r.destroy(al, o);
+        // (What they hold is `data`'s.)
+        for (out[0..made]) |o| r.free(al, o);
         al.free(out);
     }
     // The classes the reader lacks, each once.

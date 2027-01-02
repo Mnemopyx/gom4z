@@ -30,6 +30,7 @@ const model = @import("model.zig");
 const Registry = model.Registry;
 const Obj = model.Obj;
 const RefSlot = model.RefSlot;
+const Copier = @import("copy.zig").Copier;
 const TypeId = model.TypeId;
 
 /// A stable ID: 128 random bits; `.none` names nothing.
@@ -121,6 +122,12 @@ pub const Identity = struct {
         const kv = t.of.fetchRemove(old) orelse return;
         try t.of.put(al, new, kv.value);
         t.by_id.putAssumeCapacity(kv.value, new);
+    }
+
+    /// The IDs in `from` of the objects `c` has copied, for their copies.
+    pub fn copyFrom(t: *Identity, al: Allocator, from: *const Identity, c: *const Copier) Error!void {
+        var it = from.of.iterator();
+        while (it.next()) |e| if (c.copies.get(e.key_ptr.ptr)) |to| try t.assign(al, to, e.value_ptr.*);
     }
 
     /// Whether class `t` (or a class it extends) is tagged `.identified`.

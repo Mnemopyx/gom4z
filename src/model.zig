@@ -54,6 +54,7 @@ const Alignment = std.mem.Alignment;
 const rules = @import("layout.zig");
 const methods = @import("methods.zig");
 const fns = @import("fns.zig");
+const copy = @import("copy.zig");
 const native_endian = @import("builtin").cpu.arch.endian();
 const log = std.log.scoped(.gom);
 pub const Layout = rules.Layout;
@@ -598,7 +599,28 @@ pub const Class = struct {
     defaults: ?*const anyopaque = null,
     /// The interfaces it has, those of the classes above it among them.
     interfaces: []const Implementation = &.{},
+    /// What its objects are stored as, if not as they are.
+    stored: ?*const Stored = null,
+    /// Gives back what its own part holds (`pub fn _deinit(self: *C, al)`)
+    /// when an object of it is destroyed, to the object's allocator.
+    deinit: ?*const fn (part: *anyopaque, al: Allocator) void = null,
 };
+
+/// The class an object is stored as, where the one that is convenient to
+/// work with is another (`_class = .{ .stored = WireStored }`; Mnemopyx,
+/// 2027-01-02: "the canonical storage representation is still a type in
+/// gom4z"). The functions fill in a class's own part of an object of the
+/// other form; `copy.Copier` calls them.
+pub const Stored = struct {
+    class: TypeId,
+    store: *const fn (part: *const anyopaque, to: *copy.Storing, out: *anyopaque) anyerror!void,
+    load: *const fn (part: *const anyopaque, from: *copy.Loading, out: *anyopaque) anyerror!void,
+};
+
+/// The class a `C` is stored as: `C` itself, unless it says another.
+pub fn StoredOf(comptime C: type) type {
+    return if (@hasField(@TypeOf(C._class), "stored")) C._class.stored else C;
+}
 
 /// What a type's definition can be refused with (`Registry.define`; for a
 /// constant table, a compile error naming it).
@@ -1166,12 +1188,21 @@ pub const Registry = struct {
     /// defaults (a Zig class whose fields all have defaults; a run-time
     /// class's field by field), else zeroed.
     pub fn create(r: *Registry, al: Allocator, t: TypeId) Error!Obj {
+        if (checks and r.structure_guard and !in_transaction_call) @panic("gom4z: object created outside a transaction (use Txns.create)");
+        if (checks and r.track) try r.live.ensureUnusedCapacity(al, 1);
+        const o = try r.createApart(al, t);
+        if (checks and r.track) r.live.putAssumeCapacity(o, .heap);
+        return o;
+    }
+
+    /// `create` of an object that is not one of the program's own, but made
+    /// of them for a time (a copy to work on, or to save): in any memory,
+    /// by any thread, inside a transaction or not. `free` frees it.
+    pub fn createApart(r: *const Registry, al: Allocator, t: TypeId) Error!Obj {
         const inf = r.get(t) orelse return error.NoSuchType;
         if (inf.type != .class) return error.NotAClass;
-        if (checks and r.structure_guard and !in_transaction_call) @panic("gom4z: object created outside a transaction (use Txns.create)");
         // At least one byte: every object has an address of its own.
         const size = @max(1, inf.size);
-        if (checks and r.track) try r.live.ensureUnusedCapacity(al, 1);
         const p = al.rawAlloc(size, inf.alignment, @returnAddress()) orelse return error.OutOfMemory;
         @memset(p[0..size], 0);
         var at = t;
@@ -1187,17 +1218,37 @@ pub const Registry = struct {
             };
             at = c.parent;
         }
-        const o: Obj = .{ .ptr = p, .type = t };
-        if (checks and r.track) r.live.putAssumeCapacity(o, .heap);
-        return o;
+        return .{ .ptr = p, .type = t };
     }
 
-    /// Frees an instance: its size and alignment from its type.
+    /// Frees an instance: its size and alignment from its type. What it
+    /// holds outside itself is given back first, by the classes that say how
+    /// (`_deinit`).
     pub fn destroy(r: *Registry, al: Allocator, obj: Obj) void {
         const inf = r.get(obj.type).?;
         if (checks and r.structure_guard and !in_transaction_call) @panic("gom4z: object destroyed outside a transaction (use Txns.destroy)");
         if (checks) r.leaving(obj);
+        var at = obj.type;
+        while (r.get(at)) |x| : (at = x.type.class.parent) {
+            if (x.type.class.deinit) |f| f(obj.bytes() + x.type.class.part_offset, al);
+        }
         al.rawFree(obj.bytes()[0..@max(1, inf.size)], inf.alignment, @returnAddress());
+    }
+
+    /// `destroy` without giving back what the object holds: that is
+    /// another's, or freed whole.
+    pub fn free(r: *Registry, al: Allocator, obj: Obj) void {
+        if (checks) r.leaving(obj);
+        const inf = r.get(obj.type).?;
+        al.rawFree(obj.bytes()[0..@max(1, inf.size)], inf.alignment, @returnAddress());
+    }
+
+    /// The class objects of class `t` are stored as: mostly `t`.
+    pub fn storedOf(r: *const Registry, t: TypeId) TypeId {
+        return switch (r.get(t).?.type) {
+            .class => |c| if (c.stored) |s| s.class else t,
+            else => t,
+        };
     }
 
     /// Class `level`'s part of `obj` as bytes, if `obj` is one.
@@ -2112,6 +2163,17 @@ pub const TypeDef = struct {
         methods: []const Method = &.{},
         /// The interfaces it says it has.
         implements: []const TypeDef.Implementation = &.{},
+        /// What its objects are stored as. A class that extends one with a
+        /// stored class has one too, which extends that.
+        stored: ?TypeDef.Stored = null,
+        deinit: ?*const fn (part: *anyopaque, al: Allocator) void = null,
+    };
+
+    /// See `model.Stored`.
+    pub const Stored = struct {
+        class: Use,
+        store: *const fn (part: *const anyopaque, to: *copy.Storing, out: *anyopaque) anyerror!void,
+        load: *const fn (part: *const anyopaque, from: *copy.Loading, out: *anyopaque) anyerror!void,
     };
 
     /// A function of an interface: what it takes after the object.
@@ -2306,7 +2368,42 @@ fn classDef(comptime T: type, comptime label: []const u8) TypeDef.Class {
         .defaults = if (allDefaults(T)) @ptrCast(&DefaultOf(T).value) else null,
         .methods = methods.ownOf(T),
         .implements = fns.implementationsOf(T),
+        .stored = storedDef(T),
+        .deinit = if (@hasDecl(T, "_deinit")) &DeinitOf(T).f else null,
     };
+}
+
+fn DeinitOf(comptime T: type) type {
+    return struct {
+        fn f(part: *anyopaque, al: Allocator) void {
+            T._deinit(@as(*T, @ptrCast(@alignCast(part))), al);
+        }
+    };
+}
+
+fn storedDef(comptime T: type) ?TypeDef.Stored {
+    const S = StoredOf(T);
+    const above = struct {
+        fn of(comptime C: type) ?type {
+            return if (@hasField(@TypeOf(C._class), "extends")) C._class.extends else null;
+        }
+    }.of;
+    const P = above(T);
+    if (S == T) {
+        if (P) |A| if (StoredOf(A) != A) @compileError(@typeName(T) ++ " extends " ++ @typeName(A) ++ ", which is stored as another class: it needs `.stored` too, a class that extends " ++ @typeName(StoredOf(A)));
+        return null;
+    }
+    if (StoredOf(S) != S) @compileError(@typeName(S) ++ " is what " ++ @typeName(T) ++ " is stored as, so it is stored as itself");
+    if (above(S) != if (P) |A| StoredOf(A) else null) @compileError(@typeName(S) ++ " is to extend what the class above " ++ @typeName(T) ++ " is stored as");
+    const F = struct {
+        fn store(part: *const anyopaque, to: *copy.Storing, out: *anyopaque) anyerror!void {
+            @as(*S, @ptrCast(@alignCast(out))).* = try T.stored(@as(*const T, @ptrCast(@alignCast(part))), to);
+        }
+        fn load(part: *const anyopaque, from: *copy.Loading, out: *anyopaque) anyerror!void {
+            @as(*T, @ptrCast(@alignCast(out))).* = try T.fromStored(@as(*const S, @ptrCast(@alignCast(part))), from);
+        }
+    };
+    return .{ .class = .of(S), .store = &F.store, .load = &F.load };
 }
 
 /// Whether a value of type `ty` can hold a reference, going by the marks
@@ -2557,7 +2654,7 @@ fn Intern(comptime To: type) type {
             const ty = try takePart(to, d);
             to.info(part).type = ty;
             try addMethods(to, d, t);
-            if (c.implements.len > 0) {
+            if (c.implements.len > 0 or c.stored != null) {
                 try to.enter(.{ .def = d, .id = t, .group = &.{}, .state = .done });
                 try placeInterfaces(to, d);
             }
@@ -2923,6 +3020,7 @@ fn Intern(comptime To: type) type {
                     .part_offset = @intCast(lay.part_offset),
                     .was = if (constant) c.was else try to.text(c.was),
                     .identified = c.identified,
+                    .deinit = c.deinit,
                     .defaults = if (constant) c.defaults else try to.value(c.defaults, to.get(part)),
                 } },
             };
@@ -2931,8 +3029,10 @@ fn Intern(comptime To: type) type {
         // ------------------------------------------------------ interfaces
 
         /// Sees that the interfaces class `d` says it has, and the types
-        /// of its functions for them, are in the table.
+        /// of its functions for them, are in the table, and the class it is
+        /// stored as.
         fn placeInterfaces(to: To, d: *const TypeDef) Error!void {
+            if (d.kind.class.stored) |s| _ = try place(to, s.class);
             for (d.kind.class.implements) |m| {
                 if (m.interface == .none) return error.NoSuchType;
                 _ = try place(to, m.interface);
@@ -2943,6 +3043,7 @@ fn Intern(comptime To: type) type {
         /// Gives the classes from `first` on their interfaces, once every
         /// type is in: those of the class above, and their own, checked.
         fn implementAll(to: To, first: usize) Error!void {
+            try storeAll(to, first);
             var depth: usize = 0;
             var deepest: usize = 0;
             // A class after the one it extends.
@@ -2953,6 +3054,34 @@ fn Intern(comptime To: type) type {
                 },
                 else => {},
             };
+        }
+
+        /// Gives the classes their stored ones, and sees that those extend
+        /// each other as they do.
+        fn storeAll(to: To, first: usize) Error!void {
+            for (to.opened()) |o| {
+                if (o.def.kind != .class) continue;
+                const s = o.def.kind.class.stored orelse continue;
+                const its = try to.list(Stored, 1);
+                its[0] = .{ .class = try place(to, s.class), .store = s.store, .load = s.load };
+                to.info(o.id).type.class.stored = &its[0];
+            }
+            for (first..to.count()) |i| {
+                const t: TypeId = @fromBackingInt(@intCast(i));
+                if (to.get(t).type != .class) continue;
+                const c = to.get(t).type.class;
+                const above = if (c.parent == .none) null else to.get(c.parent).type.class.stored;
+                to.at.* = .{ .type = to.get(t).name, .group = to.at.group };
+                const s = c.stored orelse if (above != null) return error.BadDefinition else continue;
+                if (s.class == .none or to.get(s.class).type != .class) return error.NotAClass;
+                // One class for each, or loading could not tell which.
+                for (0..i) |k| switch (to.get(@fromBackingInt(@intCast(k))).type) {
+                    .class => |x| if (x.stored) |b| if (b.class == s.class) return error.Duplicate,
+                    else => {},
+                };
+                const sc = to.get(s.class).type.class;
+                if (sc.stored != null or sc.parent != if (above) |a| a.class else c.parent) return error.BadDefinition;
+            }
         }
 
         fn implement(to: To, t: TypeId, parent: TypeId) Error!void {
@@ -3143,6 +3272,8 @@ const Making = struct {
     implementations_n: *usize,
     slot_pool: []Implementation.Slot,
     slots_n: *usize,
+    stored_pool: []Stored,
+    stored_n: *usize,
 
     fn find(m: Making, d: *const TypeDef) ?TypeId {
         var i: usize = d.zig.?.hash;
@@ -3197,6 +3328,7 @@ const Making = struct {
             Interface.Function => .{ m.function_pool, m.functions_n },
             Implementation => .{ m.implementation_pool, m.implementations_n },
             Implementation.Slot => .{ m.slot_pool, m.slots_n },
+            Stored => .{ m.stored_pool, m.stored_n },
             else => unreachable,
         };
         if (n > pool.len - used.*) return error.TooLarge;
@@ -3267,6 +3399,8 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
         var function_pool: [most / 8]Interface.Function = undefined;
         var implementation_pool: [most / 8]Implementation = undefined;
         var slot_pool: [most / 4]Implementation.Slot = undefined;
+        var stored_pool: [most / 8]Stored = undefined;
+        var stored_n: usize = 0;
         var functions_n: usize = 0;
         var implementations_n: usize = 0;
         var slots_n: usize = 0;
@@ -3307,6 +3441,8 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
             .implementations_n = &implementations_n,
             .slot_pool = &slot_pool,
             .slots_n = &slots_n,
+            .stored_pool = &stored_pool,
+            .stored_n = &stored_n,
         };
         const T = Intern(Making);
         // The classes' places are kept first: their IDs are known without
@@ -3325,6 +3461,7 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
 
         // What was used, as constants that refer to each other.
         const own_codecs = codecs[0..codecs_n].*;
+        const own_stored = stored_pool[0..stored_n].*;
         const own_ids = id_pool[0..ids_n].*;
         const own_numbers = number_pool[0..numbers_n].*;
         const own_open = open[0..open_n].*;
@@ -3351,6 +3488,7 @@ fn tableOf(comptime list: []const type, comptime classes: anytype, comptime more
                 },
                 .class => |*c| {
                     c.ancestors = ownIds(&own_ids, &id_pool, c.ancestors);
+                    if (c.stored) |s| c.stored = &own_stored[s - &stored_pool[0]];
                     if (c.interfaces.len > 0) c.interfaces = own_implementations[c.interfaces.ptr - &implementation_pool ..][0..c.interfaces.len];
                 },
                 .@"fn" => |*g| g.param_types = ownIds(&own_ids, &id_pool, g.param_types),
