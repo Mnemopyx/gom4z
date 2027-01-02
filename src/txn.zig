@@ -152,6 +152,10 @@ pub const Txns = struct {
     /// Objects taken out and not freed: whoever took them out may put them
     /// back. `deinit` frees those still here.
     out: std.AutoHashMapUnmanaged(Obj, void) = .empty,
+    /// How many of `changes` the reverse index has taken in.
+    indexed: usize = 0,
+    /// Holders `index` has read, each once however often it changed.
+    read: std.AutoHashMapUnmanaged(Obj, void) = .empty,
     draining: bool = false,
     /// Follow-up jobs dropped as loops.
     stopped: usize = 0,
@@ -167,6 +171,7 @@ pub const Txns = struct {
         it = t.out.keyIterator();
         while (it.next()) |o| t.freeNow(o.*);
         t.out.deinit(t.al);
+        t.read.deinit(t.al);
         t.writes.deinit(t.al);
         t.changes.deinit(t.al);
         t.queue.deinit(t.al);
@@ -274,6 +279,16 @@ pub const Txns = struct {
     pub fn cutBack(t: *Txns, m: Mark) void {
         t.requireOpen();
         const rec: Record = .{ .serial = t.serial, .cause = t.cause, .writes = t.writes.items[m.writes..], .changes = t.changes.items[m.changes..] };
+        if (t.uses) |u| if (t.indexed > m.changes) {
+            const known = t.changes.items[m.changes..t.indexed];
+            for (known) |c| t.reindex(switch (c) {
+                .created => continue,
+                .ref => |x| x.holder,
+                .refs, .destroyed => |o| o,
+            });
+            for (known) |c| if (c == .created) u.forget(t.al, c.created);
+            t.indexed = m.changes;
+        };
         for (t.rules.hooks) |h| if (h.cut) |f| f(t, &rec);
         for (t.changes.items[m.changes..]) |c| switch (c) {
             .destroyed => |o| _ = t.out.remove(o),
@@ -336,21 +351,48 @@ pub const Txns = struct {
         if (!t.draining) t.drain();
     }
 
-    fn safepoint(t: *Txns) void {
-        if (t.uses) |u| {
-            for (t.changes.items) |c| switch (c) {
-                .created => |o| u.update(t.r, t.al, o) catch |e| {
-                    t.last_error = e;
+    /// Every slot referring to `obj`, also by what the open transaction has
+    /// done so far: the reverse index brought up to date first. Empty
+    /// without one.
+    pub fn usersOf(t: *Txns, obj: Obj) []const uses_mod.Use {
+        t.index();
+        return (t.uses orelse return &.{}).usersOf(obj);
+    }
+
+    /// The reverse index takes in what was changed since it last did.
+    pub fn index(t: *Txns) void {
+        const u = t.uses orelse return;
+        if (t.indexed == t.changes.items.len) return;
+        // Clearing a map takes as long as it is large, and a small change
+        // is not to take as long as the large one before it.
+        defer if (t.read.capacity() > 1024) t.read.clearAndFree(t.al) else t.read.clearRetainingCapacity();
+        for (t.changes.items[t.indexed..]) |c| {
+            const holder = switch (c) {
+                .created, .refs => |o| o,
+                .ref => |x| x.holder,
+                .destroyed => |o| {
+                    _ = t.read.remove(o);
+                    u.remove(o);
+                    continue;
                 },
-                .ref => |rc| u.update(t.r, t.al, rc.holder) catch |e| {
-                    t.last_error = e;
-                },
-                .refs => |o| u.update(t.r, t.al, o) catch |e| {
-                    t.last_error = e;
-                },
-                .destroyed => |o| u.remove(o),
             };
+            // With no memory to know it by, it is read again.
+            if (t.read.getOrPut(t.al, holder)) |g| {
+                if (g.found_existing) continue;
+            } else |_| {}
+            t.reindex(holder);
         }
+        t.indexed = t.changes.items.len;
+    }
+
+    fn reindex(t: *Txns, holder: Obj) void {
+        t.uses.?.update(t.r, t.al, holder) catch |e| {
+            t.last_error = e;
+        };
+    }
+
+    fn safepoint(t: *Txns) void {
+        t.index();
         const rec: Record = .{ .serial = t.serial, .cause = t.cause, .writes = t.writes.items, .changes = t.changes.items };
         for (t.rules.hooks) |h| h.end(t, &rec) catch |e| {
             t.last_error = e;
@@ -368,6 +410,7 @@ pub const Txns = struct {
         t.depth -= 1;
         t.writes.clearRetainingCapacity();
         t.changes.clearRetainingCapacity();
+        t.indexed = 0;
     }
 
     /// The values of the fields the open transaction wrote, as one hash.
@@ -665,5 +708,47 @@ test "transactions: an object taken out comes back where it was, and a log cut b
     t.free(&.{f});
     t.begin();
     try t.takeOut(a);
+    t.end();
+}
+
+test "transactions: what uses an object is known before the end, and as it was after a cut" {
+    const al = std.testing.allocator;
+    const S = model.Static(.{Frame});
+    var r: Registry = .{};
+    defer r.deinit(al);
+    try S.register(&r);
+    var u: uses_mod.Uses = .{};
+    defer u.deinit(al);
+    var t: Txns = .{ .r = &r, .al = al, .uses = &u };
+    defer t.deinit();
+    t.begin();
+    const a = try t.createAs(Space);
+    const b = try t.createAs(Space);
+    const f = try t.createAs(Frame);
+    const slot = r.partAs(Frame, f).?.shown_in.slot();
+    try t.setRef(f, slot, a);
+    try std.testing.expectEqual(@as(usize, 1), t.usersOf(a).len);
+    try t.setRef(f, slot, b);
+    try std.testing.expectEqual(@as(usize, 0), t.usersOf(a).len);
+    try std.testing.expectEqual(@as(usize, 1), t.usersOf(b).len);
+    t.end();
+
+    t.begin();
+    const m = t.mark();
+    try t.setRef(f, slot, a);
+    const g = try t.createAs(Frame);
+    try t.setRef(g, r.partAs(Frame, g).?.shown_in.slot(), a);
+    try std.testing.expectEqual(@as(usize, 2), t.usersOf(a).len);
+    try t.takeOut(f);
+    try std.testing.expectEqual(@as(usize, 1), t.usersOf(a).len);
+    slot.set(b);
+    t.cutBack(m);
+    try std.testing.expectEqual(@as(usize, 0), t.usersOf(a).len);
+    try std.testing.expectEqual(@as(usize, 1), t.usersOf(b).len);
+    try std.testing.expectEqual(@as(usize, 0), try u.check(&r, al, &.{ a, b, f }));
+    try t.setRef(f, slot, null);
+    try t.destroy(f);
+    try t.destroy(a);
+    try t.destroy(b);
     t.end();
 }

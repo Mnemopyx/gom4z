@@ -16,6 +16,9 @@
 //! - `remove(obj)`: forgets what `obj` refers to (it is being destroyed);
 //!   `usersOf(obj)` still lists who refers to it, to be cleared first.
 //!
+//! A `Txns` with an index keeps it, and has its own `usersOf` for asking
+//! while a transaction is open.
+//!
 //! Slots are found by the pointer maps (`Registry.eachRefSlot`), inside
 //! slices too, so retargeting writes into the memory those slices hold:
 //! it must be writable.
@@ -38,7 +41,10 @@ pub const Uses = struct {
     /// Target → the slots referring to it.
     in: std.AutoHashMapUnmanaged(Obj, std.ArrayList(Use)) = .empty,
     /// Holder → the slots it holds that refer to something (as indexed).
-    out: std.AutoHashMapUnmanaged(Obj, std.ArrayList(*RefSlot)) = .empty,
+    out: std.AutoHashMapUnmanaged(Obj, std.ArrayList(Held)) = .empty,
+
+    /// A slot, and what it referred to when it was indexed.
+    const Held = struct { slot: *RefSlot, to: Obj };
 
     pub fn deinit(u: *Uses, al: Allocator) void {
         var a = u.in.valueIterator();
@@ -80,7 +86,7 @@ pub const Uses = struct {
     /// listed: `usersOf(obj)`.
     pub fn remove(u: *Uses, obj: Obj) void {
         const l = u.out.getPtr(obj) orelse return;
-        for (l.items) |slot| u.dropIn(obj, slot);
+        for (l.items) |h| u.dropIn(obj, h);
         l.clearRetainingCapacity();
     }
 
@@ -111,6 +117,9 @@ pub const Uses = struct {
         try g.value_ptr.ensureUnusedCapacity(al, kv.value.items.len);
         for (kv.value.items) |use| {
             use.slot.set(new);
+            if (u.out.getPtr(use.from)) |l| for (l.items) |*h| {
+                if (h.slot == use.slot) h.to = new;
+            };
             g.value_ptr.appendAssumeCapacity(use);
         }
     }
@@ -145,12 +154,12 @@ pub const Uses = struct {
             u: *Uses,
             al: Allocator,
             from: Obj,
-            list: *std.ArrayList(*RefSlot),
+            list: *std.ArrayList(Held),
             err: ?Allocator.Error = null,
             fn f(c: *@This(), slot: *RefSlot) void {
                 if (c.err != null) return;
                 const to = slot.get() orelse return;
-                c.list.append(c.al, slot) catch |e| {
+                c.list.append(c.al, .{ .slot = slot, .to = to }) catch |e| {
                     c.err = e;
                     return;
                 };
@@ -169,21 +178,20 @@ pub const Uses = struct {
         if (c.err) |e| return e;
     }
 
-    fn dropIn(u: *Uses, from: Obj, slot: *RefSlot) void {
-        var it = u.in.valueIterator();
-        // The slot's target may have changed since it was indexed: look
-        // for the slot under every target (cheap enough at a safepoint;
-        // a target-keyed lookup first).
-        if (slot.get()) |to| if (u.in.getPtr(to)) |l| if (dropFrom(l, from, slot)) return;
-        while (it.next()) |l| if (dropFrom(l, from, slot)) return;
-    }
-
-    fn dropFrom(l: *std.ArrayList(Use), from: Obj, slot: *RefSlot) bool {
-        for (l.items, 0..) |x, i| if (x.slot == slot and x.from.eql(from)) {
-            _ = l.swapRemove(i);
-            return true;
-        };
-        return false;
+    /// The slot may refer to something else by now: it is dropped from what
+    /// it was indexed under.
+    fn dropIn(u: *Uses, from: Obj, h: Held) void {
+        const l = u.in.getPtr(h.to) orelse return;
+        // What was indexed last is what most often goes.
+        var i = l.items.len;
+        while (i > 0) {
+            i -= 1;
+            const x = l.items[i];
+            if (x.slot == h.slot and x.from.eql(from)) {
+                _ = l.swapRemove(i);
+                return;
+            }
+        }
     }
 };
 
