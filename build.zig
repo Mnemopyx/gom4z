@@ -48,4 +48,29 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "gom4z", .module = mod }},
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .filters = filters, .root_module = types_mod })).step);
+
+    // As a page has it: the tests with one thread, and the reactive layer
+    // built for a browser (examples/web), which has no system either.
+    const alone = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .filters = filters, .root_module = alone })).step);
+    const browser = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const web = b.addExecutable(.{ .name = "gom4z-web", .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/web/main.zig"),
+        .target = browser,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "gom4z", .module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = browser,
+            .optimize = optimize,
+        }) }},
+    }) });
+    web.entry = .disabled;
+    web.rdynamic = true;
+    test_step.dependOn(&web.step);
+    b.step("web", "Build the reactive layer for a browser (examples/web)").dependOn(&b.addInstallArtifact(web, .{}).step);
 }

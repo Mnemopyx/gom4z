@@ -60,6 +60,11 @@ const RefSlot = model.RefSlot;
 const TypeId = model.TypeId;
 const Txns = txn.Txns;
 
+/// Whether there may be threads: not in a page, where propagation and
+/// deferred steps run on the calling thread, and the host settles between
+/// frames (`Context.settle`).
+const threaded = !@import("builtin").single_threaded;
+
 pub const CellId = u32;
 
 /// A node of the object-level graph: a cell (a `$state` field, a derived
@@ -996,8 +1001,10 @@ pub const React = struct {
     // ------------------------------------------------------ idle settling
 
     /// Starts the settler thread (lowest priority is the host's to set, as
-    /// the platform allows).
+    /// the platform allows). Where there are no threads it starts none:
+    /// `Context.settle` does the same work a little at a time.
     pub fn startSettler(rt: *React, io: std.Io) std.Thread.SpawnError!void {
+        if (!threaded) return;
         const s = &rt.settler;
         if (s.thread != null) return;
         s.io = io;
@@ -1008,6 +1015,7 @@ pub const React = struct {
     }
 
     pub fn stopSettler(rt: *React) void {
+        if (!threaded) return;
         const s = &rt.settler;
         const t = s.thread orelse return;
         s.stop.store(true, .release);
@@ -1229,11 +1237,16 @@ pub const Context = struct {
     }
 
     fn tick(cx: *Context) u64 {
+        // (A 32-bit target with one thread may have no 64-bit atomics.)
+        if (!threaded) {
+            cx.clock += 1;
+            return cx.clock;
+        }
         return @atomicRmw(u64, &cx.clock, .Add, 1, .monotonic) + 1;
     }
 
     fn now(cx: *const Context) u64 {
-        return @atomicLoad(u64, &cx.clock, .monotonic);
+        return if (threaded) @atomicLoad(u64, &cx.clock, .monotonic) else cx.clock;
     }
 
     // ------------------------------------------------------------ nodes
@@ -2029,7 +2042,7 @@ pub const Context = struct {
         }
         std.mem.sort(*Node, want.items, {}, lessSeq);
         cx.counts.parts = 0;
-        if (cx.rt.threads > 1 and want.items.len > 1) try cx.concurrent(want.items);
+        if (threaded and cx.rt.threads > 1 and want.items.len > 1) try cx.concurrent(want.items);
         for (want.items) |n| cx.ensure(n.key);
     }
 
@@ -2218,10 +2231,8 @@ pub const Context = struct {
             return true;
         };
         job.* = .{ .data = data, .prepared_at = at, .compute = cell.deferred.?.compute };
-        job.thread = std.Thread.spawn(.{}, DeferredJob.main, .{job}) catch blk: {
-            DeferredJob.main(job); // no thread: computed here
-            break :blk null;
-        };
+        if (threaded) job.thread = std.Thread.spawn(.{}, DeferredJob.main, .{job}) catch null;
+        if (job.thread == null) DeferredJob.main(job); // no thread: computed here
         n.job = job;
         cx.noteIn(w, .ran, n.key);
         return true;
@@ -2229,7 +2240,7 @@ pub const Context = struct {
 
     fn dropJob(cx: *Context, n: *Node) void {
         const job = n.job orelse return;
-        if (job.thread) |t| t.join();
+        if (threaded) if (job.thread) |t| t.join();
         cx.rt.cells.items[n.key.cell].deferred.?.free(cx.txns.al, job.data);
         cx.txns.al.destroy(job);
         n.job = null;
@@ -2261,7 +2272,7 @@ pub const Context = struct {
         cx.txns.begin();
         for (ready.items) |n| {
             const job = n.job.?;
-            if (job.thread) |t| t.join();
+            if (threaded) if (job.thread) |t| t.join();
             job.thread = null;
             var stale = false;
             for (n.deps.items) |d| if (cx.nodes.get(d)) |dn| if (dn.changed_at > job.prepared_at) {
@@ -2300,7 +2311,7 @@ pub const Context = struct {
             var it = cx.nodes.valueIterator();
             while (it.next()) |np| if (np.*.job) |j| {
                 any = true;
-                while (!j.done.load(.acquire)) std.Thread.yield() catch {};
+                if (threaded) while (!j.done.load(.acquire)) std.Thread.yield() catch {};
             };
             if (!any) return;
             _ = cx.poll();
@@ -2476,23 +2487,45 @@ pub const Context = struct {
     /// The host is idle (no transaction pending, no input for a while):
     /// settling may run until the next call on the host's side.
     pub fn idle(cx: *Context) void {
+        if (!threaded) return;
         const s = &cx.rt.settler;
         if (s.thread == null) return;
         cx.quiet();
-        if (cx.staged_results.items.len > 0) {
-            // Publish what was settled last time, as a transaction of the
-            // layer's own (it may make more to settle).
-            cx.txns.begin();
-            cx.txns.end();
-        }
-        cx.settle_skip.clearRetainingCapacity();
+        cx.publishSettled();
         s.put(null, cx);
         _ = s.wake.fetchAdd(1, .acq_rel);
         s.io.?.futexWake(u32, &s.wake.raw, 1);
     }
 
+    /// Publishes what was settled last time, as a transaction of the
+    /// layer's own (it may make more to settle).
+    fn publishSettled(cx: *Context) void {
+        if (cx.staged_results.items.len > 0) {
+            cx.txns.begin();
+            cx.txns.end();
+        }
+        cx.settle_skip.clearRetainingCapacity();
+    }
+
+    /// Idle settling without the settler's thread: on the calling thread,
+    /// outside a transaction, `most` nodes at the most, so that a page can
+    /// do a little between frames. What it settled is published first thing
+    /// the next time, as `idle` does. How many it did; 0: nothing is left,
+    /// or the policy says no.
+    pub fn settle(cx: *Context, most: u32) u32 {
+        std.debug.assert(!cx.txns.isOpen() and cx.rt.settler.thread == null);
+        cx.publishSettled();
+        var n: u32 = 0;
+        while (n < most) : (n += 1) {
+            if (cx.rt.settler.policy) |p| if (!p.allow(p.ctx)) break;
+            if (!cx.settleOne()) break;
+        }
+        return n;
+    }
+
     /// Waits until the settler has finished with the last `idle` (tests).
     pub fn waitIdle(cx: *Context) void {
+        if (!threaded) return;
         const s = &cx.rt.settler;
         if (s.thread == null) return;
         while (s.done.load(.acquire) != s.wake.load(.acquire)) std.Thread.yield() catch {};
@@ -2843,6 +2876,7 @@ test "react: effects run before and after propagation, tear down, queue actions 
 }
 
 test "react: independent parts propagate on separate threads, the end waits for all, results as if serial" {
+    if (!threaded) return error.SkipZigTest;
     var f: Fixture = .{};
     try f.init(.{Sheet});
     defer f.deinit();
@@ -2972,6 +3006,7 @@ test "react: deferred steps run off the safepoint, commit only if their inputs a
 }
 
 test "react: idle settling brings unobserved branches up to date in the background, staged steps published at the next safepoint" {
+    if (!threaded) return error.SkipZigTest;
     var f: Fixture = .{};
     try f.init(.{ Cellar, Sheet });
     defer f.deinit();
@@ -3503,6 +3538,7 @@ test "react: a run-time class over a Zig one, and read through references" {
 }
 
 test "react: a script's functions run only on the calling thread" {
+    if (!threaded) return error.SkipZigTest;
     const Where = struct {
         var elsewhere: std.atomic.Value(usize) = .init(0);
         var home: std.Thread.Id = 0;
@@ -3606,6 +3642,7 @@ fn oneOfSeveral(rt: *React, seed: i64, ok: *bool) void {
 }
 
 test "react: contexts on several threads share one set of definitions and one settler" {
+    if (!threaded) return error.SkipZigTest;
     var r: Registry = .{ .track = false, .structure_guard = true };
     defer r.deinit(testing.allocator);
     try model.Static(.{Sheet}).register(&r);
@@ -3643,4 +3680,49 @@ test "react: what is defined after a context has objects reaches them, in every 
         try cx.txns.destroy(p);
         cx.txns.end();
     }
+}
+
+test "react: settled without a thread, a few nodes at a time" {
+    var f: Fixture = .{};
+    try f.init(.{ Cellar, Sheet });
+    defer f.deinit();
+    try f.rt.register(Cellar);
+    try f.rt.register(Sheet);
+    const cx = &f.cx;
+    _ = try f.rt.step(.{ .name = "sheet.calc", .on = Sheet, .reads = .{"input"}, .via = .{.{ "sources", Sheet, "values" }}, .writes = .{"values"}, .run = calcSheet });
+
+    cx.txns.begin();
+    const c = try cx.txns.createAs(Cellar);
+    const a = try cx.txns.createAs(Sheet);
+    try cx.set(c, Cellar, "a", 2);
+    try cx.set(a, Sheet, "input", 5);
+    cx.txns.end();
+    const double = cx.keyOf(c, Cellar, "double").?;
+    _ = try cx.nodeOf(double);
+    try testing.expect(cx.isDirty(double));
+
+    const No = struct {
+        fn allow(_: ?*anyopaque) bool {
+            return false;
+        }
+    };
+    f.rt.settler.policy = .{ .allow = No.allow };
+    try testing.expectEqual(0, cx.settle(100));
+    f.rt.settler.policy = null;
+
+    // One node a frame, until nothing is left.
+    var frames: usize = 0;
+    while (cx.settle(1) > 0) frames += 1;
+    try testing.expect(frames > 1);
+    try testing.expect(!cx.isDirty(double));
+    try testing.expectEqual(5, f.r.partAs(Sheet, a).?.values);
+    // Already worked out: reading runs nothing.
+    const runs = cx.counts.runs;
+    try testing.expectEqual(4, try cx.get(c, Cellar, "double"));
+    try testing.expectEqual(runs, cx.counts.runs);
+
+    cx.txns.begin();
+    try cx.txns.destroy(c);
+    try cx.txns.destroy(a);
+    cx.txns.end();
 }
