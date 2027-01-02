@@ -329,6 +329,8 @@ pub const Txns = struct {
     /// Writes field `name` of `C`'s part of `obj` and logs it.
     pub fn set(t: *Txns, obj: Obj, comptime C: type, comptime name: []const u8, value: @FieldType(C, name)) Allocator.Error!void {
         const p = t.r.partAs(C, obj) orelse @panic("gom4z: Txns.set on an object that is not a " ++ @typeName(C));
+        // (Written only if it is logged too.)
+        try t.writes.ensureUnusedCapacity(t.al, 1);
         @field(p, name) = value;
         try t.wrote(obj, t.r.idOf(C).?, @offsetOf(C, name), @sizeOf(@FieldType(C, name)));
     }

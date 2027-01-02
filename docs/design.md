@@ -422,6 +422,8 @@ Dirty branches no subscriber observes are brought up to date on a low-priority b
 
 Dependencies come from the type table, not from tracking every read: the pointer maps give references statically and `Uses` turns them around, so a change finds its dependents without a scan. The memo table is keyed by (object, field), holds the value and its inputs’ versions, and is never saved.
 
+**Only what is due is looked at** (2027-01-02). `Context.due` holds the dirty effects and the dirty nodes with subscribers. Before, each safepoint went through every node there was, so that an event cost 0.8 ms beside 10,000 observed objects; now it costs the same 4 µs beside any number (release). The debug checks still go through all.
+
 ### Sheet calculation on the reactive model
 
 The goal (Mnemopyx, 2026-12-19): sheet calculation moves onto this layer, formulas applied through zliveval on a state update.
@@ -493,6 +495,33 @@ const redraw = react.effect(.{
 - **Threads.** Pre effects run on the action’s thread, before the fan-out. Post effects run on the main thread by default, since render caches, the UI and extension calls live there; `.thread = .pool` lets an effect that touches only its own object’s cache run in the pool, joined before the safepoint ends.
 - **Ordering.** Effects run in graph order: upstream objects before downstream, then by class-level order, then by object index, so their order is the same every run. Pre effects all run before any step, post effects all after the last inline step. Effects never run while a partition is half done.
 
+### Events (built 2027-01-02)
+
+State says how things are; an event says that something happened. Two writes of a `$state` field in one transaction are one change, but two key presses are two. Mnemopyx, 2027-01-02, chose to carry user events through the reactive layer all the way, with Svelte 5 as the model, where `onclick={handler}` keeps its steps in `$state` and “let each click drive it through transitions”.
+
+```zig
+_ = try react.handler(.{
+    .name = "line.press",
+    .on = LineTool,
+    .event = Press,          // any type in the type table
+    .hears = "open",         // optional: a bool, $state or derived
+    .run = onPress,          // fn (cx: *Context, t: *LineTool, e: *const Press) anyerror!void
+});
+const heard = try cx.send(Press{ .at = at });     // to all who hear it; or cx.sendTo(obj, event)
+```
+
+- **Called once for each event,** at once and in the order the objects came, inside the sender’s transaction (one of its own if none is open). A handler may write as an action may (`Context.set`), and read what it has written.
+- **Who listens follows from state.** `hears` is worked out as the event is sent, before anybody is called, so what one handler changes counts from the next event on, in the same transaction too.
+- **One that fails** keeps nobody else from hearing, and what it had written stands, as in Svelte. The sender gets the first error.
+- **Not from a handler or an effect** (`error.Busy`). An effect dispatches, as it does for any write; that follow-up runs before the host’s next call. So a state machine moves on events by a handler, and on changes of state by an effect and what it dispatches, and needs no kind of node of its own.
+- **As data** for a class or an event known at run time: `addHandler`, `sendValue`. `React.remove` takes out a handler, a source or an effect; another may then have its name.
+- **Slower work** goes in a queue. `Queue(T, .{ .room, .spare })` (`src/queue.zig`) never holds up who puts things in. The newest may be merged with the last that waits. A full one takes nothing more until it was emptied, and tells with the next how many were missed. Its `counts` are those of a link between scopes: what came, merged and was taken, how long it waited, and how long the receiver had it.
+- **Whom to blame** is in `Context.takeCounts`, where the program chose to have it recorded: events sent and heard, how long handlers took, and the handler with the longest call.
+
+### Sources (built 2027-01-02)
+
+What is kept up to date from outside (a timer, a device, a socket) need only be at work while somebody looks: Svelte’s `createSubscriber`. `react.source(.{ .name, .on = C, .of = "temperature", .start })` calls `start` when the first subscriber or effect comes to depend on `of`, directly or through derived values, and the teardown it returns when the last has gone. That is looked at when a transaction ends, and at once when somebody subscribes or unsubscribes outside one. A plain read starts nothing. `start` writes nothing itself: what it starts writes later, in a transaction.
+
 ### Svelte 5 terms in the GOM
 
 | Svelte 5 | GOM | Difference |
@@ -509,6 +538,9 @@ const redraw = react.effect(.{
 | `untrack` | `ctx.untrack(fn)`, `ctx.peek` | Same. |
 | batching until a microtask; `flushSync` | one action = one batch; its safepoint flushes; `react.flush()` forces one (tests) | Batches are actions, so undo and the action program follow them. |
 | `tick()` | `react.settled()` | Returns when the safepoint and its post effects are done (deferred steps aside). |
+| `onclick={handler}` | `react.handler`, `Context.send` | Called once for each event. Who listens is a `bool` of the object’s, where in Svelte it is what is rendered. |
+| (none) | `Queue` | For a receiver that comes to events in its own time. |
+| `createSubscriber` | `react.source` | The same. |
 | `$inspect` | the inspector and the per-safepoint trace | The graph itself is shown, not only values. |
 | dependencies tracked at run time | static from the type table, dynamic only for lookups | Known before anything runs, so partitions and order can be planned. |
 
@@ -774,6 +806,7 @@ gom4z is its own repository, github.com/Mnemopyx/gom4z (MIT), and work happens o
 | The table a constant; `TypeDef`, one way to put types together, and its builder | 28 Dec |
 | Interfaces as types, said by classes and checked once; packed structs saved by their bits | 28 Dec |
 | Classes stored as others; what an object holds given back when it is destroyed | 2 Jan |
+| Events, queues and sources; a safepoint looks only at what is due | 2 Jan |
 
 **Planned (not built):**
 

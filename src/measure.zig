@@ -107,10 +107,24 @@ pub const Counts = struct {
     outside_writes: usize = 0,
     /// How long the updates took together.
     time: u64 = 0,
+    /// Events sent, and how often one was heard.
+    events: u64 = 0,
+    heard: u64 = 0,
+    /// How long all handlers took, and the one call that took longest: its
+    /// cell (`React.cells`), to know whom to blame.
+    hearing: u64 = 0,
+    slowest_heard: u64 = 0,
+    slowest_handler: u32 = 0,
     /// The last update, and the one that took longest (not timed: that ran
     /// most).
     last: Update = .{},
     worst: Update = .{},
+
+    pub fn heardFor(c: *Counts, handler: u32, time: u64) void {
+        if (time < c.slowest_heard) return;
+        c.slowest_heard = time;
+        c.slowest_handler = handler;
+    }
 
     pub fn add(c: *Counts, u: Update) void {
         if (c.updates == 0 or u.worse(c.worst)) c.worst = u;

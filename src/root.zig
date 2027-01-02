@@ -51,6 +51,8 @@ pub const react = @import("react.zig");
 pub const React = react.React;
 pub const Context = react.Context;
 /// Where the reactive layer's threads come from: taken and released.
+pub const Queue = @import("queue.zig").Queue;
+
 pub const threads = @import("threads.zig");
 pub const Threads = threads.Threads;
 /// What the reactive layer records of its work, chosen in the program's root

@@ -122,7 +122,7 @@ pub const Counts = struct {
         total: i64 = 0,
         longest: i64 = 0,
 
-        fn add(t: *Time, x: i64) void {
+        pub fn add(t: *Time, x: i64) void {
             t.n += 1;
             t.total += x;
             t.longest = @max(t.longest, x);

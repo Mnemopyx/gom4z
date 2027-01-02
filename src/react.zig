@@ -27,6 +27,13 @@
 //!   script's) give the same as data: `registerClass`, `addStep`, their
 //!   functions a `Call`. Fields are then read and written by name with
 //!   their types from the type table (`read`, `write`, on `Ctx` too).
+//! - **Events.** `handler(.{ .name, .on = C, .event = E, .hears, .run })`:
+//!   a Zig function called once for each event `E` sent (`Context.send`,
+//!   `sendTo`), which may write state. `.hears` names a `$state` or derived
+//!   `bool`: what an object listens to follows from its state.
+//! - **Sources.** `source(.{ .name, .on = C, .of, .start })`: what keeps a
+//!   field up to date from outside (a timer, a socket), at work only while
+//!   somebody observes it.
 //! - **Push-pull.** At a transaction's end, writes mark what is downstream
 //!   dirty; only what an active subscriber observes is recomputed then
 //!   (`subscribe`). Everything else stays dirty until read (`get`), and a
@@ -77,7 +84,7 @@ pub const CellId = u32;
 /// value, a step, an effect) of one object.
 pub const Key = struct { obj: Obj, cell: CellId };
 
-pub const CellKind = enum { state, derived, step, effect };
+pub const CellKind = enum { state, derived, step, effect, handler, source };
 
 pub const Error = Allocator.Error || error{ WrittenOutsideTransaction, NotConverging, NoSuchType, NoSuchField, NotState, SecondWriter, ReadsOwnWrites, Cycle, WrittenByStep, NotWritable, NotInTransaction, Conflict, OutOfRange, WrongType };
 
@@ -145,6 +152,13 @@ pub const Call = struct {
     /// propagation's workers or the settler. Off for code that may run on
     /// any thread.
     serial: bool = true,
+};
+
+/// What a handler calls: `event` is the event's bytes, `ctx` the one given
+/// here.
+pub const Heard = struct {
+    ctx: ?*anyopaque = null,
+    run: *const fn (ctx: ?*anyopaque, cx: *Context, obj: Obj, event: *const anyopaque) anyerror!void,
 };
 
 /// A parameter's limits, as values of its field's type.
@@ -218,6 +232,15 @@ pub const Cell = struct {
     when: When = .post,
     effect: ?*const fn (c: *Ctx, obj: Obj) anyerror!?Teardown = null,
     removed: bool = false,
+    // handler
+    event: TypeId = .none,
+    /// The `bool` that says whether an object hears it; null: always.
+    hears: ?CellId = null,
+    heard: ?Heard = null,
+    // source
+    /// What it keeps up to date.
+    of: CellId = 0,
+    start: ?*const fn (cx: *Context, obj: Obj) anyerror!Teardown = null,
     deferred: ?DeferredOps = null,
     /// A step that opted in to iterative calculation (`.iterate`): a loop
     /// through it is run round until its writes stop changing (by their
@@ -242,6 +265,8 @@ pub const Node = struct {
     subs: std.ArrayList(Key) = .empty,
     memo: []align(16) u8 = &.{},
     subscribers: u32 = 0,
+    /// It is in `Context.due`.
+    queued: bool = false,
     err: ?anyerror = null,
     teardown: ?Teardown = null,
     /// A deferred step's job in flight.
@@ -419,7 +444,7 @@ pub const Ctx = struct {
                 return cx.valueAt(f.?);
             },
             .derived => return .{ .bytes = try c.pullDerived(key), .type = cx.rt.cells.items[cell].type },
-            .step, .effect => return error.NoSuchField,
+            else => return error.NoSuchField,
         }
     }
 
@@ -579,6 +604,9 @@ fn viaOf(comptime C: type, comptime field: []const u8) *const fn (*const Registr
 const ObjInfo = struct {
     seq: u64,
     keys: std.ArrayList(CellId) = .empty,
+    /// Its steps, effects, handlers and sources are wired (a read alone
+    /// makes an object known, no more).
+    tracked: bool = false,
 };
 
 /// The definitions: which fields are `$state`, which values are derived,
@@ -1002,6 +1030,69 @@ pub const React = struct {
         return out;
     }
 
+    /// Registers a handler: `spec` is `.{ .name, .on = C, .event = E,
+    /// .hears = "open", .run = fn (*Context, *C, *const E) anyerror!void }`
+    /// (`hears` optional: a `$state` field or derived value of `C`'s, a
+    /// `bool`). It is called once for each `E` sent, inside the sender's
+    /// transaction, and may write as an action may (`Context.set`). `E` is a
+    /// type in the registry.
+    pub fn handler(rt: *React, comptime spec: anytype) Error!CellId {
+        const C = spec.on;
+        const E = spec.event;
+        const gated = comptime @hasField(@TypeOf(spec), "hears");
+        if (gated and ValueOf(C, spec.hears) != bool) @compileError("handler: " ++ spec.hears ++ " is not a bool");
+        const W = struct {
+            fn run(_: ?*anyopaque, cx: *Context, obj: Obj, event: *const anyopaque) anyerror!void {
+                return spec.run(cx, cx.rt.r.partAs(C, obj).?, @as(*const E, @ptrCast(@alignCast(event))));
+            }
+        };
+        return rt.addHandler(.{
+            .name = spec.name,
+            .on = rt.r.idOf(C) orelse return error.NoSuchType,
+            .event = rt.r.idOf(E) orelse return error.NoSuchType,
+            .hears = if (gated) spec.hears else null,
+            .call = .{ .run = W.run },
+        });
+    }
+
+    /// A handler as data: for a class or an event known at run time.
+    pub const HandlerDef = struct {
+        name: []const u8,
+        on: TypeId,
+        event: TypeId,
+        hears: ?[]const u8 = null,
+        call: Heard,
+    };
+
+    pub fn addHandler(rt: *React, def: HandlerDef) Error!CellId {
+        const inf = rt.r.get(def.on) orelse return error.NoSuchType;
+        if (inf.type != .class or rt.r.get(def.event) == null) return error.NoSuchType;
+        const hears: ?CellId = if (def.hears) |n| rt.findCell(def.on, n) orelse return error.NoSuchField else null;
+        if (hears) |h| switch (rt.cells.items[h].kind) {
+            .state, .derived => if (rt.cells.items[h].size != @sizeOf(bool)) return error.WrongType,
+            else => return error.NotState,
+        };
+        return rt.addCell(.{ .kind = .handler, .class = def.on, .name = def.name, .event = def.event, .hears = hears, .heard = def.call });
+    }
+
+    /// Registers a source (Svelte's `createSubscriber`): `spec` is `.{ .name,
+    /// .on = C, .of = "temperature", .start = fn (*Context, *C)
+    /// anyerror!Teardown }`. `start` is called when the first subscriber or
+    /// effect comes to depend on `of`, and its teardown run when the last
+    /// has gone. It writes nothing itself: what it starts does, later, in a
+    /// transaction.
+    pub fn source(rt: *React, comptime spec: anytype) Error!CellId {
+        const C = spec.on;
+        const cid = rt.r.idOf(C) orelse return error.NoSuchType;
+        const W = struct {
+            fn start(cx: *Context, obj: Obj) anyerror!Teardown {
+                return spec.start(cx, cx.rt.r.partAs(C, obj).?);
+            }
+        };
+        const of = rt.findCell(cid, spec.of) orelse return error.NoSuchField;
+        return rt.addCell(.{ .kind = .source, .class = cid, .name = spec.name, .of = of, .start = W.start });
+    }
+
     /// The class-level step order, by name.
     pub fn stepNames(rt: *const React, out: [][]const u8) [][]const u8 {
         const n = @min(out.len, rt.step_order.items.len);
@@ -1009,9 +1100,16 @@ pub const React = struct {
         return out[0..n];
     }
 
-    /// Removes an effect: it never runs again, and each context runs its
-    /// objects' teardowns when it next takes in the definitions.
-    pub fn removeEffect(rt: *React, id: CellId) void {
+    /// Removes an effect, a handler or a source: it never runs again, and
+    /// each context runs its objects' teardowns when it next takes in the
+    /// definitions.
+    pub fn remove(rt: *React, id: CellId) void {
+        std.debug.assert(switch (rt.cells.items[id].kind) {
+            .effect, .handler, .source => true,
+            else => false,
+        });
+        // (Another may have its name.)
+        _ = rt.names.remove(nameKey(rt.cells.items[id].class, rt.cells.items[id].name));
         rt.cells.items[id].removed = true;
         rt.removals += 1;
     }
@@ -1122,6 +1220,21 @@ pub const Context = struct {
     objects: std.AutoArrayHashMapUnmanaged(Obj, ObjInfo) = .empty,
     clock: u64 = 0,
     next_seq: u64 = 0,
+    /// Dirty nodes that somebody waits for: effects, and what is
+    /// subscribed to. A transaction's end looks at no others.
+    due: std.ArrayList(Key) = .empty,
+    /// There was no memory to put one in `due`: the next end looks for them.
+    due_lost: bool = false,
+    /// Who has a handler for each type of event, in the order they came.
+    hearing: std.AutoHashMapUnmanaged(TypeId, std.ArrayList(Key)) = .empty,
+    /// An event is being heard; a transaction is ending.
+    sending: bool = false,
+    ending: bool = false,
+    /// What each source keeps up to date, and what stops it where it is at
+    /// work.
+    sources: std.ArrayList(struct { key: Key, of: Key, stop: ?Teardown = null }) = .empty,
+    /// Who depends on what may have changed since `sources` were looked at.
+    readers_changed: bool = false,
     /// How many of the definitions' cells, and of the effects removed, it
     /// has taken in (`refresh`).
     cells_taken: u32 = 0,
@@ -1179,6 +1292,12 @@ pub const Context = struct {
         cx.nodes.deinit(al);
         for (cx.objects.values()) |*o| o.keys.deinit(al);
         cx.objects.deinit(al);
+        cx.due.deinit(al);
+        var hi = cx.hearing.valueIterator();
+        while (hi.next()) |l| l.deinit(al);
+        cx.hearing.deinit(al);
+        for (cx.sources.items) |x| if (x.stop) |t| t.run(t.ctx);
+        cx.sources.deinit(al);
         cx.problems.deinit(al);
         cx.trace.deinit(al);
         cx.stack.deinit(al);
@@ -1192,6 +1311,8 @@ pub const Context = struct {
 
     fn endHook(t: *Txns, rec: *const txn.Record) anyerror!void {
         const cx: *Context = @alignCast(@fieldParentPtr("txns", t));
+        cx.ending = true;
+        defer cx.ending = false;
         try cx.safepoint(rec);
     }
 
@@ -1248,7 +1369,57 @@ pub const Context = struct {
             }
             cx.freeNode(n);
         }
+        var hi = cx.hearing.valueIterator();
+        while (hi.next()) |l| {
+            var i: usize = 0;
+            while (i < l.items.len) if (cx.rt.cells.items[l.items[i].cell].removed) {
+                _ = l.orderedRemove(i);
+            } else {
+                i += 1;
+            };
+        }
+        var i: usize = 0;
+        while (i < cx.sources.items.len) if (cx.rt.cells.items[cx.sources.items[i].key.cell].removed) {
+            cx.dropSource(i);
+        } else {
+            i += 1;
+        };
+        cx.readers_changed = true;
         cx.removals_taken = cx.rt.removals;
+    }
+
+    fn dropSource(cx: *Context, i: usize) void {
+        const x = cx.sources.orderedRemove(i);
+        if (x.stop) |t| t.run(t.ctx);
+    }
+
+    /// Whether `n` is to be looked at at the transaction's end.
+    fn awaited(cx: *const Context, n: *const Node) bool {
+        return n.dirty and (cx.rt.cells.items[n.key.cell].kind == .effect or n.subscribers > 0);
+    }
+
+    /// Called wherever `n` becomes dirty, or has its first subscriber.
+    fn markDue(cx: *Context, n: *Node) void {
+        if (n.queued or !cx.awaited(n)) return;
+        cx.due.append(cx.txns.al, n.key) catch {
+            cx.due_lost = true;
+            return;
+        };
+        n.queued = true;
+    }
+
+    /// Takes out what is up to date, or nobody waits for any more.
+    fn keepDue(cx: *Context) void {
+        var kept: usize = 0;
+        for (cx.due.items) |k| {
+            const n = cx.nodes.get(k) orelse continue;
+            // (A node made anew for the same key is in it once more.)
+            n.queued = cx.awaited(n) and !hasKey(cx.due.items[0..kept], k);
+            if (!n.queued) continue;
+            cx.due.items[kept] = k;
+            kept += 1;
+        }
+        cx.due.shrinkRetainingCapacity(kept);
     }
 
     fn rootObj() Obj {
@@ -1292,6 +1463,7 @@ pub const Context = struct {
         n.* = .{ .key = key, .seq = cx.next_seq, .dirty = kind != .state or cx.rt.cells.items[key.cell].writer != null };
         cx.next_seq += if (g.found_existing) 1 else 2;
         cx.nodes.putAssumeCapacity(key, n);
+        cx.markDue(n);
         g.value_ptr.keys.appendAssumeCapacity(key.cell);
         return n;
     }
@@ -1333,13 +1505,13 @@ pub const Context = struct {
 
     /// `n`'s upstream set to `new` (taken), downstream lists kept in step.
     fn setDeps(cx: *Context, n: *Node, new: *std.ArrayList(Key)) Allocator.Error!void {
+        // All of it or nothing: room first.
+        for (new.items) |d| if (!hasKey(n.deps.items, d)) try (try cx.nodeOf(d)).subs.ensureUnusedCapacity(cx.txns.al, 1);
         for (n.deps.items) |d| if (!hasKey(new.items, d)) {
             if (cx.nodes.get(d)) |dn| removeKey(&dn.subs, n.key);
         };
-        for (new.items) |d| if (!hasKey(n.deps.items, d)) {
-            const dn = try cx.nodeOf(d);
-            try dn.subs.append(cx.txns.al, n.key);
-        };
+        for (new.items) |d| if (!hasKey(n.deps.items, d)) cx.nodes.get(d).?.subs.appendAssumeCapacity(n.key);
+        if (cx.sources.items.len > 0) cx.readers_changed = true;
         n.deps.deinit(cx.txns.al);
         n.deps = new.*;
         new.* = .empty;
@@ -1383,6 +1555,7 @@ pub const Context = struct {
                 for (cell.writes) |w| {
                     const wn = try cx.nodeOf(.{ .obj = obj, .cell = w });
                     wn.dirty = true;
+                    cx.markDue(wn);
                     var d: std.ArrayList(Key) = .empty;
                     errdefer d.deinit(cx.txns.al);
                     try d.append(cx.txns.al, n.key);
@@ -1393,6 +1566,21 @@ pub const Context = struct {
                 if (cell.class == .none or cell.removed) return;
                 const n = try cx.nodeOf(.{ .obj = obj, .cell = c });
                 try cx.wireStep(n);
+                cx.readers_changed = true;
+            },
+            .handler => {
+                if (cell.removed) return;
+                const g = try cx.hearing.getOrPut(cx.txns.al, cell.event);
+                if (!g.found_existing) g.value_ptr.* = .empty;
+                const key: Key = .{ .obj = obj, .cell = c };
+                if (!hasKey(g.value_ptr.items, key)) try g.value_ptr.append(cx.txns.al, key);
+            },
+            .source => {
+                if (cell.removed) return;
+                const key: Key = .{ .obj = obj, .cell = c };
+                for (cx.sources.items) |x| if (x.key.cell == c and x.key.obj.eql(obj)) return;
+                try cx.sources.append(cx.txns.al, .{ .key = key, .of = .{ .obj = obj, .cell = cell.of } });
+                cx.readers_changed = true;
             },
             else => {},
         }
@@ -1407,6 +1595,7 @@ pub const Context = struct {
             g.value_ptr.* = .{ .seq = cx.next_seq };
             cx.next_seq += 1;
         }
+        g.value_ptr.tracked = true;
         for (cx.rt.cells.items, 0..) |_, i| try cx.wireCell(obj, @intCast(i));
     }
 
@@ -1414,6 +1603,17 @@ pub const Context = struct {
         const kv = cx.objects.fetchOrderedRemove(obj) orelse return;
         var info = kv.value;
         defer info.keys.deinit(cx.txns.al);
+        cx.readers_changed = true;
+        for (cx.rt.cells.items, 0..) |c, i| if (c.kind == .handler or c.kind == .source) {
+            if (!cx.rt.r.isA(obj.type, c.class)) continue;
+            const key: Key = .{ .obj = obj, .cell = @intCast(i) };
+            if (c.kind == .handler) {
+                if (cx.hearing.getPtr(c.event)) |l| removeKey(l, key);
+            } else for (cx.sources.items, 0..) |x, at| if (x.key.cell == key.cell and x.key.obj.eql(obj)) {
+                cx.dropSource(at);
+                break;
+            };
+        };
         for (info.keys.items) |c| {
             const key: Key = .{ .obj = obj, .cell = c };
             const n = (cx.nodes.fetchRemove(key) orelse continue).value;
@@ -1442,7 +1642,8 @@ pub const Context = struct {
             const sn = cx.nodes.get(k) orelse continue;
             if (sn.dirty) continue;
             sn.dirty = true;
-            stack.appendSlice(cx.txns.al, sn.subs.items) catch return;
+            cx.markDue(sn);
+            stack.appendSlice(cx.txns.al, sn.subs.items) catch cx.markAllSlow(sn);
         }
     }
 
@@ -1450,6 +1651,7 @@ pub const Context = struct {
         for (n.subs.items) |k| if (cx.nodes.get(k)) |sn| {
             if (!sn.dirty) {
                 sn.dirty = true;
+                cx.markDue(sn);
                 cx.markAllSlow(sn);
             }
         };
@@ -1529,8 +1731,9 @@ pub const Context = struct {
         }
         n.computing = true;
         defer n.computing = false;
+        const depth = cx.stack.items.len;
         cx.stack.append(cx.txns.al, key) catch {};
-        defer _ = cx.stack.pop();
+        defer cx.stack.shrinkRetainingCapacity(depth);
         const cell = cx.rt.cells.items[key.cell];
         switch (cell.kind) {
             .state => {
@@ -1550,13 +1753,14 @@ pub const Context = struct {
                     }
                     n.loop_hit = false;
                     n.dirty = true;
+                    cx.markDue(n);
                     cx.markFrom(n);
                     cx.pullOnce(n, cell);
                 }
                 n.loop_hit = false;
                 n.loop_rounds = 0;
             },
-            .effect => {},
+            .effect, .handler, .source => {},
         }
     }
 
@@ -1610,6 +1814,8 @@ pub const Context = struct {
     fn runDerived(cx: *Context, n: *Node, cell: Cell, w: ?*Worker) bool {
         if (cell.call) |f| if (f.serial and (w != null or cx.settling)) return false;
         const buf = cx.txns.al.alignedAlloc(u8, memo_align, cell.size) catch {
+            // (Still dirty: the next to read it tries again.)
+            n.err = error.OutOfMemory;
             cx.problemIn(w, n.key, error.OutOfMemory);
             return true;
         };
@@ -1626,8 +1832,13 @@ pub const Context = struct {
         if (w) |wk| {
             wk.deps.append(cx.txns.al, .{ .n = n, .deps = deps }) catch cx.problemIn(w, n.key, error.OutOfMemory);
             deps = .empty;
-        } else cx.setDeps(n, &deps) catch |e| cx.problem(n.key, e);
-        n.dirty = false;
+            n.dirty = false;
+        } else if (cx.setDeps(n, &deps)) |_| {
+            n.dirty = false;
+        } else |e| {
+            // What it goes by is not noted, so it may not be relied on.
+            cx.problem(n.key, e);
+        }
         if (res) |_| {
             n.err = null;
             if (n.ran and !had_err and cell.eql(n.memo, buf)) {
@@ -1786,6 +1997,7 @@ pub const Context = struct {
         const to = cx.rt.r.part(obj, c.class).?[c.offset..][0..c.size];
         // The value it has: nothing to follow.
         if (std.mem.eql(u8, to, value)) return;
+        try cx.txns.writes.ensureUnusedCapacity(cx.txns.al, 1);
         @memcpy(to, value);
         try cx.wroteNow(obj, c);
     }
@@ -1836,7 +2048,10 @@ pub const Context = struct {
     }
 
     fn observe(cx: *Context, key: Key) Allocator.Error!Sub {
-        (try cx.nodeOf(key)).subscribers += 1;
+        const on = try cx.nodeOf(key);
+        on.subscribers += 1;
+        cx.markDue(on);
+        cx.readersChanged();
         return .{ .key = key };
     }
 
@@ -1865,6 +2080,133 @@ pub const Context = struct {
         cx.quiet();
         const n = cx.nodes.get(s.key) orelse return;
         n.subscribers -|= 1;
+        cx.readersChanged();
+    }
+
+    // ----------------------------------------------------------- events
+
+    /// Sends `event` to every object with a handler for its type that hears
+    /// it now, and returns how many did. Who they are is settled first, so
+    /// what one of them changes counts from the next event on. All are
+    /// called, in the order they came; then the first error is returned.
+    /// What a handler wrote before it failed stands.
+    ///
+    /// It is a transaction, or part of the open one. Not from a handler, nor
+    /// as a transaction ends (`error.Busy`): what an effect has to tell
+    /// others it dispatches (`Ctx.dispatch`). An object made in the open
+    /// transaction hears what is sent to all from its end on.
+    pub fn send(cx: *Context, event: anytype) anyerror!usize {
+        return cx.sendValue(null, cx.rt.r.idOf(@TypeOf(event)) orelse return error.NoSuchType, &event);
+    }
+
+    /// `send` to `obj` alone: whether it heard.
+    pub fn sendTo(cx: *Context, obj: Obj, event: anytype) anyerror!bool {
+        return try cx.sendValue(obj, cx.rt.r.idOf(@TypeOf(event)) orelse return error.NoSuchType, &event) > 0;
+    }
+
+    /// The same for a value of type `ty`, which may be known only at run
+    /// time; `to` null: to all.
+    pub fn sendValue(cx: *Context, to: ?Obj, ty: TypeId, event: *const anyopaque) anyerror!usize {
+        if (cx.sending or cx.ending) return error.Busy;
+        cx.txns.begin();
+        defer cx.txns.end();
+        try cx.refresh();
+        // (Made in this transaction, and sent to already.)
+        if (to) |o| {
+            const known = cx.objects.get(o);
+            if (known == null or !known.?.tracked) try cx.track(o);
+        }
+        var buf: [16]Key = undefined;
+        var more: std.ArrayList(Key) = .empty;
+        defer more.deinit(cx.txns.al);
+        var n: usize = 0;
+        for ((cx.hearing.get(ty) orelse return 0).items) |k| {
+            if (to) |o| if (!o.eql(k.obj)) continue;
+            if (!try cx.hearsNow(k)) continue;
+            if (n < buf.len) buf[n] = k else try more.append(cx.txns.al, k);
+            n += 1;
+        }
+        cx.sending = true;
+        defer cx.sending = false;
+        var failed: ?anyerror = null;
+        const began = measure.now();
+        for (0..n) |i| {
+            const k = if (i < buf.len) buf[i] else more.items[i - buf.len];
+            const call = cx.rt.cells.items[k.cell].heard.?;
+            const from = measure.now();
+            call.run(call.ctx, cx, k.obj, event) catch |e| {
+                if (failed == null) failed = e;
+            };
+            if (measure.timing) cx.counts.heardFor(k.cell, measure.now() -| from);
+        }
+        if (measure.counting) {
+            cx.counts.events += 1;
+            cx.counts.heard += n;
+            cx.counts.hearing += measure.now() -| began;
+        }
+        return failed orelse n;
+    }
+
+    /// Whether `obj` has a handler for events of type `ty` that hears them
+    /// now.
+    pub fn hears(cx: *Context, obj: Obj, ty: TypeId) anyerror!bool {
+        try cx.refresh();
+        for ((cx.hearing.get(ty) orelse return false).items) |k| if (k.obj.eql(obj) and try cx.hearsNow(k)) return true;
+        return false;
+    }
+
+    fn hearsNow(cx: *Context, k: Key) anyerror!bool {
+        const gate = cx.rt.cells.items[k.cell].hears orelse return true;
+        const g: Key = .{ .obj = k.obj, .cell = gate };
+        var c: Ctx = .{ .cx = cx };
+        if (cx.rt.cells.items[gate].kind == .derived) return (try c.pullDerived(g))[0] != 0;
+        try c.pull(g);
+        return cx.rt.r.part(k.obj, cx.rt.cells.items[gate].class).?[cx.rt.cells.items[gate].offset] != 0;
+    }
+
+    // ---------------------------------------------------------- sources
+
+    fn readersChanged(cx: *Context) void {
+        cx.readers_changed = true;
+        if (!cx.txns.isOpen() and !cx.ending) cx.tendSources();
+    }
+
+    /// Starts the sources somebody has come to depend on, and stops those
+    /// nobody does any more.
+    fn tendSources(cx: *Context) void {
+        if (!cx.readers_changed) return;
+        cx.readers_changed = false;
+        for (cx.sources.items) |*x| {
+            const on = cx.isObserved(x.of) catch {
+                cx.readers_changed = true; // (No memory: later.)
+                return;
+            };
+            if (on == (x.stop != null)) continue;
+            if (x.stop) |t| {
+                x.stop = null;
+                t.run(t.ctx);
+            } else x.stop = cx.rt.cells.items[x.key.cell].start.?(cx, x.key.obj) catch |e| {
+                cx.problem(x.key, e);
+                continue;
+            };
+        }
+    }
+
+    /// Whether a subscriber or an effect depends on `key`, directly or not.
+    pub fn isObserved(cx: *const Context, key: Key) Allocator.Error!bool {
+        var seen: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        defer seen.deinit(cx.txns.al);
+        var stack: std.ArrayList(Key) = .empty;
+        defer stack.deinit(cx.txns.al);
+        try stack.append(cx.txns.al, key);
+        while (stack.pop()) |k| {
+            const n = cx.nodes.get(k) orelse continue;
+            if ((try seen.getOrPut(cx.txns.al, k)).found_existing) continue;
+            const c = &cx.rt.cells.items[k.cell];
+            if (n.subscribers > 0 or (c.kind == .effect and !c.removed)) return true;
+            try stack.appendSlice(cx.txns.al, n.subs.items);
+        }
+        return false;
     }
 
     /// The transaction's end: structure, then push, then observed pulls.
@@ -1896,12 +2238,19 @@ pub const Context = struct {
             const n = cx.nodes.get(key).?;
             if (n.marked > 0) n.marked -= 1 else cx.changed(key, null);
         }
+        if (cx.due_lost) {
+            cx.due_lost = false;
+            var it = cx.nodes.valueIterator();
+            while (it.next()) |n| cx.markDue(n.*);
+        }
         const marked = measure.now();
         try cx.runEffects(.pre);
         const readied = measure.now();
         try cx.pullObserved();
         const pulled = measure.now();
         try cx.runEffects(.post);
+        cx.keepDue();
+        cx.tendSources();
         if (measure.timing) {
             cx.update.marking = marked -| began;
             cx.update.before = readied -| marked;
@@ -1936,6 +2285,7 @@ pub const Context = struct {
     }
 
     fn unpoisonAll(cx: *Context) void {
+        if (!cx.rt.poison_dirty) return;
         var it = cx.nodes.valueIterator();
         while (it.next()) |n| cx.unpoison(n.*);
     }
@@ -2018,9 +2368,8 @@ pub const Context = struct {
     fn runEffects(cx: *Context, when: When) Allocator.Error!void {
         var due: std.ArrayList(*Node) = .empty;
         defer due.deinit(cx.txns.al);
-        var it = cx.nodes.valueIterator();
-        while (it.next()) |np| {
-            const n = np.*;
+        for (cx.due.items) |dk| {
+            const n = cx.nodes.get(dk) orelse continue;
             const cell = cx.rt.cells.items[n.key.cell];
             if (cell.kind == .effect and cell.when == when and !cell.removed and n.dirty) try due.append(cx.txns.al, n);
         }
@@ -2088,6 +2437,7 @@ pub const Context = struct {
             } else true;
             if (!same) n.ran = false;
             n.dirty = true;
+            cx.markDue(n);
             cx.markFrom(n);
         };
     }
@@ -2103,9 +2453,8 @@ pub const Context = struct {
     fn pullObserved(cx: *Context) Allocator.Error!void {
         var want: std.ArrayList(*Node) = .empty;
         defer want.deinit(cx.txns.al);
-        var it = cx.nodes.valueIterator();
-        while (it.next()) |np| {
-            const n = np.*;
+        for (cx.due.items) |dk| {
+            const n = cx.nodes.get(dk) orelse continue;
             if (!n.dirty) continue;
             const cell = cx.rt.cells.items[n.key.cell];
             if (cell.kind == .effect) {
@@ -2322,7 +2671,7 @@ pub const Context = struct {
                         const ok = if (cell.kind == .derived) cx.runDerived(n, cell, w) else cx.runStep(n, cell, w);
                         if (!ok) w.retry.append(cx.txns.al, n) catch {};
                     },
-                    .effect => {},
+                    .effect, .handler, .source => {},
                 }
             }
         }
@@ -2418,6 +2767,7 @@ pub const Context = struct {
             if (stale) {
                 cx.dropJob(n);
                 n.dirty = true;
+                cx.markDue(n);
                 cx.markFrom(n);
                 continue;
             }
@@ -2503,6 +2853,7 @@ pub const Context = struct {
             };
             if (stale) {
                 x.n.dirty = true;
+                cx.markDue(x.n);
                 continue;
             }
             cx.applyStaged(x.n.key.obj, x.writes.items, null);
@@ -3003,7 +3354,7 @@ test "react: effects run before and after propagation, tear down, queue actions 
 
     // Removing the effect tears it down; destroying the object too.
     const before = Gauge.teardowns;
-    rt.removeEffect(post);
+    rt.remove(post);
     try cx.refresh();
     try testing.expectEqual(before + 1, Gauge.teardowns);
     f.cx.txns.begin();
@@ -4030,4 +4381,246 @@ test "react: what is undone before a transaction's end is not heard of, nor left
     t.begin();
     try t.destroy(box);
     t.end();
+}
+
+// ----------------------------------------------------- events and sources
+
+const Poke = struct {
+    pub const _class = .{};
+    by: u32 = 1,
+};
+
+const Ear = struct {
+    pub const _class = .{};
+    pub const _react = .{ .state = .{ "count", "most" }, .derived = .{ .open = open } };
+    count: u32 = 0,
+    most: u32 = 2,
+    /// Not $state.
+    fails: bool = false,
+    runs: u32 = 0,
+
+    fn open(c: *Ctx, _: *Ear) anyerror!bool {
+        return try c.get(c.self(), Ear, "count") < try c.get(c.self(), Ear, "most");
+    }
+    fn hear(cx: *Context, e: *Ear, p: *const Poke) anyerror!void {
+        e.runs += 1;
+        if (e.fails) return error.Deaf;
+        const me: Obj = .{ .ptr = @ptrCast(e), .type = cx.rt.r.idOf(Ear).? };
+        try cx.set(me, Ear, "count", e.count + p.by);
+        if (p.by == 9) _ = try cx.send(Poke{});
+    }
+};
+
+fn twoEars(cx: *Context) !struct { Obj, Obj } {
+    cx.txns.begin();
+    defer cx.txns.end();
+    return .{ try cx.txns.createAs(Ear), try cx.txns.createAs(Ear) };
+}
+
+test "react: a handler is called once for each event, by who hears it then" {
+    const al = std.testing.allocator;
+    const t = std.testing;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    try model.Static(.{ Ear, Poke }).register(&r);
+    var rt: React = .{ .r = &r, .al = al };
+    defer rt.deinit();
+    try rt.register(Ear);
+    const hear = try rt.handler(.{ .name = "ear.hear", .on = Ear, .event = Poke, .hears = "open", .run = Ear.hear });
+    try t.expectError(error.NoSuchField, rt.addHandler(.{ .name = "x", .on = r.idOf(Ear).?, .event = r.idOf(Poke).?, .hears = "none", .call = rt.cells.items[hear].heard.? }));
+    try t.expectError(error.WrongType, rt.addHandler(.{ .name = "x", .on = r.idOf(Ear).?, .event = r.idOf(Poke).?, .hears = "most", .call = rt.cells.items[hear].heard.? }));
+    var cx: Context = .init(&rt, al);
+    defer cx.deinit();
+    const a, const b = try twoEars(&cx);
+    defer r.destroy(al, b);
+    const x = r.partAs(Ear, a).?;
+    const y = r.partAs(Ear, b).?;
+    const poke: TypeId = r.idOf(Poke).?;
+
+    // Two in one transaction are two; then it listens no more, of itself.
+    cx.txns.begin();
+    try t.expectEqual(2, try cx.send(Poke{}));
+    try t.expect(try cx.sendTo(a, Poke{}));
+    try t.expect(!try cx.sendTo(a, Poke{}));
+    cx.txns.end();
+    try t.expectEqual(2, x.count);
+    try t.expectEqual(1, y.count);
+    try t.expect(!try cx.hears(a, poke) and try cx.hears(b, poke));
+    try t.expectEqual(1, try cx.send(Poke{}));
+    try t.expectEqual(0, try cx.send(Poke{}));
+    const c = cx.takeCounts();
+    // Five sent: to two, one, nobody, one and nobody.
+    try t.expectEqual(5, c.events);
+    try t.expectEqual(4, c.heard);
+    try t.expectEqual(hear, c.slowest_handler);
+
+    // What state says it is to hear, it hears at once; and so does an object
+    // made and read in the same transaction.
+    cx.txns.begin();
+    const new = try cx.txns.createAs(Ear);
+    defer r.destroy(al, new);
+    try t.expect(try cx.get(new, Ear, "open"));
+    try t.expect(try cx.sendTo(new, Poke{ .by = 2 }));
+    try cx.set(a, Ear, "most", 90);
+    try cx.set(b, Ear, "most", 90);
+    try t.expectEqual(2, try cx.send(Poke{}));
+    cx.txns.end();
+    // One that fails keeps nobody else from hearing.
+    x.fails = true;
+    try t.expectError(error.Deaf, cx.send(Poke{}));
+    try t.expectEqual(3, x.count);
+    try t.expectEqual(4, y.count);
+    // Not from a handler.
+    try t.expectError(error.Busy, cx.sendTo(b, Poke{ .by = 9 }));
+
+    // Who is gone hears nothing, nor does anybody with the handler removed.
+    cx.txns.begin();
+    try cx.txns.destroy(a);
+    cx.txns.end();
+    try t.expectEqual(1, try cx.send(Poke{}));
+    rt.remove(hear);
+    try t.expectEqual(0, try cx.send(Poke{}));
+    // Another in its place reaches objects there are.
+    _ = try rt.handler(.{ .name = "ear.hear", .on = Ear, .event = Poke, .run = Ear.hear });
+    try t.expectEqual(2, try cx.send(Poke{}));
+}
+
+test "react: no event from an effect, but what it dispatches may send one" {
+    const al = std.testing.allocator;
+    const t = std.testing;
+    const S = struct {
+        var refused: bool = false;
+        fn run(c: *Ctx, _: *Poke) anyerror!?Teardown {
+            refused = if (c.cx.send(Poke{})) |_| false else |e| e == error.Busy;
+            try c.dispatch(.{ .run = later });
+            return null;
+        }
+        fn later(_: ?*anyopaque, x: *Txns) anyerror!void {
+            const cx: *Context = @alignCast(@fieldParentPtr("txns", x));
+            _ = try cx.send(Poke{});
+        }
+    };
+    var r: Registry = .{};
+    defer r.deinit(al);
+    try model.Static(.{ Ear, Poke }).register(&r);
+    var rt: React = .{ .r = &r, .al = al };
+    defer rt.deinit();
+    try rt.register(Ear);
+    _ = try rt.handler(.{ .name = "ear.hear", .on = Ear, .event = Poke, .run = Ear.hear });
+    _ = try rt.effect(.{ .name = "poke", .on = Poke, .run = S.run });
+    var cx: Context = .init(&rt, al);
+    defer cx.deinit();
+    const a, const b = try twoEars(&cx);
+    defer for ([_]Obj{ a, b }) |o| r.destroy(al, o);
+    cx.txns.begin();
+    const p = try cx.txns.createAs(Poke);
+    defer r.destroy(al, p);
+    cx.txns.end();
+    try t.expect(S.refused);
+    try t.expectEqual(1, r.partAs(Ear, a).?.count);
+}
+
+test "react: a source is at work while somebody observes what it is of" {
+    const al = std.testing.allocator;
+    const t = std.testing;
+    const S = struct {
+        var on: u32 = 0;
+        var starts: u32 = 0;
+        fn start(_: *Context, e: *Ear) anyerror!Teardown {
+            if (e.fails) return error.NoDevice;
+            on += 1;
+            starts += 1;
+            return .{ .run = stop };
+        }
+        fn stop(_: ?*anyopaque) void {
+            on -= 1;
+        }
+    };
+    var r: Registry = .{};
+    defer r.deinit(al);
+    try model.Static(.{ Ear, Poke }).register(&r);
+    var rt: React = .{ .r = &r, .al = al };
+    defer rt.deinit();
+    try rt.register(Ear);
+    const source = try rt.source(.{ .name = "ear.count", .on = Ear, .of = "count", .start = S.start });
+    {
+        var cx: Context = .init(&rt, al);
+        defer cx.deinit();
+        const a, const b = try twoEars(&cx);
+        defer r.destroy(al, a);
+        // A read is not enough; what depends on it, subscribed to, is.
+        _ = try cx.get(a, Ear, "open");
+        try t.expectEqual(0, S.on);
+        const one = try cx.subscribe(a, Ear, "open");
+        // (It has to be worked out for that to be known.)
+        cx.txns.begin();
+        cx.txns.end();
+        const two = try cx.subscribe(a, Ear, "count");
+        try t.expectEqual(1, S.on);
+        cx.unsubscribe(one);
+        try t.expectEqual(1, S.on);
+        cx.unsubscribe(two);
+        try t.expectEqual(0, S.on);
+        // With a transaction open, at its end: nothing for coming and going.
+        cx.txns.begin();
+        cx.unsubscribe(try cx.subscribe(a, Ear, "count"));
+        cx.txns.end();
+        try t.expectEqual(1, S.starts);
+        // One that failed is tried again when somebody comes.
+        r.partAs(Ear, b).?.fails = true;
+        _ = try cx.subscribe(b, Ear, "count");
+        try t.expectEqual(error.NoDevice, cx.problemOf(.{ .obj = b, .cell = source }).?);
+        r.partAs(Ear, b).?.fails = false;
+        _ = try cx.subscribe(b, Ear, "count");
+        _ = try cx.subscribe(a, Ear, "count");
+        try t.expectEqual(2, S.on);
+        cx.txns.begin();
+        try cx.txns.destroy(b);
+        cx.txns.end();
+        try t.expectEqual(1, S.on);
+    }
+    try t.expectEqual(0, S.on);
+}
+
+test "react: a transaction's end looks only at what is due" {
+    const al = std.testing.allocator;
+    const t = std.testing;
+    var r: Registry = .{};
+    defer r.deinit(al);
+    try model.Static(.{ Ear, Poke }).register(&r);
+    var rt: React = .{ .r = &r, .al = al };
+    defer rt.deinit();
+    try rt.register(Ear);
+    var cx: Context = .init(&rt, al);
+    defer cx.deinit();
+    const a, const b = try twoEars(&cx);
+    defer for ([_]Obj{ a, b }) |o| r.destroy(al, o);
+    const sub = try cx.subscribe(a, Ear, "open");
+    _ = try cx.subscribe(b, Ear, "open");
+    try t.expectEqual(2, cx.due.items.len);
+    cx.txns.begin();
+    try cx.set(a, Ear, "count", 1);
+    try t.expectEqual(2, cx.due.items.len);
+    cx.txns.end();
+    try t.expectEqual(0, cx.due.items.len);
+    cx.txns.begin();
+    try cx.set(a, Ear, "count", 2);
+    try t.expectEqual(1, cx.due.items.len);
+    cx.txns.end();
+    try t.expect(!try cx.get(a, Ear, "open"));
+    // Left dirty with nobody waiting, and waited for again.
+    cx.unsubscribe(sub);
+    cx.txns.begin();
+    try cx.set(a, Ear, "count", 0);
+    cx.txns.end();
+    try t.expect(cx.isDirty(cx.keyOf(a, Ear, "open").?));
+    try t.expectEqual(0, cx.due.items.len);
+    _ = try cx.subscribe(a, Ear, "open");
+    // With no memory to note it, the next end looks at all there is.
+    cx.due.clearRetainingCapacity();
+    cx.nodes.get(cx.keyOf(a, Ear, "open").?).?.queued = false;
+    cx.due_lost = true;
+    cx.txns.begin();
+    cx.txns.end();
+    try t.expect(!cx.isDirty(cx.keyOf(a, Ear, "open").?));
 }
